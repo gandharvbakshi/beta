@@ -274,30 +274,48 @@ class PublicMatchingSettingsDialogTest {
     }
 
     @Test fun affirmativeInternalProviderSaveRequiresExactInterpretedReadbackAndOffStillWorks() = isolated { activity ->
-        var choice: GroceryIntentSelection = GroceryIntentSelection.Disabled
+        val preview = BuildConfig.BETA_SHOPPER_PREVIEW_ENABLED
+        val pick = BuildConfig.BETA_SHOPPER_PICK_V3_ENABLED
+        // Exercise the real internal receipt codecs without touching preferences or the app's authority.
+        var stored = GroceryIntentPreferences.Mode.OFF.storedValue
+        fun read() = GroceryIntentPreferences.resolveSelection(stored, debug = true, v2Enabled = false,
+            contextEnabled = false, interpretedEnabled = true, shopperPreview = preview, shopperPick = pick)
+        val modes = listOf(GroceryIntentPreferences.Mode.DEEPSEEK, GroceryIntentPreferences.Mode.GEMINI,
+            GroceryIntentPreferences.Mode.OPENAI)
         val writes = mutableListOf<GroceryIntentPreferences.Mode>()
-        val dialog = PublicMatchingSettingsDialog(activity, { choice }, { error("Public grant must not be used") },
-            { choice = GroceryIntentSelection.Disabled; true }, internalAllow = { mode ->
+        val dialog = PublicMatchingSettingsDialog(activity, ::read, { error("Public grant must not be used") },
+            { stored = GroceryIntentPreferences.Mode.OFF.storedValue; true }, internalAllow = { mode ->
                 writes += mode
-                choice = GroceryIntentSelection.Enabled(mode, GroceryIntentContract.INTERPRETED)
+                stored = if (preview) GroceryIntentPreferences.encodeShopperChoice(mode, pick)
+                    else GroceryIntentPreferences.encodeInterpretedDevelopmentChoice(mode)
                 true
             }).show()
         try {
-            dialog.radioNamed("DeepSeek").performClick()
-            assertEquals("Send your list to DeepSeek?", dialog.titleText())
-            assertTrue(dialog.action().text.toString().contains("DeepSeek"))
-            dialog.action().performClick()
-            assertEquals(listOf(GroceryIntentPreferences.Mode.DEEPSEEK), writes)
-            assertEquals(GroceryIntentSelection.Enabled(
-                GroceryIntentPreferences.Mode.DEEPSEEK, GroceryIntentContract.INTERPRETED,
-            ), choice)
-            assertTrue(dialog.radioNamed("DeepSeek").isChecked)
-            assertFalse(dialog.hasMessage("DeepSeek on, this phone"))
+            for ((index, mode) in modes.withIndex()) {
+                val name = requireNotNull(mode.providerOrNull()).displayName
+                val before = stored
+                dialog.radioNamed(name).performClick()
+                if (index > 0) {
+                    assertEquals(activity.getString(R.string.matching_provider_switch_title), dialog.titleText())
+                    dialog.action().performClick()
+                }
+                assertEquals(before, stored)
+                assertEquals("Send your list to $name?", dialog.titleText())
+                assertTrue(dialog.action().text.toString().contains(name))
+                if (pick) assertTrue(dialog.hasMessage(activity.getString(R.string.matching_shopper_pick_disclosure, name)))
+                dialog.action().performClick()
+                assertEquals(modes.take(index + 1), writes)
+                assertEquals(GroceryIntentSelection.Enabled(mode, GroceryIntentContract.INTERPRETED,
+                    shopperPreview = preview, shopperPick = pick), read())
+                if (pick) assertEquals("private|shopper-pick-v3|${mode.storedValue}", stored)
+                assertTrue(dialog.radioNamed(name).isChecked)
+                assertFalse(dialog.hasMessage("$name on, this phone"))
+            }
 
             dialog.radioNamed(activity.getString(R.string.matching_standard)).performClick()
             dialog.action().performClick()
-            assertEquals(GroceryIntentSelection.Disabled, choice)
-            assertEquals(1, writes.size)
+            assertEquals(GroceryIntentSelection.Disabled, read())
+            assertEquals(modes, writes)
             assertTrue(dialog.radioNamed(activity.getString(R.string.matching_standard)).isChecked)
         } finally {
             dialog.dismiss()
@@ -305,17 +323,23 @@ class PublicMatchingSettingsDialogTest {
     }
 
     @Test fun internalUnavailableAndFailedOrMismatchedSaveNeverLooksEnabled() = isolated { activity ->
-        for (readbackMode in listOf<GroceryIntentSelection>(
-            GroceryIntentSelection.Unavailable,
-            GroceryIntentSelection.Disabled,
-        )) {
+        val readbacks = mutableListOf<GroceryIntentSelection>(GroceryIntentSelection.Unavailable, GroceryIntentSelection.Disabled)
+        if (BuildConfig.BETA_SHOPPER_PICK_V3_ENABLED) {
+            // Same provider and contract, but a stale text-only grant is not listing consent.
+            val stale = GroceryIntentPreferences.encodeShopperChoice(GroceryIntentPreferences.Mode.OPENAI, shopperPick = false)
+            val earlier = GroceryIntentPreferences.resolveSelection(stale, debug = true, v2Enabled = false,
+                contextEnabled = false, interpretedEnabled = true, shopperPreview = true, shopperPick = false)
+            assertEquals(on.copy(shopperPreview = true), earlier)
+            readbacks += earlier
+        }
+        for (readbackMode in readbacks) {
             var choice: GroceryIntentSelection = GroceryIntentSelection.Unavailable
             var writes = 0
             val dialog = PublicMatchingSettingsDialog(activity, { choice }, { error("Public grant must not be used") },
                 { error("No off action expected") }, internalAllow = { mode ->
                     writes++
                     choice = readbackMode
-                    readbackMode == GroceryIntentSelection.Disabled // true with wrong readback is also rejected
+                    readbackMode != GroceryIntentSelection.Unavailable // true with wrong readback is also rejected
                 }).show()
             try {
                 assertTrue(dialog.hasMessage("Internal test build. Not for public phones."))
