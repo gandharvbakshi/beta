@@ -49,6 +49,11 @@ internal class StandardCartReceipt private constructor(
                 c in 0x2066..0x2069 || Character.isISOControl(c) && c !in setOf(9,10,13) }
         private val separator = Regex("""(?:[ \t]*,[ \t]*(?:(?:and|aur)[ \t]+)?|[ \t]*\r?\n[ \t]*|[ \t]+(?:and|aur)[ \t]+)""", RegexOption.IGNORE_CASE)
         private val previewSeparator = Regex("""[ \t]+""")
+        // v3 preview / v4 detached review only. Match gaps, never split user text.
+        private const val pickJoin = "(?:and|aur|और)"
+        private val pickSeparator = Regex(
+            """(?:[ \t]*(?:[,;](?:[ \t]*\r?\n)?|\r?\n)[ \t]*(?:$pickJoin[ \t]+)?|[ \t]+$pickJoin[ \t]+)""",
+            RegexOption.IGNORE_CASE)
         private fun previewSource(source: String): Boolean = source == source.trim() &&
             !source.equals("and", ignoreCase = true) && !source.equals("aur", ignoreCase = true)
         private fun JsonValue.obj(vararg keys: String) = (this as JsonValue.Obj).members.also { require(it.keys == keys.toSet()) }
@@ -101,7 +106,9 @@ internal class StandardCartReceipt private constructor(
                 val start = words.indexOf(source,end)
                 require(source.isNotBlank() && start >= end)
                 val gap = words.substring(end,start)
-                require(if (i == 0) gap.isBlank() else separator.matches(gap) ||
+                if (allowPickSuggestions) require(previewSource(source) && source != "और")
+                val boundary = if (allowPickSuggestions) pickSeparator else separator
+                require(if (i == 0) gap.isBlank() else boundary.matches(gap) ||
                     (shopperPreview && previewSeparator.matches(gap) &&
                         previewSource(previousSource) && previewSource(source)))
                 end = start + source.length

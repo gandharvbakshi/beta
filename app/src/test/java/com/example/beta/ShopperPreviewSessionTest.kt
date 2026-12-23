@@ -72,6 +72,33 @@ class ShopperPreviewSessionTest {
         assertTrue(runCatching { decode("rice tea", sku = "sku-1") }.isFailure)
     }
 
+    @Test fun only_pick_preview_accepts_complete_rows_across_native_and_multiline_separators() {
+        val pick = ShopperPreviewSession.PICK_CONSENT
+        val text = ShopperPreviewSession.CONSENT
+        fun decode(words: String, consent: String, first: String = "rice", second: String = "tea"): List<String> {
+            val request = requireNotNull(ShopperPreviewSession().begin(words, "home", "openai", consent, 3, 1))
+            val extra = """{"source":"$second","status":"selected","reason":"matched","offer":{"name":"Tea","pack":"250 g","cartUnits":1,"unitPricePaise":3000,"spinId":"spin-2","skuId":"sku-2"}}"""
+            val body = raw(request.requestId).replace(text, consent)
+                .replace("\"source\":\"rice\"", "\"source\":\"$first\"").replace("]}", ",$extra]}")
+            return ShopperPreviewReceipt.decode(body, request).rows.map { it.source }
+        }
+        val expected = listOf("rice", "tea")
+        for (gap in listOf(" और ", ", और ", "; ", "; and ", ",\n", "\r\naur ", "\nand ")) {
+            val words = expected.joinToString(gap)
+            assertEquals(expected, decode(words, pick))
+            assertTrue(words, runCatching { decode(words, text) }.isFailure)
+        }
+        for (consent in listOf(text, pick)) {
+            assertEquals(expected, decode("rice, tea", consent))
+            for (words in listOf("rice without tea", "rice; not tea", "rice 2 tea", "rice or tea",
+                    "rice या tea", "rice,; tea", "rice, tea\u200B", "tea, rice")) {
+                assertTrue(words, runCatching { decode(words, consent) }.isFailure)
+            }
+        }
+        assertTrue(runCatching { decode("और, tea", pick, first = "और") }.isFailure)
+        assertTrue(runCatching { decode("rice, और", pick, second = "और") }.isFailure)
+    }
+
     @Test fun fresh_consent_only_and_standard_retry_cannot_activate_shopper() {
         fun read(raw: String?, pilot: Boolean = true) =
             GroceryIntentPreferences.resolveSelection(raw, debug=true, v2Enabled=false, contextEnabled=false,
