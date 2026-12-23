@@ -2,6 +2,12 @@ package com.example.beta
 
 private const val POLITE = "(?:(?:please|kindly)\\s+)?(?:(?:can|could|would)\\s+you\\s+(?:(?:please|kindly)\\s+)?)?"
 
+// Consume courtesy only together with an actual shopping verb, never a stand-alone "can".
+internal val groceryLeadingShoppingCommand = Regex(
+    "^(?:\\s*${POLITE}(?:get\\s+me|pick\\s+up|order|buy|add|get|fetch|bring)\\b[\\s,]*)+",
+    RegexOption.IGNORE_CASE,
+)
+
 // Shared with parser retrieval and closed-request role classification. Keep
 // this request-only: expanding it requires the role-boundary safety tests too.
 internal const val GROCERY_FIRST_PERSON_REQUEST = "i\\s+(?:want|need|would\\s+like)"
@@ -137,19 +143,23 @@ private fun initialListRequestPrefix(
     if (ordered.zipWithNext().any { (left, right) -> left.endUtf16 > right.startUtf16 }) return null
     val first = ordered.first().startUtf16
     val prefix = instruction.substring(0, first)
-    if (prefix.length !in 1..MAX_NEUTRAL_CLAUSE_CODE_POINTS ||
-        prefix.any { (it != '\t' && it.code < 32) || it.code == 127 }) return null
+    if (prefix.length !in 1..MAX_NEUTRAL_CLAUSE_CODE_POINTS) return null
+    if (prefix.all { it.code < 128 } && INITIAL_DIRECT_LIST_COLON_FRAME.matches(prefix))
+        return GroceryIntentCoverageSpan(0, first)
+    if (prefix.any { (it != '\t' && it.code < 32) || it.code == 127 }) return null
     // Unicode inventory separators belong only to this complete envelope;
     // existing grammars keep their original ASCII boundary.
     if (prefix.all { it == '\t' || it.code in 32..126 || it in "\u2014\u2013\u2012" } &&
         INITIAL_EDITORIAL_ENVELOPE.matches(prefix.trimStart(' ', '\t'))) {
         return GroceryIntentCoverageSpan(0, first)
     }
+    val frame = prefix.trimStart(' ', '\t')
+    val heading = INITIAL_SHOPPING_FRAME.matchAt(frame, 0)
     if (prefix.any { it.code > 126 } ||
-        !(INITIAL_LIST_REQUEST.matches(prefix.trimStart(' ', '\t')) ||
-            INITIAL_LIST_NARRATION.matches(prefix.trimStart(' ', '\t')) ||
-            INITIAL_SHOPPING_FRAME.matches(prefix.trimStart(' ', '\t')) ||
-            neutralInitialRequestFrame(prefix.trimStart(' ', '\t')))) return null
+        !(INITIAL_LIST_REQUEST.matches(frame) || INITIAL_LIST_NARRATION.matches(frame) ||
+            INITIAL_SHOPPING_FRAME.matches(frame) || neutralInitialRequestFrame(frame) ||
+            (heading != null && heading.value.trimEnd(' ', '\t').last() in ",:" &&
+                groceryIntentDirectListRequestGap(frame.substring(heading.range.last + 1))))) return null
     return GroceryIntentCoverageSpan(0, first)
 }
 
@@ -328,9 +338,13 @@ internal fun listTransitionSpans(
     // A long-dash closer owns only the ENTIRE original suffix immediately
     // after the last primary. Never search past an omitted product or claim.
     val suffix = instruction.substring(lastEnd)
+    if (standaloneGratitudeSuffix(suffix) != null) spans += GroceryIntentCoverageSpan(lastEnd, instruction.length)
     // Own only the final request word, never change the item or turn a
     // conditional, missing list member, or negative request into a purchase.
-    if (positiveListRequestEnd.matches(suffix) && instruction.substring(0, ordered.first().startUtf16).isBlank() &&
+    if (positiveListRequestEnd.matches(suffix) && instruction.substring(0, ordered.first().startUtf16).let { prefix ->
+            prefix.isBlank() || (prefix.length <= 180 && prefix.all { it == '\t' || it.code in 32..126 } &&
+                completeSpokenGreeting.matches(prefix))
+        } &&
         ordered.zipWithNext().all { (a, b) -> SNACK_MEMBER_GAP.matches(instruction.substring(a.endUtf16, b.startUtf16)) } &&
         ordered.all { item ->
             val text = instruction.substring(item.startUtf16, item.endUtf16)
@@ -902,10 +916,12 @@ internal fun groceryIntentTerminalCommaCartRequest(
     val sentence = instruction.substring(sentenceStart, owner.endUtf16)
     // Original text only, never assembled after masking a quote or lost item.
     if (!Regex("[A-Za-z0-9 \\t,.-]+").matches(sentence) ||
-        instruction.any { it in "\"'`“”‘’()[]{}" } ||
-        CART_REPORTED_CONTEXT.containsMatchIn(instruction)) return null
+        groceryIntentHasLiteralContext(instruction)) return null
     return GroceryIntentCoverageSpan(owner.endUtf16, instruction.length)
 }
+
+internal fun groceryIntentHasLiteralContext(text: String): Boolean =
+    text.any { it in "\"'`“”‘’()[]{}" } || CART_REPORTED_CONTEXT.containsMatchIn(text)
 
 private val CART_REPORTED_CONTEXT = Regex(
     "\\b(?:say|says|said|saying|read|reads|reading|write|writes|writing|written|" +
@@ -1091,20 +1107,74 @@ private const val SPOKEN_LIST_GREETING =
         "suno(?:[ \\t]+ji)?|suniye|didi|arre)[ \\t]*,[ \\t]*)?"
 
 private val standardTerminalRequest = Regex("\\s+(?:chahiye|chaahiye|mangao|lao|le\\s+aao)[ \\t]*[.!।]?$", RegexOption.IGNORE_CASE)
+private val terminalBringRequest = Regex("[ \\t]+$HINDI_BRING_REQUEST[ \\t]*[.!।]?$", RegexOption.IGNORE_CASE)
 private val positiveListRequestEnd = Regex("[ \\t]+(?:chahiye|chaahiye)[ \\t]*[.!।]?[ \\t]*$", RegexOption.IGNORE_CASE)
+private val completeSpokenGreeting = Regex(SPOKEN_LIST_GREETING, RegexOption.IGNORE_CASE)
+/** A salutation emitted as its own grocery has no proven purchase intent. Keep
+ * the original draft for review rather than searching it or silently deleting it. */
+internal fun possibleGreetingWasEmitted(instruction: String, firstRow: String): Boolean {
+    val frame = completeSpokenGreeting.matchAt(instruction.trimStart(), 0)?.value ?: return false
+    return frame.isNotEmpty() && frame.substringBefore(',').trim().equals(firstRow.trim(), ignoreCase = true)
+}
 internal fun affirmativeListEndStart(instruction: String) = positiveListRequestEnd.find(instruction)?.range?.first
 private val listEndScopeOperator = unicodeEvidenceRegex("[,;:!?।]|(?<![\\p{L}\\p{M}\\p{N}_])(?:and|aur|or|ya|if|unless|only|agar|और|या|अगर|नहीं|मत)(?![\\p{L}\\p{M}\\p{N}_])")
 internal fun affirmativeRequestMember(text: String) = !listEndScopeOperator.containsMatchIn(text) &&
     !propertyHasUnprovedNegation(text) && !negatedTerminalRequest.containsMatchIn(text) && !intentV2HasCorrectionCue(text)
-private val detachedGreetingBeforeAmount = Regex("^$SPOKEN_LIST_GREETING(?=[1-9][0-9]*[ \\t])", RegexOption.IGNORE_CASE)
+
+/** The parser and the source validator must agree on the SAME original shopping
+ * body. A desire verb belongs to the whole list only when every member is a
+ * separately bound retail request and nothing except a separator lies between.
+ * Never treat the greeting, list link or desire verb as global stopwords. */
+internal fun standardAffirmativeRetailList(instruction: String, members: List<String>): String? {
+    if (members.size !in 2..50 || instruction.length > 6000) return null
+    val end = affirmativeListEndStart(instruction) ?: return null
+    if (groceryIntentHasLiteralContext(instruction) || isPartOfRequirementModal(instruction, end)) return null
+    val spans = members.map { member ->
+        if (!affirmativeRequestMember(member) || standardRetailSlots(member) == null && sourcePacketCountSyntax(member) == null) return null
+        bindGroceryIntentProductSource(instruction, member) ?: return null
+    }
+    val first = spans.first().startUtf16
+    if (end != spans.last().endUtf16 || !completeSpokenGreeting.matches(instruction.substring(0, first)) ||
+        spans.zipWithNext().any { (a,b) -> a.endUtf16 >= b.startUtf16 ||
+            !standardRetailListGap.matches(instruction.substring(a.endUtf16, b.startUtf16)) }) return null
+    return instruction.substring(first, end).takeIf { it == standardGroceryRequestBody(instruction) }
+}
+
+private val standardRetailListGap = Regex("[ \\t]+(?:and|aur)[ \\t]+|[ \\t]*[,;][ \\t]*(?:(?:and|aur)[ \\t]+)?", RegexOption.IGNORE_CASE)
+private val startsDigitCount = Regex("[1-9][0-9]*[ \\t]")
+private fun startsSpokenRetailCount(body: String): Boolean {
+    val word = body.takeWhile(Char::isLetter)
+    if (word.isEmpty() || body.getOrNull(word.length) !in listOf(' ', '\t')) return false
+    val amount = parseIntentCorrectionAmount(word) ?: return false
+    if (amount.stripTrailingZeros().scale() > 0 || amount > 20.toBigDecimal()) return false
+    val rest = body.substring(word.length).trimStart(' ', '\t')
+    val form = retailCountContainerPattern.matchAt(rest, 0) ?: return false
+    return rest.getOrNull(form.range.last + 1) in listOf(' ', '\t') &&
+        rest.substring(form.range.last + 1).isNotBlank()
+}
+private val startsExplicitShoppingRequest = Regex("(?:please[ \\t]+)?$REQUEST[ \\t]+(?=\\S)", RegexOption.IGNORE_CASE)
 private val negatedTerminalRequest = Regex("(?:^|\\s)(?:nahi[n]?|nhi|nai|naa?|mat|no|not|never|don['’]t)$", RegexOption.IGNORE_CASE)
 
 /** A detached greeting is background only inside a complete measured shopping request. */
-internal fun standardGroceryRequestBody(text: String): String {
-    val suffix = standardTerminalRequest.find(text) ?: return text
-    val body = text.substring(0, suffix.range.first)
+internal fun standardGroceryRequestBody(text: String, keepRawEnding: (String) -> Boolean = { false }): String {
+    // Share the interpreted path's closed, delimited shopping frames. Only
+    // detach one when the remainder explicitly starts its own shopping request.
+    val frame = INITIAL_SHOPPING_FRAME.matchAt(text, 0)
+    val request = if (frame != null && startsExplicitShoppingRequest.matchAt(text, frame.range.last + 1) != null)
+        text.substring(frame.range.last + 1) else text
+    val ordinarySuffix = standardTerminalRequest.find(request)
+    val suffix = ordinarySuffix ?: terminalBringRequest.find(request) ?: return request
+    if (isPartOfRequirementModal(request, suffix.range.first) || keepRawEnding(request)) return request
+    val body = request.substring(0, suffix.range.first)
     if (negatedTerminalRequest.containsMatchIn(body)) return text
-    return body.replaceFirst(detachedGreetingBeforeAmount, "")
+    val greeting = completeSpokenGreeting.matchAt(body, 0)
+    if (greeting != null && greeting.value.isNotEmpty()) {
+        val spoken = body.substring(greeting.range.last + 1)
+        if ((startsDigitCount.matchAt(spoken, 0) != null || startsSpokenRetailCount(spoken)) &&
+            (ordinarySuffix != null || !groceryIntentUncertainScope.containsMatchIn(spoken) &&
+                !propertyHasUnprovedNegation(spoken) && !intentV2HasCorrectionCue(spoken))) return spoken
+    }
+    return if (ordinarySuffix != null) body else request
 }
 
 private const val LIST_WRITING_MANNER = "(?:slowly|clearly|carefully)"
@@ -1269,11 +1339,17 @@ private val FRAME_HINDI = Regex(
 )
 // Also used for closed-request role classification; no timing, source, product,
 // quantity or conditional slots may be added without reviewing that boundary.
-private const val DIRECT_LIST_REQUEST_GAP =
+private const val DIRECT_LIST_REQUEST_VERBS = "(?:get|bring|buy|order|add|pick[ ]+up)"
+private const val DIRECT_LIST_REQUEST_FRAME =
     "[ ]*(?:(?:please|kindly)[ ]+)?" +
         "(?:(?:can|could|would)[ ]+you[ ]+(?:(?:please|kindly)[ ]+)?)?" +
-        "(?:get|bring|buy|order|add|pick[ ]+up)[ ]+"
+        DIRECT_LIST_REQUEST_VERBS
+private const val DIRECT_LIST_REQUEST_GAP = DIRECT_LIST_REQUEST_FRAME + "[ ]+"
 private val DIRECT_LIST_REQUEST = Regex(DIRECT_LIST_REQUEST_GAP, RegexOption.IGNORE_CASE)
+private val INITIAL_DIRECT_LIST_COLON_FRAME = Regex(
+    DIRECT_LIST_REQUEST_FRAME + "[ \\t]*:[ \\t]*(?:\\r?\\n[ \\t]*)?",
+    RegexOption.IGNORE_CASE,
+)
 // Present-tense narration about the owner's document, never delivery placement.
 private val EDITORIAL_PLACEMENT_PREFIX = Regex(
     "[ ]*(?:i[ ]+am|i'm|we[ ]+are|we're)[ ]+(?:leaving|placing|putting)[ ]+" +
@@ -1294,6 +1370,28 @@ private val EDITORIAL_SECTION_UNSAFE = ("no not without except unless if only in
     "first then tomorrow today yesterday before after").split(" ").toSet()
 private const val LIST_GRATITUDE = "(?:(?:thank[ \\t]+you|thanks)(?:[ \\t]+very[ \\t]+much)?|" +
     "dhanyavaad|shukriya|appreciate[ \\t]+it|much[ \\t]+appreciated)"
+private val listGratitude = Regex("$LIST_GRATITUDE[.!?]*", RegexOption.IGNORE_CASE)
+
+private fun isListGratitude(text: String) = text.length in 1..MAX_NEUTRAL_CLAUSE_CODE_POINTS &&
+    (listGratitude.matches(text) || TERMINAL_HELP_GRATITUDE.matches(text))
+
+private fun standaloneGratitudeSuffix(suffix: String): String? {
+    if (suffix.length !in 2..MAX_NEUTRAL_CLAUSE_CODE_POINTS) return null
+    val edge = suffix.trim(' ', '\t')
+    if (edge.firstOrNull() !in listOf(',', ';')) return null
+    return edge.drop(1).trim(' ', '\t').takeIf(::isListGratitude)
+}
+
+/** A parser row may be closing speech, but only when it literally occupies the
+ * complete suffix after a uniquely located item and the rest of the list is accounted for. */
+internal fun hasTerminalGratitudeRow(instruction: String, rows: List<String>): Boolean {
+    if (rows.size !in 2..51 || !isListGratitude(rows.last())) return false
+    val kept = rows.dropLast(1)
+    val last = bindGroceryIntentProductSource(instruction, kept.last(), 6000) ?: return false
+    val tail = standaloneGratitudeSuffix(instruction.substring(last.endUtf16)) ?: return false
+    return tail.trimEnd('.', '!', '?') == rows.last().trimEnd('.', '!', '?') &&
+        groceryIntentParserClauseScopeProven(instruction.substring(0, last.endUtf16), kept)
+}
 private const val LIST_COMPLETION = "(?:that(?:'s|[ \\t]+is)[ \\t]+(?:all|everything)(?:[ \\t]+for[ \\t]+today)?|" +
     "that[ \\t]+(?:should|will)[ \\t]+cover[ \\t]+(?:this|the)[ \\t]+(?:week|month)|" +
     "(?:theek|thik)[ \\t]+hai[ \\t]*,[ \\t]*bas|" +

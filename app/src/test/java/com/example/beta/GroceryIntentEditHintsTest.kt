@@ -31,6 +31,15 @@ class GroceryIntentEditHintsTest {
         assertTrue(GroceryIntentEditHints.fromLocal(original,rows+row(phrase),listOf(phrase)).isEmpty())
     }
 
+    @Test fun interpretedRejectionMayHighlightWholeOriginalRowWithItsOwnNeutralPrefix() {
+        val source = "Kitchen ke liye 2 scrub pads, one soap"
+        val firstRow = "Kitchen ke liye 2 scrub pads"
+        val hint = envelope(source, range(source, firstRow))
+        assertEquals(listOf(quote(source, firstRow)), GroceryIntentEditHints.fromRejection(source, hint))
+        rejected(source.replace("one soap", "two soaps"), hint)
+        rejected(source, envelope(source, range(source, "2 scrub pads")))
+    }
+
     @Test fun validRangesUseUtf16AndPreserveTheExactOriginalGraphemes() {
         val s="🛒 bread, आधा किलो दही, fresh peas"
         val p="आधा किलो दही"

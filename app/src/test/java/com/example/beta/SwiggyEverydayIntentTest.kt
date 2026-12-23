@@ -190,20 +190,24 @@ class SwiggyEverydayIntentTest {
             avoidPhrases = listOf("sugar"),
         )
 
-        assertFalse(isSwiggyCandidateAllowed(item, candidate("Unsweetened Tea")))
-        assertTrue(isSwiggyCandidateAllowed(item, candidate("Sugar-Free Tea")))
-        assertTrue(isSwiggyCandidateAllowed(item, candidate("Tea Zero Sugar")))
-        assertFalse(isSwiggyCandidateAllowed(item, candidate("Green Tea")))
-        assertFalse(isSwiggyCandidateAllowed(item, candidate("Tea No Added Sugar")))
+        val tea = originalDietOffer("Sugar-Free Tea")
+        assertFalse(isSwiggyCandidateAllowed(item, tea.copy(catalogueIngredients = null)))
+        assertFalse(isSwiggyCandidateAllowed(item, tea.copy(skuId = "other-sku")))
+        assertFalse(isSwiggyCandidateAllowed(item, originalDietOffer("Unsweetened Tea")))
+        assertTrue(isSwiggyCandidateAllowed(item, tea))
+        assertTrue(isSwiggyCandidateAllowed(item, originalDietOffer("Tea Zero Sugar")))
+        assertFalse(isSwiggyCandidateAllowed(item, originalDietOffer("Green Tea")))
+        assertFalse(isSwiggyCandidateAllowed(item, originalDietOffer("Tea No Added Sugar")))
+        assertFalse(isSwiggyCandidateAllowed(item, originalDietOffer("Sugar-Free Tea", "Contains sugar")))
 
         val juiceWithoutSugar = ParsedItem(
             rawText = "juice without sugar",
             query = "juice",
             avoidPhrases = listOf("sugar"),
         )
-        assertFalse(isSwiggyCandidateAllowed(juiceWithoutSugar, candidate("Unsweetened Apple Juice")))
-        assertTrue(isSwiggyCandidateAllowed(juiceWithoutSugar, candidate("Sugar-Free Apple Juice")))
-        assertTrue(isSwiggyCandidateAllowed(juiceWithoutSugar, candidate("Apple Juice Zero Sugar")))
+        assertFalse(isSwiggyCandidateAllowed(juiceWithoutSugar, originalDietOffer("Unsweetened Apple Juice")))
+        assertTrue(isSwiggyCandidateAllowed(juiceWithoutSugar, originalDietOffer("Sugar-Free Apple Juice")))
+        assertTrue(isSwiggyCandidateAllowed(juiceWithoutSugar, originalDietOffer("Apple Juice Zero Sugar")))
         assertAllowed("unsweetened apple juice", "Unsweetened Apple Juice")
     }
 

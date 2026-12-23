@@ -106,23 +106,34 @@ internal fun swiggyIngredientClaimAlarms(label: String, includeProcessing: Boole
 // V1 can carry these already-supported dietary forms in the product name,
 // without typed ingredient provenance. Reuse the same absence semantics at
 // selection/final review; do not interpret the Sugar Free brand as an allergen.
-private val dietaryAbsenceForm = Regex("(?<![\\p{L}\\p{M}\\p{N}_])(lactose|gluten)[ \\t_\\-\\u2010-\\u2015]*free(?![\\p{L}\\p{M}\\p{N}_])",
+private val dietaryAbsenceForm = Regex("(?<![\\p{L}\\p{M}\\p{N}_])(lactose|gluten|sugar)[ \\t_\\-\\u2010-\\u2015]*free(?![\\p{L}\\p{M}\\p{N}_])",
     RegexOption.IGNORE_CASE)
 private fun normalizedDietaryForm(field: String) = dietaryAbsenceForm.replace(field) { it.groupValues[1] + " free" }
 
 internal fun swiggyDietaryFormsAgree(item: com.example.beta.automation.ParsedItem,
     candidate: SwiggyMcpClient.RecommendationCandidate, primary: String): Boolean {
-    val operands = mutableSetOf<String>()
+    val predicates = linkedSetOf<IngredientPredicate>()
+    val standaloneMaker = swiggyIdentityTokens(item.query) == setOf("sugarfree")
     for (source in listOfNotNull(item.rawText, item.intentQuantityProvenance?.primaryText, item.query, item.strictMatchPhrase).distinct()) {
+        val normalized = normalizedDietaryForm(source)
         for (claim in dietaryAbsenceForm.findAll(source)) {
             val term = claim.groupValues[1].lowercase(java.util.Locale.ROOT)
+            if (term == "sugar") continue  // Also has zero-sugar and named-maker readings below.
             val predicate = IngredientPredicate(IngredientPredicateOperator.ABSENT, term)
-            if (!swiggyHasIngredientPredicate(normalizedDietaryForm(source), predicate)) return false
-            operands += term
+            if (!swiggyHasIngredientPredicate(normalized, predicate)) return false
+            predicates += predicate
+        }
+        if (!standaloneMaker && normalized.contains("sugar", ignoreCase = true)) {
+            // Reuse the same property identities used in ranking. A named food's
+            // label must satisfy the full, SKU-bound ingredient check, not just title matching.
+            val properties = swiggyIdentityTokens(normalized)
+            for ((key, operator) in sugarPropertyOperators) if (key in properties) {
+                val predicate = IngredientPredicate(operator, "sugar")
+                if (!swiggyHasIngredientPredicate(normalized, predicate)) return false
+                predicates += predicate
+            }
         }
     }
-    val predicates = linkedSetOf<IngredientPredicate>()
-    operands.forEach { predicates += IngredientPredicate(IngredientPredicateOperator.ABSENT, it) }
     item.avoidPhrases.map { it.trim().lowercase(java.util.Locale.ROOT) }
         .filter { it in setOf("sugar", "gluten", "lactose") }
         .forEach { predicates += IngredientPredicate(IngredientPredicateOperator.ABSENT, it) }
@@ -132,8 +143,33 @@ internal fun swiggyDietaryFormsAgree(item: com.example.beta.automation.ParsedIte
     val fields = (listOf(primary) + swiggyRawCatalogueFields(candidate).drop(1) + skuFields)
         .map(::normalizedDietaryForm).distinct()
     if (predicates.any { it.operand == "sugar" } && fields.any(::swiggyHasSugarContradiction)) return false
-    return swiggyIngredientPredicatesMatchFields(fields, predicates.toList())
+    return candidate.ingredientClaimsBelongToProduct(fields, predicates.toList())
 }
+
+private val sugarPropertyOperators = mapOf("sugarfree" to IngredientPredicateOperator.ABSENT,
+    "noaddedsugar" to IngredientPredicateOperator.NO_ADDITION)
+
+// Verify the original complete fields first: a maker cannot hide a warning. For positive
+// proof, at least one original field must still make the claim in an intact non-maker span.
+// Splitting (not rejoining) prevents two fragments around a brand from making a new claim.
+internal fun SwiggyMcpClient.RecommendationCandidate.ingredientClaimsBelongToProduct(
+    fields: List<String>, predicates: List<IngredientPredicate>,
+): Boolean {
+    if (catalogueBrandUncertain || !swiggyIngredientPredicatesMatchFields(fields, predicates)) return false
+    val brand = catalogueBrand ?: return true
+    if (brand.source != "search_variation" || brand.spinId != spinId || skuId == null || brand.skuId != skuId ||
+        brand.name.length !in 1..120) return false
+    val letters = makerEvidenceLetter.findAll(brand.name).map { Regex.escape(it.value) }.toList()
+    if (letters.isEmpty()) return false
+    val maker = Regex("(?<![\\p{L}\\p{M}\\p{N}])" + letters.joinToString("[^\\p{L}\\p{M}\\p{N}]*+") +
+        "(?![\\p{L}\\p{M}\\p{N}])", RegexOption.IGNORE_CASE)
+    return predicates.all { claim -> fields.any { field ->
+        swiggyHasIngredientPredicate(field, claim) && (!maker.containsMatchIn(field) ||
+            maker.split(field).any { part -> part.isNotBlank() && swiggyHasIngredientPredicate(part, claim) })
+    } }
+}
+
+private val makerEvidenceLetter = Regex("[\\p{L}\\p{M}\\p{N}]")
 
 /** Same-SKU catalogue evidence only: individual fields prove, their join only vetoes. */
 internal fun swiggyIngredientPredicatesMatchFields(
@@ -153,10 +189,27 @@ internal fun swiggyIngredientPredicatesMatchFields(
             predicate.operand,
         )
         textFields.any { swiggyHasIngredientPredicate(it, predicate) } &&
-            textFields.none { swiggyHasIngredientPredicate(it, opposite) } &&
+            (predicate.operator != IngredientPredicateOperator.NO_ADDITION ||
+                textFields.none { unaccountedAddition(it, predicate) }) &&
+            (opposite in typedPredicates || textFields.none { swiggyHasIngredientPredicate(it, opposite) }) &&
             swiggyHasIngredientPredicate(joined, predicate)
     }
 }
+
+/** A verified "no added X" can coexist with naturally occurring X. It cannot
+ * erase a separate, unaccounted-for addition of X in the same seller clause. */
+private fun unaccountedAddition(field: String, predicate: IngredientPredicate): Boolean {
+    if (!additionWord.containsMatchIn(field)) return false
+    val operand = Regex("(?<![\\p{L}\\p{M}\\p{N}_])" +
+        predicate.operand.split(' ').joinToString("[\\s-]+") { Regex.escape(it) } + "(?![\\p{L}\\p{M}\\p{N}_])",
+        RegexOption.IGNORE_CASE)
+    val residual = swiggyIngredientAbsencePatterns(predicate.literalExclusion())
+        .fold(field.lowercase(java.util.Locale.ROOT)) { text, claim -> claim.replace(text, " ") }
+    return claimClause.split(residual).any { additionWord.containsMatchIn(it) && operand.containsMatchIn(it) }
+}
+
+private val additionWord = Regex("""(?i)\badded\b""")
+private val claimClause = Regex("""[,;:.!?\n()]""")
 
 /** Literal text evidence only; this is not an allergy or ingredient-safety guarantee. */
 internal fun swiggyZeroPercentIngredientPattern(ingredient: String): Regex {

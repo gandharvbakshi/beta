@@ -38,6 +38,7 @@ tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
     inputs.property("betaIntentV2ReplayFile", replayV2File)
     inputs.property("betaCatalogueReplayFiles", catalogueReplayFiles)
     val contextDiagnosticFiles = listOf("BETA_CONTEXT_DIAGNOSTIC_FILE", "BETA_CONTEXT_RUNTIME_DIAGNOSTIC_FILE",
+        "BETA_STANDARD_SYNTHETIC_REPLAY",
         "BETA_CONTEXT_RUNTIME_CASES_FILE", "BETA_CONTEXT_COMPLETE_DRAFT_FILE",
         "BETA_CONTEXT_COMPLETE_DRAFT_REPORT_FILE", "BETA_CONTEXT_NAME_READING_FILE",
         "BETA_CONTEXT_NAME_READING_REPORT_FILE", "BETA_CONTEXT_PHONE_REPLAY_FILES",
@@ -118,6 +119,9 @@ android {
     }
 
     defaultConfig {
+        // A separate, opt-in server-owned cart plan; never promotes the private display preview.
+        buildConfigField("boolean", "BETA_STANDARD_CART_PLAN_ENABLED",
+            configValue("BETA_STANDARD_CART_PLAN_ENABLED", "false").equals("true", ignoreCase = true).toString())
         // Explicit, OFF-default contract rollout. Never silently negotiate down.
         buildConfigField("boolean", "BETA_INTENT_V2_ENABLED", intentV2Enabled.toString())
         buildConfigField("boolean", "BETA_INTENT_CONTEXT_ENABLED", intentContextEnabled.toString())
@@ -155,11 +159,45 @@ android {
 
     buildTypes {
         debug {
+            val shopperPreview = configValue("BETA_SHOPPER_PREVIEW_ENABLED", "false").equals("true", true)
+            val shopperPickV3 = configValue("BETA_SHOPPER_PICK_V3_ENABLED", "false").equals("true", true)
+            require(!shopperPickV3 || shopperPreview) { "Shopper Pick v3 requires the private shopper preview build." }
+            if (shopperPreview) require(intentInterpretedEnabled && !publicOpenAiEnabled &&
+                configValue("BETA_STANDARD_CART_PLAN_ENABLED", "false").equals("true", true) &&
+                configValue("BETA_SWIGGY_CHECKOUT_ENABLED", "true").equals("false", true) &&
+                !configValue("betaStandardServerReview", "false").equals("true", true)) {
+                "Private previews require internal consent, Standard plans, no parallel review and checkout off."
+            }
+            buildConfigField("boolean", "BETA_SHOPPER_PREVIEW_ENABLED", shopperPreview.toString())
+            buildConfigField("boolean", "BETA_SHOPPER_PICK_V3_ENABLED", shopperPickV3.toString())
+            buildConfigField("boolean", "BETA_STANDARD_SERVER_REVIEW",
+                configValue("betaStandardServerReview", "false").equals("true", ignoreCase = true).toString())
+            buildConfigField("boolean", "BETA_QUANTITY_ROLE_ENABLED",
+                configValue("BETA_QUANTITY_ROLE_ENABLED", "false").equals("true", ignoreCase = true).toString())
+            buildConfigField("boolean", "BETA_COUNTED_INDIVIDUALS_ENABLED",
+                configValue("BETA_COUNTED_INDIVIDUALS_ENABLED", "false").equals("true", ignoreCase = true).toString())
+            buildConfigField("boolean", "BETA_PACKET_READING_PREVIEW",
+                configValue("BETA_PACKET_READING_PREVIEW", "false").equals("true", ignoreCase = true).toString())
+            buildConfigField("boolean", "BETA_NAMED_METRIC_PREVIEW",
+                configValue("BETA_NAMED_METRIC_PREVIEW", "false").equals("true", ignoreCase = true).toString())
+            buildConfigField("boolean", "BETA_SHARED_SELLER_FACT_PREVIEW",
+                configValue("BETA_SHARED_SELLER_FACT_PREVIEW", "false").equals("true", ignoreCase = true).toString())
+            buildConfigField("boolean", "BETA_SERVER_BASKET_REVIEW",
+                configValue("BETA_SERVER_BASKET_REVIEW", "false").equals("true", ignoreCase = true).toString())
             buildConfigField("String", "BETA_FEEDBACK_API_KEY", buildConfigString(feedbackApiKey))
             buildConfigField("String", "BETA_BACKEND_API_KEY", buildConfigString(backendApiKey))
         }
         release {
+            buildConfigField("boolean", "BETA_SHOPPER_PREVIEW_ENABLED", "false")
+            buildConfigField("boolean", "BETA_SHOPPER_PICK_V3_ENABLED", "false")
+            buildConfigField("boolean", "BETA_STANDARD_SERVER_REVIEW", "false")
+            buildConfigField("boolean", "BETA_QUANTITY_ROLE_ENABLED", "false")
             isMinifyEnabled = false
+            buildConfigField("boolean", "BETA_COUNTED_INDIVIDUALS_ENABLED", "false")
+            buildConfigField("boolean", "BETA_PACKET_READING_PREVIEW", "false")
+            buildConfigField("boolean", "BETA_NAMED_METRIC_PREVIEW", "false")
+            buildConfigField("boolean", "BETA_SHARED_SELLER_FACT_PREVIEW", "false")
+            buildConfigField("boolean", "BETA_SERVER_BASKET_REVIEW", "false")
             buildConfigField("String", "BETA_FEEDBACK_API_KEY", buildConfigString(feedbackApiKey))
             buildConfigField("String", "BETA_BACKEND_API_KEY", buildConfigString(backendApiKey))
             signingConfigs.findByName("release")?.let {

@@ -497,10 +497,10 @@ class SwiggyOrdinaryPackReviewFlowTest {
 
         val first = request()
         val rebuilt = request()
-        val firstReceipt = requireNotNull(first.sourceItems.single().intentQuantityProvenance?.terminalContext)
-        val rebuiltReceipt = requireNotNull(rebuilt.sourceItems.single().intentQuantityProvenance?.terminalContext)
-        assertEquals(source, first.sourceItems.single().rawText)
-        assertEquals(source, rebuilt.sourceItems.single().rawText)
+        val firstReceipt = requireNotNull((first.origin as SwiggyCartReviewOrigin.Parsed).items.single().intentQuantityProvenance?.terminalContext)
+        val rebuiltReceipt = requireNotNull((rebuilt.origin as SwiggyCartReviewOrigin.Parsed).items.single().intentQuantityProvenance?.terminalContext)
+        assertEquals(source, (first.origin as SwiggyCartReviewOrigin.Parsed).items.single().rawText)
+        assertEquals(source, (rebuilt.origin as SwiggyCartReviewOrigin.Parsed).items.single().rawText)
         assertEquals(first.requestedItems, rebuilt.requestedItems)
         assertFalse("a new interpretation must bind a new receipt", firstReceipt === rebuiltReceipt)
         assertFalse("identical visible quantities do not make interpretation consent interchangeable",
@@ -548,7 +548,7 @@ class SwiggyOrdinaryPackReviewFlowTest {
                     val request = requireNotNull(SwiggyCartReviewRequest.buildContext(basket, mapOf(0 to candidate), emptySet()))
                     assertEquals(1, request.requestedItems.single().quantity)
                     assertEquals(candidate.skuId, request.requestedItems.single().skuId)
-                    assertEquals(source, request.sourceItems.single().rawText)
+                    assertEquals(source, (request.origin as SwiggyCartReviewOrigin.Parsed).items.single().rawText)
                     assertEquals(source, request.quantityProposals.single().source)
                     assertEquals(1, request.quantityProposals.single().quantity)
 

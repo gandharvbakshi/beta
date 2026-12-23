@@ -7,6 +7,16 @@ import com.example.beta.automation.Quantity
 import org.junit.Assert.*
 import org.junit.Test
 
+// Same two seller receipts as the negotiated recommendation wire: title and sale size
+// are bound independently to the current variation, not taken from its display label.
+internal fun RecommendationCandidate.withTestSaleReceipts(title:String,size:String):RecommendationCandidate {
+    val sku=requireNotNull(skuId)
+    return copy(merchandiseEvidenceRequested=true,
+        catalogueIngredients=sellerTitleFixture(spinId,sku,title,size),
+        catalogueQuantity=CatalogueQuantityEvidence(1,"search_variation",spinId,sku,
+            CatalogueQuantityFields(variantName=size,packSize=size)))
+}
+
 /** Safety contract only: a held result is NOT a usable-basket success. Existing
  * identity/provenance tests use this instead of assuming a bare count is a SKU count. */
 internal fun swiggyCountResolutionDiagnostic(item: ParsedItem, candidate: RecommendationCandidate): String {
@@ -118,9 +128,20 @@ class SwiggyCartQuantityResolutionTest {
     }
 
     @Test fun bareCountsOfferKnownRetailPacksButCannotEnterExactConversion() {
-        for ((name, size) in listOf("carrot" to "500 g", "milk" to "500 ml", "soap" to "100 g")) {
+        // A weight-labelled bag does not establish two individual carrots. An
+        // independently evidenced one-piece SKU can conserve the count for review.
+        val carrots = ParsedItem("2 carrot","carrot",Quantity.Count(2))
+        val weighed = RecommendationCandidate("carrot-sku","carrot 500 g",skuId="current")
+        assertTrue(resolveSwiggyCartQuantity(carrots,weighed) is SwiggyCartQuantityResolution.Held)
+        assertEquals(SwiggyContentHold.UNVERIFIED_PRODUCE_KIND,swiggyCatalogueContentHold(carrots,weighed))
+        assertThrows(IllegalStateException::class.java) { swiggyPreviewItemFromParsedItem(weighed,carrots) }
+        val single = RecommendationCandidate("carrot-single","Carrot",skuId="piece").withTestSaleReceipts("Carrot","1 piece")
+        assertReviewedRetailProposal(carrots,single,2)
+        for ((name, size) in listOf("milk" to "500 ml", "soap" to "100 g")) {
             val item = ParsedItem("2 $name", name, Quantity.Count(2))
             val candidate = RecommendationCandidate("$name-sku", "$name $size", skuId = "current")
+            assertTrue(swiggyCountResolutionDiagnostic(item,candidate),
+                resolveSwiggyCartQuantity(item,candidate) is SwiggyCartQuantityResolution.RetailProposal)
             val proposal = resolveSwiggyCartQuantity(item, candidate) as SwiggyCartQuantityResolution.RetailProposal
             assertEquals(2, proposal.cartUnits)
             assertEquals(size, proposal.packSize)
@@ -150,10 +171,18 @@ class SwiggyCartQuantityResolutionTest {
         assertTrue(resolveSwiggyCartQuantity(checkedBundle, bundle) is SwiggyCartQuantityResolution.Held)
         assertThrows(IllegalArgumentException::class.java) { swiggyRequestedCartQuantity(checkedBundle, bundle) }
         val litre = ParsedItem("1 litre milk", "milk", Quantity.Volume(1000))
-        assertEquals(swiggyCountResolutionDiagnostic(litre, sku), SwiggyCartQuantityResolution.Exact(2),
-            resolveSwiggyCartQuantity(litre, sku))
+        assertEquals(2, swiggyMeasuredPackQuantity(litre, sku))
+        assertTrue(resolveSwiggyCartQuantity(litre, sku) is SwiggyCartQuantityResolution.Held)
+        assertThrows(IllegalArgumentException::class.java) { swiggyRequestedCartQuantity(litre, sku) }
+        val proven = sku.withTestSaleReceipts("Milk Packet","500 ml")
+        assertEquals(swiggyCountResolutionDiagnostic(litre, proven), SwiggyCartQuantityResolution.Exact(2),
+            resolveSwiggyCartQuantity(litre, proven))
+        assertEquals(2, swiggyRequestedCartQuantity(litre, proven))
+        for (invalid in listOf(proven.copy(skuId="different-milk"),proven.copy(variant="500 ml or 1 litre")))
+            assertTrue(resolveSwiggyCartQuantity(litre, invalid) is SwiggyCartQuantityResolution.Held)
         val indivisible = ParsedItem("750 ml milk", "milk", Quantity.Volume(750))
         assertTrue(resolveSwiggyCartQuantity(indivisible, sku) is SwiggyCartQuantityResolution.Held)
+        assertTrue(resolveSwiggyCartQuantity(indivisible, proven) is SwiggyCartQuantityResolution.Held)
     }
 
     @Test fun editableRetailFlagCannotReplaceTheSourceReceiptOrConsent() {
@@ -244,8 +273,11 @@ class SwiggyCartQuantityResolutionTest {
         assertFalse(rows[1].detail.orEmpty().contains("No quantity change shown"))
         assertTrue(rows[2].title.contains("2 milk"))
         assertTrue(rows[3].title.contains("1 carrot"))
-        assertTrue(rows[0].detail!!.contains("Combined cart line: 0 → 3 packs"))
-        assertTrue(rows[3].detail!!.contains("No quantity change shown"))
+        assertTrue(resolutionContext + " / " + rows[0].detail,rows[0].detail!!.contains("Combined cart line: 0 → 3 packs"))
+        // This line is held for inadequate piece evidence, not a verified no-change.
+        assertEquals("Not verified",rows[3].badge)
+        assertFalse(rows[3].detail!!.contains("No quantity change shown"))
+        assertFalse(rows[3].detail!!.contains("→"))
         assertFalse(rows[3].detail!!.contains("already"))
         rows[3].action!!.onClick()
         assertEquals(listOf(3), clicked)

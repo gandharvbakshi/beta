@@ -13,7 +13,8 @@ class GroceryIntentZeroIngredientsTest {
         val source = "1 biscuits with zero percent maida and 0% palm oil"
         val prepared = zeroReview(source, source, excluded = listOf("maida", "palm oil")).prepareForReview()
         val item = prepared.items.single()
-        fun offered(label: String) = SwiggyMcpClient.RecommendationCandidate(spinId = "test", label = label)
+        fun offered(label: String) = SwiggyMcpClient.RecommendationCandidate(spinId = "test", skuId = "biscuit-sku",
+            label = label, catalogueIngredients = sellerTitleFixture("test","biscuit-sku",label))
         assertTrue(isSwiggyCandidateAllowed(item, offered("Biscuits 0% maida, zero percent palm oil")))
         assertFalse(isSwiggyCandidateAllowed(item, offered("Biscuits 0% maida")))
         assertFalse(isSwiggyCandidateAllowed(item, offered("Biscuits 0% maida, zero percent palm oil, contains palm oil")))

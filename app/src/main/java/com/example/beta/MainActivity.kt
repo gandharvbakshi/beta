@@ -64,6 +64,7 @@ class MainActivity : ComponentActivity() {
     private var connectionDetailOverride: String? = null
     private var resumeSwiggyOrderAfterStatus = false
     private var pendingSwiggyInstruction: String? = null
+    private val reviewComposerRevision = ReviewComposerRevision()
     private var swiggyConnectPromptShowing = false
     private var swiggyConnectPrompt: AlertDialog? = null
     private var pendingLocationSwiggyInstruction: String? = null
@@ -140,6 +141,8 @@ class MainActivity : ComponentActivity() {
             val currentText = orderCommandInput.text?.toString().orEmpty()
             if (currentText != lastComposerText) {
                 lastComposerText = currentText
+                if (preserveStandardComposerWords(this)) pendingLocationSwiggyInstruction = null
+                if (::swiggyOrderCoordinator.isInitialized) swiggyOrderCoordinator.onStandardDraftChanged(currentText)
                 if (retainedSwiggyOrderStatus) {
                     retainedSwiggyOrderStatus = false
                     orderInputStatus.setText(R.string.order_input_help)
@@ -180,8 +183,10 @@ class MainActivity : ComponentActivity() {
             },
             onRecognitionError = ::handleVoiceInputError,
         )
-        swiggyCheckoutCoordinator = SwiggyCheckoutCoordinator(this, ::announceSwiggy) {
-            swiggyOrderCoordinator.onHostResumed()
+        swiggyCheckoutCoordinator = SwiggyCheckoutCoordinator(this, ::announceSwiggy,
+            onPlacedAcknowledged = {}) {
+            if (!swiggyOrderCoordinator.onHostResumed() &&
+                getSharedPreferences(FEEDBACK_PREFERENCES, MODE_PRIVATE).getBoolean(FEEDBACK_ORDER_PENDING, false)) maybeShowFeedbackPrompt()
         }
         swiggyOfflineDemo = SwiggyOfflineDemo(this)
         findViewById<android.widget.Button>(R.id.swiggyCheckoutAction).apply {
@@ -208,13 +213,15 @@ class MainActivity : ComponentActivity() {
             onTerminal = { retainStatus -> resetSwiggyOrderInputStatus(retainStatus) },
             onVerified = ::onSwiggyCartVerified,
             beforeApply = ::prepareDraftForCartApply,
-            onCheckoutRequested = { swiggyCheckoutCoordinator.start(it) },
+            onCheckoutRequested = { swiggyCheckoutCoordinator.start(it,swiggyOrderCoordinator.checkoutBasket) },
             isCheckoutActive = { swiggyCheckoutCoordinator.isActive() },
             onEditRequest = {
+                reviewComposerRevision.begin(orderCommandInput.text.toString())
                 orderCommandInput.requestFocus()
                 orderCommandInput.setSelection(orderCommandInput.text.length)
                 orderCommandInput.announceForAccessibility("Edit this list or use the microphone to say a new list.")
             },
+            onMatchingChoiceRequired = ::showIntentSettings,
             onInstructionEdited = ::saveConfirmedInstructionEdit,
             onRecoveryVoiceRequested = ::beginRecoveryVoice,
         ).apply {
@@ -293,6 +300,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        BasketLearning.retry(applicationContext)
         BetaTelemetry.instance?.onAppResume()
         refreshSwiggyConnectionStatus(resumePendingOrder = false)
         val checkoutActive = swiggyCheckoutCoordinator.onResume()
@@ -323,6 +331,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onStop() {
+        reviewComposerRevision.clear()
         // Permission result delivered to a recreated/backgrounded Activity is not a new mic request.
         recoveryVoiceRequested = false
         scopedVoiceResult = null
@@ -540,6 +549,8 @@ class MainActivity : ComponentActivity() {
         }
         orderCommandInput.setText(edited)
         persistedComposerText = edited
+        reviewComposerRevision.clear()
+        BetaTelemetry.instance?.logReviewEdit(ReviewEditKind.LIST, edited != original)
         orderCommandInput.setSelection(edited.length)
         draftHandler.removeCallbacks(persistDraftRunnable) // Already durably saved; don't write it twice.
         draftRestored = false
@@ -559,6 +570,11 @@ class MainActivity : ComponentActivity() {
         if (!draftStore.compareAndSetRecovery(expected, updated)) return false
         orderCommandInput.setText(updated.instruction)
         persistedComposerText = updated.instruction
+        if (updated.revision > expected.revision && updated.dirty == null) {
+            reviewComposerRevision.clear()
+            val kind = if (expected.dirty?.kind == GroceryIntentEditKind.WHOLE_MESSAGE) ReviewEditKind.LIST else ReviewEditKind.PHRASE
+            BetaTelemetry.instance?.logReviewEdit(kind, updated.instruction != expected.instruction)
+        }
         orderCommandInput.setSelection(updated.instruction.length)
         draftHandler.removeCallbacks(persistDraftRunnable)
         draftRestored = false
@@ -593,7 +609,8 @@ class MainActivity : ComponentActivity() {
         recoveryVoiceEpoch += 1
         // Continue must not turn an exact saved revision into a new request just
         // because an explicit phrase edit retained leading/trailing whitespace.
-        val instruction = if (draftStore.loadRecovery()?.instruction == rawInstruction) rawInstruction else rawInstruction.trim()
+        val instruction = if (preserveStandardComposerWords(this) ||
+            draftStore.loadRecovery()?.instruction == rawInstruction) rawInstruction else rawInstruction.trim()
         if (instruction.isBlank()) {
             orderInputStatus.setText(R.string.order_input_required)
             orderCommandInput.requestFocus()
@@ -620,6 +637,8 @@ class MainActivity : ComponentActivity() {
             ).show()
             return
         }
+        val editedList = reviewComposerRevision.consumeChanged(instruction)
+        BetaTelemetry.instance?.logReviewEdit(ReviewEditKind.LIST, editedList)
         handleSwiggyVoiceInstruction(instruction)
     }
 
@@ -933,7 +952,7 @@ class MainActivity : ComponentActivity() {
         val handoffToken = sourceIntent?.getStringExtra(SwiggyOrderHandoff.EXTRA_TOKEN)
         if (handoffToken.isNullOrBlank()) return
         sourceIntent.removeExtra(SwiggyOrderHandoff.EXTRA_TOKEN)
-        val instruction = SwiggyOrderHandoff.consume(handoffToken)?.trim().orEmpty()
+        val instruction = submittedSwiggyWords(SwiggyOrderHandoff.consume(handoffToken).orEmpty(), preserveStandardComposerWords(this))
         if (instruction.isBlank()) {
             Log.w("BetaAgent", "SWIGGY_ORDER_HANDOFF_REJECTED")
             return
@@ -1070,6 +1089,7 @@ class MainActivity : ComponentActivity() {
                             is SwiggyMcpResult.Success -> {
                                 clearPendingConnectionAttempt()
                                 swiggyOrderCoordinator.clearRememberedAddress()
+                                BasketLearning.clear(this)
                                 updateSwiggyConnectionUi(SwiggyMcpClient.ConnectionState.DISCONNECTED)
                             }
                             is SwiggyMcpResult.Failure -> showSwiggyConnectionFailure(result)
@@ -1161,23 +1181,120 @@ class MainActivity : ComponentActivity() {
 
     private fun showAppSettings() {
         if (swiggyOrderCoordinator.isActive() || swiggyCheckoutCoordinator.isActive()) return
-        AlertDialog.Builder(this)
+        val allowTestExample = BuildConfig.DEBUG && BuildConfig.BETA_SERVER_BASKET_REVIEW && !BuildConfig.BETA_SWIGGY_CHECKOUT_ENABLED
+        val options = mutableListOf("Usage analytics", if (GroceryIntentPreferences.eligiblePublicOptionAudience() != null ||
+            GroceryIntentPreferences.isInterpretedTestAudience() || GroceryIntentPreferences.serverOnly()) getString(R.string.matching_settings_title)
+            else "Enhanced list understanding", getString(R.string.give_feedback))
+        if (allowTestExample) options += getString(R.string.feedback_share_test_list)
+        val testerLabel=getString(R.string.basket_tester_setting)
+        if(BasketLearning.enabled(this) || BasketLearning.stopping(this))options+=testerLabel
+        val adapter=android.widget.ArrayAdapter(this,android.R.layout.simple_list_item_1,options)
+        val dialog=AlertDialog.Builder(this)
             .setTitle("Beta settings")
-            .setItems(arrayOf("Usage analytics", if (GroceryIntentPreferences.eligiblePublicOptionAudience() != null ||
-                GroceryIntentPreferences.isInterpretedTestAudience())
-                getString(R.string.matching_settings_title) else "Enhanced list understanding")) { _, which ->
-                if (which == 0) showAnalyticsConsentDialog(force = true) else showIntentSettings()
+            .setAdapter(adapter) { _, which ->
+                if(adapter.getItem(which)==testerLabel){showBasketLearningConsent();return@setAdapter}
+                when (which) {
+                    0 -> showAnalyticsConsentDialog(force = true)
+                    1 -> showIntentSettings()
+                    2 -> showFeedbackPrompt("manual")
+                    3 -> if (allowTestExample) showTesterExample()
+                }
             }
             .setNegativeButton("Close", null)
             .show()
+        if(BuildConfig.BETA_STANDARD_CART_PLAN_ENABLED && connectionSession.canUseConnection)
+            SwiggyMcpClient.learningAccess(this,false){result -> runOnUiThread {
+                if(!dialog.isShowing || isDestroyed || isFinishing)return@runOnUiThread
+                val access=(result as? SwiggyMcpResult.Success)?.value ?:return@runOnUiThread
+                if(access.eligible && adapter.getPosition(testerLabel)<0)adapter.add(testerLabel)
+                if(!access.enabled)BasketLearning.allowUntil(this,0)
+            } }
+    }
+
+    private fun showBasketLearningConsent() {
+        val stopping=BasketLearning.enabled(this) || BasketLearning.stopping(this)
+        val d=AlertDialog.Builder(this).setTitle(R.string.basket_tester_setting)
+            .setMessage(if(stopping)"Beta is set to share your basket corrections. Stop at any time."
+            else getString(R.string.basket_tester_start_disclosure))
+            .setNegativeButton("Cancel",null).setPositiveButton(if(stopping)"Stop sharing" else "Start sharing",null).show()
+        val button=d.getButton(AlertDialog.BUTTON_POSITIVE)
+        fun finish(message:String){runOnUiThread{if(!isDestroyed && !isFinishing){
+            if(d.isShowing)d.dismiss();Toast.makeText(this,message,Toast.LENGTH_LONG).show()
+        }}}
+        button.setOnClickListener {
+            button.isEnabled=false
+            if(stopping){
+                BasketLearning.stop(this)
+                SwiggyMcpClient.stopLearning(this){r->
+                    val ok=r is SwiggyMcpResult.Success && r.value
+                    if(ok)BasketLearning.stopped(this)
+                    finish(if(ok)"Sharing stopped." else "Sharing stopped on this phone. Beta will retry stopping the server journal.")
+                }
+            } else SwiggyMcpClient.learningAccess(this,true){ r->
+                val access=(r as? SwiggyMcpResult.Success)?.value
+                if(access?.eligible==true && access.enabled)BasketLearning.allowUntil(this,access.expires)
+                finish(if(BasketLearning.enabled(this))"Tester sharing is on for up to 7 days." else "Tester sharing did not start.")
+            }
+        }
+    }
+
+    /** Owner preview only; no history, automatic sends or shopping text in Analytics. */
+    private fun showTesterExample() {
+        if (!BuildConfig.DEBUG || !BuildConfig.BETA_SERVER_BASKET_REVIEW || BuildConfig.BETA_SWIGGY_CHECKOUT_ENABLED) return
+        val current = orderCommandInput.text?.toString().orEmpty()
+        val original = draftStore.loadRecovery()?.takeIf { it.instruction == current }?.originalInstruction
+        val note = EditText(this).apply {
+            isSaveEnabled = false
+            importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE
+            imeOptions = imeOptions or EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
+            minLines = 4
+            maxLines = 10
+            hint = getString(R.string.feedback_test_hint)
+            setText(when {
+                original != null && original != current -> "I asked: $original\nMy correction: $current"
+                current.isNotBlank() -> "I asked: $current\nWhat I wanted: "
+                else -> ""
+            })
+        }
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(R.string.feedback_share_test_list).setMessage(R.string.feedback_test_explanation)
+            .setView(note).setNegativeButton(android.R.string.cancel, null)
+            .setPositiveButton(R.string.feedback_send_example, null).show()
+        val send = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+        fun valid() = note.text.isNotBlank() && note.length() <= 4000
+        send.isEnabled = valid()
+        note.doAfterTextChanged { send.isEnabled = valid() }
+        send.setOnClickListener {
+            if (valid()) {
+                send.isEnabled = false
+                val message = note.text.toString()
+                note.isEnabled = false
+                FeedbackClient.submit(this, "example", "tester_example", message, false) { success, reason ->
+                    runOnUiThread {
+                        if (!isFinishing && !isDestroyed && dialog.isShowing) {
+                            if (success) {
+                                dialog.dismiss()
+                                Toast.makeText(this, R.string.feedback_sent, Toast.LENGTH_SHORT).show()
+                            } else {
+                                note.isEnabled = true
+                                send.isEnabled = valid()
+                                note.error = getString(R.string.feedback_failed, reason)
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     private fun showIntentSettings() {
         val internalTest = GroceryIntentPreferences.isInterpretedTestAudience()
-        if (internalTest || GroceryIntentPreferences.eligiblePublicOptionAudience() != null) {
+        if (internalTest || GroceryIntentPreferences.eligiblePublicOptionAudience() != null || GroceryIntentPreferences.serverOnly()) {
             PublicMatchingSettingsDialog(
                 this,
                 read = { GroceryIntentPreferences.getSelection(this) },
+                standardOnly = GroceryIntentPreferences.serverOnly(),
                 allow = { GroceryIntentPreferences.savePublicOpenAiConsent(this) },
                 useStandard = { GroceryIntentPreferences.setMode(this, GroceryIntentPreferences.Mode.OFF) },
                 internalAllow = if (internalTest) { mode -> GroceryIntentPreferences.setInterpretedDevelopmentMode(this, mode) } else null,
@@ -1253,21 +1370,19 @@ class MainActivity : ComponentActivity() {
         // Pre-apply already cleared durably. Do not store a replayable basket.
         draftHandler.removeCallbacks(persistDraftRunnable)
         BetaTelemetry.instance?.logCartUpdateVerified(itemCount)
-        getSharedPreferences(FEEDBACK_PREFERENCES, MODE_PRIVATE)
-            .edit()
-            .putBoolean(FEEDBACK_SUCCESS_PENDING, true)
-            .apply()
+        // Feedback is optional and inline on the verified cart, not an order-rating modal.
     }
 
     private fun maybeShowFeedbackPrompt() {
-        if (isSwiggyMutationInFlight()) return
+        if (isFinishing || isDestroyed || isSwiggyMutationInFlight() ||
+            swiggyCheckoutCoordinator.isActive() || swiggyOrderCoordinator.isActive()) return
         val preferences = getSharedPreferences(FEEDBACK_PREFERENCES, MODE_PRIVATE)
         val successPending = preferences.getBoolean(FEEDBACK_SUCCESS_PENDING, false)
         val milestone = BetaTelemetry.instance?.dueFeedbackMilestone()
-        if (!successPending && milestone == null) return
-        preferences.edit().putBoolean(FEEDBACK_SUCCESS_PENDING, false).apply()
+        val moment = nextFeedbackMoment(preferences.getBoolean(FEEDBACK_ORDER_PENDING, false), successPending, milestone) ?: return
+        preferences.edit().remove(FEEDBACK_ORDER_PENDING).remove(FEEDBACK_SUCCESS_PENDING).apply()
         milestone?.let { BetaTelemetry.instance?.markFeedbackMilestoneShown(it) }
-        showFeedbackPrompt(if (successPending) "verified_cart" else "retention_${milestone ?: 0}")
+        showFeedbackPrompt(moment.wire)
     }
 
     private fun showFeedbackPrompt(category: String) {
@@ -1281,6 +1396,7 @@ class MainActivity : ComponentActivity() {
             .setNegativeButton(R.string.feedback_issue) { _, _ ->
                 showFeedbackIssueChoices(category)
             }
+            .setNeutralButton(R.string.common_not_now, null)
             .show()
     }
 
@@ -1338,6 +1454,7 @@ class MainActivity : ComponentActivity() {
         private const val VOICE_PERMISSION_EXPLAINED = "voice_permission_explained"
         private const val FEEDBACK_PREFERENCES = "feedback_prompt_preferences"
         private const val FEEDBACK_SUCCESS_PENDING = "feedback_success_pending"
+        private const val FEEDBACK_ORDER_PENDING = "feedback_order_pending"
         private const val CONNECTION_PREFERENCES = "swiggy_connection_preferences"
         private const val CONNECTION_ATTEMPT_PENDING = "connection_attempt_pending"
     }

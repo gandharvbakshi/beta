@@ -32,6 +32,7 @@ internal class GroceryIntentScopedRecoveryView(
     pendingEditKind: GroceryIntentEditKind = GroceryIntentEditKind.PHRASE,
     onChooseWholeMessage: () -> Unit = {},
     focusEditorOnOpen: Boolean = false,
+    readBack: List<GroceryIntentReviewV2Quote> = emptyList(),
 ) : LinearLayout(activity) {
     private val wholeMessage = editKind == GroceryIntentEditKind.WHOLE_MESSAGE
     private val phraseActions = mutableMapOf<GroceryIntentReviewV2Quote, Button>()
@@ -76,6 +77,20 @@ internal class GroceryIntentScopedRecoveryView(
             val wholeCard = LinearLayout(activity).apply { orientation = VERTICAL }
             addEditor(wholeCard, currentInstruction, editorText, restored, onTextChanged, onCancelEdit, onVoice)
             addView(wholeCard, params(bottom = 12))
+        }
+        if (readBack.isNotEmpty() && selectedQuote == null && pendingQuote == null && readBack.all { q ->
+                q.startUtf16 >= 0 && q.endUtf16 in (q.startUtf16 + 1)..currentInstruction.length &&
+                    currentInstruction.substring(q.startUtf16, q.endUtf16) == q.text &&
+                    quotes.none { q.startUtf16 < it.endUtf16 && it.startUtf16 < q.endUtf16 }
+            }) {
+            addView(label(GroceryIntentRecoveryView.READ_BACK_HEADING, true).apply {
+                ViewCompat.setAccessibilityHeading(this, true)
+            }, params(bottom = 12))
+            for (q in readBack) {
+                val detail = "From: “${q.text}”"
+                val row = GroceryIntentRecoveryTextRow(q.text, detail, "${q.text}. $detail")
+                addView(GroceryIntentRecoveryView.recoveryCard(activity, row, amber = false), params(bottom = 12))
+            }
         }
         val original = readOnly(originalInstruction)
         original.id = R.id.groceryIntentScopedOriginal

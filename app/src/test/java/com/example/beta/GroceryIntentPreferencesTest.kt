@@ -6,6 +6,44 @@ import org.junit.Assert.assertFalse
 import org.junit.Test
 
 class GroceryIntentPreferencesTest {
+    @Test
+    fun serverOnlyNullAndOffStayDisabledWithoutMigration() {
+        for (stored in listOf<String?>(null, "off")) {
+            assertEquals(GroceryIntentSelection.Disabled, GroceryIntentPreferences.resolveSelection(stored, false, false, false, false, serverOnly = true))
+        }
+        for (stored in listOf("gemini", GroceryIntentPreferences.encodePublicOpenAiReceipt(), GroceryIntentPreferences.encodeInterpretedDevelopmentChoice(GroceryIntentPreferences.Mode.GEMINI), "corrupt", "auto")) {
+            assertEquals(GroceryIntentSelection.Unavailable, GroceryIntentPreferences.resolveSelection(stored, false, false, false, false, serverOnly = true))
+        }
+    }
+
+    @Test
+    fun legacyNonServerReleaseRawGeminiResolvesToV1() {
+        assertEquals(GroceryIntentSelection.Enabled(GroceryIntentPreferences.Mode.GEMINI, GroceryIntentContract.V1), GroceryIntentPreferences.resolveSelection("gemini", false, false, false, false, serverOnly = false))
+    }
+
+    @Test
+    fun authorityHoldsStaleWhenOffCommitFailsThenClearsWhenItSucceeds() {
+        val a = GroceryIntentPreferenceAuthority()
+        var stored: String? = "gemini"
+        val resolve: (String?) -> GroceryIntentSelection = {
+            GroceryIntentPreferences.resolveSelection(it, false, false, false, false, serverOnly = true)
+        }
+        assertEquals(GroceryIntentSelection.Unavailable, a.selection({ stored }, resolve))
+        assertFalse(a.write("off", { _: String -> false }, { stored }))
+        assertEquals("gemini", stored)
+        assertEquals(GroceryIntentSelection.Unavailable, a.selection({ stored }, resolve))
+        assertTrue(a.write("off", { stored = it; true }, { stored }))
+        assertEquals(GroceryIntentSelection.Disabled, a.selection({ stored }, resolve))
+    }
+
+    @Test fun releaseServerPlanCannotRestoreNonServerGrants() {
+        assertTrue(GroceryIntentPreferences.serverOnly(debug = false, standardPlanEnabled = true))
+        assertFalse(GroceryIntentPreferences.serverOnly(debug = true, standardPlanEnabled = true))
+        assertFalse(GroceryIntentPreferences.serverOnly(debug = false, standardPlanEnabled = false))
+        assertEquals(GroceryIntentSelection.Unavailable, GroceryIntentPreferences.resolveSelection(
+            GroceryIntentPreferences.encodePublicOpenAiReceipt(), false, false, false, true, true, serverOnly = true))
+    }
+
     // Mimic SharedPreferences: the in-process value can change before disk commit reports failure.
     private class Store {
         val authority = GroceryIntentPreferenceAuthority()

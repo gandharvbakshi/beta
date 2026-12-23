@@ -15,13 +15,13 @@ internal class GroceryIntentContextBasket private constructor(
     private val recommendations: List<Recommendations>,
     private val pending: Map<Int, GroceryIntentPendingCandidateAssessment>,
 ) {
-    fun usable(index: Int): List<RecommendationCandidate> {
+    fun usable(index: Int, limit: Int = SWIGGY_MAX_CANDIDATES): List<RecommendationCandidate> {
         val item = items.getOrNull(index) ?: return emptyList()
         val catalogue = recommendations[index]
-        val assessment = pending[index] ?: return swiggyUsableCandidates(item, catalogue)
+        val assessment = pending[index] ?: return swiggyUsableCandidates(item, catalogue, limit)
         // The whole response is scanned for conflicts, but suggested-only SKUs
         // do not become selectable merely because this is the context route.
-        return catalogue.candidates.filter { assessment.offerFor(it) != null }.take(SWIGGY_MAX_CANDIDATES)
+        return catalogue.candidates.filter { assessment.offerFor(it) != null }.take(limit)
     }
 
     fun resolution(index: Int, candidate: RecommendationCandidate): SwiggyCartQuantityResolution {
@@ -59,7 +59,7 @@ internal class GroceryIntentContextBasket private constructor(
         fun create(preparation: GroceryIntentContextPreparation, recommendations: List<Recommendations>): GroceryIntentContextBasket? {
             if (preparation.blockingIssues.isNotEmpty()) return null
             val original = preparation.legacyPreparation.items
-            if (!areSwiggyRecommendationsOrdered(recommendations, original.map(::swiggyRecommendationQuery))) return null
+            if (!areSwiggyRecommendationsOrdered(recommendations, original.map { swiggyCatalogueLookup(it).first })) return null
             val catalogue = Collections.unmodifiableList(recommendations.map {
                 it.copy(candidates = Collections.unmodifiableList(it.candidates.toList()))
             })

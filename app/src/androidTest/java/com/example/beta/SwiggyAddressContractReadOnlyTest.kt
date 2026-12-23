@@ -39,6 +39,11 @@ class SwiggyAddressContractReadOnlyTest {
             it.write(addressesBody.toByteArray(Charsets.UTF_8))
         }
         val addressesRoot = JSONObject(addressesBody)
+        // Raw cart IDs may differ from composite saved IDs by design. Report
+        // the backend's validated mapping separately, never infer it locally.
+        val mappedCartAddressId = firstString(
+            addressesRoot.optJSONObject("data") ?: addressesRoot, "currentCartAddressId",
+        )
         val addressesArray = extractAddressArray(addressesRoot)
         val savedAddressRecords = (0 until addressesArray.length()).mapNotNull { index ->
             addressesArray.optJSONObject(index)
@@ -95,6 +100,12 @@ class SwiggyAddressContractReadOnlyTest {
             .put("selectedAddressScalarMatchesSelectedAddressDetailsId", selectedAddressScalarMatchesDetailsId)
             .put("selectedRecordCurrentCartIdAppearsInAnyScalarField", selectedRecordContainsCurrentCartId)
             .put("currentCartMembershipCountAcrossSavedRecords", currentCartMembershipCount)
+            .put("mappedCurrentCartAddressIdPresent", mappedCartAddressId != null)
+            .put("mappedCurrentCartSavedIdMatchCount", savedAddresses.count {
+                mappedCartAddressId != null && it.id == mappedCartAddressId
+            })
+            .put("mappedCurrentCartIdMatchesRemembered", mappedCartAddressId != null &&
+                mappedCartAddressId == selectedAddressId)
             .put("savedAddressRecordShapes", JSONArray().apply {
                 savedAddressRecords.forEachIndexed { index, address ->
                     put(

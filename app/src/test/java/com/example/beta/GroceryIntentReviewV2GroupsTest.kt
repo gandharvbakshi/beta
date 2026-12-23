@@ -1794,7 +1794,7 @@ class GroceryIntentReviewV2GroupsTest {
         assertEquals(2, prepared.items.size)
         assertTrue(prepared.items.all { it.intentQuantityProvenance?.produceCategory == IntentProduceCategory.FRUITS })
         val orange = prepared.items.first()
-        val whole = SwiggyMcpClient.RecommendationCandidate(spinId = "whole", label = "Fresh Orange", subtitle = "1 pc")
+        val whole = currentTitleWithoutPieceReceipt("whole", "Fresh Orange")
         val juice = SwiggyMcpClient.RecommendationCandidate(spinId = "juice", label = "Orange Juice", subtitle = "1 L")
         val assessed = assessSwiggyIntentQuantity(orange, SwiggyMcpClient.Recommendations(candidates = listOf(whole, juice)))
         assertTrue(isSwiggyCandidateAllowed(assessed, whole))
@@ -1802,6 +1802,12 @@ class GroceryIntentReviewV2GroupsTest {
         assertUnqualifiedCountNeedsReview(assessed, whole, 1)
         assertThrows(IllegalArgumentException::class.java) { swiggyRequestedCartQuantity(assessed, juice) }
     }
+
+    // The negotiated seller title can prove the crop, not a pieces-per-cart-unit conversion.
+    private fun currentTitleWithoutPieceReceipt(id: String, title: String) = SwiggyMcpClient.RecommendationCandidate(
+        spinId = id, skuId = "sku-$id", label = title, subtitle = "1 pc", merchandiseEvidenceRequested = true,
+        catalogueIngredients = sellerTitleFixture(id, "sku-$id", title, detail = "1 pc"),
+    )
 
     @Test fun organizationalProduceRetainsExactLocalAmountsAndCategoryThroughPreparation() {
         val cases = listOf(
@@ -2027,9 +2033,9 @@ class GroceryIntentReviewV2GroupsTest {
         ).draft.prepareForReview()
         assertEquals(2, prepared.items.size)
         val beans = prepared.items.first()
-        val fresh = SwiggyMcpClient.RecommendationCandidate(spinId = "fresh", label = "Fresh Green Beans", subtitle = "1 pc")
+        val fresh = currentTitleWithoutPieceReceipt("fresh", "Fresh Green Beans")
         val unsafe = listOf("Coffee Beans", "Black Beans", "Red Beans", "White Beans").mapIndexed { index, label ->
-            SwiggyMcpClient.RecommendationCandidate(spinId = "unsafe$index", label = label, subtitle = "1 pc")
+            currentTitleWithoutPieceReceipt("unsafe$index", label)
         }
         val assessed = assessSwiggyIntentQuantity(beans, SwiggyMcpClient.Recommendations(candidates = listOf(fresh) + unsafe))
         assertTrue(isSwiggyCandidateAllowed(assessed, fresh))

@@ -20,17 +20,84 @@ internal data class SwiggyQuantityProposalBinding(
         "SwiggyQuantityProposalBinding(rowIndex=$rowIndex, quantity=$quantity, source=<redacted>, spinId=<redacted>, skuId=<redacted>, evidence=<redacted>)"
 }
 
-/** Structured, immutable evidence binding the interpreted source to its catalogue candidate. */
-internal data class SwiggyQuantityProposalEvidence private constructor(
-    val sourceItem: ParsedItem,
-    val candidate: SwiggyMcpClient.RecommendationCandidate,
-    val resolverVersion: String,
-    val packSize: String,
-    val contents: SwiggyRetailOfferContents,
-) {
-    // Source text and catalogue identifiers must not leak through data-class diagnostics.
-    override fun toString(): String =
-        "SwiggyQuantityProposalEvidence(sourceItem=<redacted>, candidate=<redacted>, resolverVersion=<redacted>, packSize=<redacted>)"
+/** Immutable quantity-proposal evidence. Parsed is the local structured snapshot.
+ * Server is read from one selected row of one receipt and does not invent a ParsedItem. */
+internal sealed class SwiggyQuantityProposalEvidence {
+    abstract val packSize: String
+
+    internal data class Parsed private constructor(
+        val sourceItem: ParsedItem,
+        val candidate: SwiggyMcpClient.RecommendationCandidate,
+        val resolverVersion: String,
+        override val packSize: String,
+        val contents: SwiggyRetailOfferContents,
+    ) : SwiggyQuantityProposalEvidence() {
+        // Source text and catalogue identifiers must not leak through data-class diagnostics.
+        override fun toString(): String =
+            "SwiggyQuantityProposalEvidence(sourceItem=<redacted>, candidate=<redacted>, resolverVersion=<redacted>, packSize=<redacted>)"
+
+        companion object {
+            fun snapshot(
+                sourceItem: ParsedItem,
+                candidate: SwiggyMcpClient.RecommendationCandidate,
+                resolverVersion: String,
+                packSize: String,
+                contents: SwiggyRetailOfferContents = SwiggyRetailOfferContents.DisplayOnly(packSize),
+            ): Parsed {
+                require(resolverVersion.isNotBlank()) { "resolver version must be nonblank" }
+                require(packSize.isNotBlank()) { "pack size must be nonblank" }
+                require(contents.display == packSize) { "display must match the offer contents" }
+                return Parsed(
+                    sourceItem = sourceItem.detachedForSwiggyReview(),
+                    candidate = candidate,
+                    resolverVersion = resolverVersion,
+                    packSize = packSize,
+                    contents = contents,
+                )
+            }
+        }
+    }
+
+    /** Receipt identity is the instance. Basis and pack size are copied from that row's selected offer. */
+    internal class Server private constructor(
+        val review: SwiggyBasketReview,
+        rowIndex: Int,
+    ) : SwiggyQuantityProposalEvidence() {
+        val rowId: String
+        val basis: SwiggyBasketReview.QuantityBasis
+        override val packSize: String
+
+        init {
+            val row = review.rows.getOrNull(rowIndex)
+                ?: throw IllegalArgumentException("Receipt row is not part of this review")
+            val selected = row.selected
+                ?: throw IllegalArgumentException("Receipt row has no selected offer")
+            require(row.choices.any { it == selected }) { "Selected offer is not part of this receipt row" }
+            require(row.id.isNotBlank()) { "receipt row id must be nonblank" }
+            require(review.rows.count { it.id == row.id } == 1) { "Receipt row is not part of this review" }
+            rowId = row.id
+            basis = selected.quantityBasis
+            packSize = selected.variant
+        }
+
+        override fun equals(other: Any?): Boolean = other is Server &&
+            review === other.review && rowId == other.rowId && basis == other.basis && packSize == other.packSize
+
+        override fun hashCode(): Int {
+            var result = System.identityHashCode(review)
+            result = 31 * result + rowId.hashCode()
+            result = 31 * result + basis.hashCode()
+            result = 31 * result + packSize.hashCode()
+            return result
+        }
+
+        override fun toString(): String =
+            "SwiggyQuantityProposalEvidence(review=<redacted>, rowId=<redacted>, basis=<redacted>, packSize=<redacted>)"
+
+        companion object {
+            fun bind(review: SwiggyBasketReview, rowIndex: Int): Server = Server(review, rowIndex)
+        }
+    }
 
     companion object {
         fun snapshot(
@@ -39,18 +106,7 @@ internal data class SwiggyQuantityProposalEvidence private constructor(
             resolverVersion: String,
             packSize: String,
             contents: SwiggyRetailOfferContents = SwiggyRetailOfferContents.DisplayOnly(packSize),
-        ): SwiggyQuantityProposalEvidence {
-            require(resolverVersion.isNotBlank()) { "resolver version must be nonblank" }
-            require(packSize.isNotBlank()) { "pack size must be nonblank" }
-            require(contents.display == packSize) { "display must match the offer contents" }
-            return SwiggyQuantityProposalEvidence(
-                sourceItem = sourceItem.detachedForSwiggyReview(),
-                candidate = candidate,
-                resolverVersion = resolverVersion,
-                packSize = packSize,
-                contents = contents,
-            )
-        }
+        ): Parsed = Parsed.snapshot(sourceItem, candidate, resolverVersion, packSize, contents)
     }
 }
 
@@ -249,11 +305,27 @@ internal class SwiggyQuantityProposalGate {
         require(operationId > 0L) { "operation ID must be positive" }
         require(addressId.isNotBlank()) { "address ID must be nonblank" }
         require(planToken.isNotBlank()) { "plan token must be nonblank" }
+        val receipts = proposals.mapNotNull { (it.evidence as? SwiggyQuantityProposalEvidence.Server)?.review }
+        require(receipts.isEmpty() || receipts.size == proposals.size &&
+            receipts.all { it === receipts.first() && it.addressId == addressId }) {
+            "Server proposals must belong to one receipt and address"
+        }
         val copied = ArrayList(proposals.map { proposal ->
-            proposal.copy(evidence = SwiggyQuantityProposalEvidence.snapshot(
-                proposal.evidence.sourceItem, proposal.evidence.candidate,
-                proposal.evidence.resolverVersion, proposal.evidence.packSize, proposal.evidence.contents,
-            ))
+            val evidence = when (val current = proposal.evidence) {
+                is SwiggyQuantityProposalEvidence.Parsed -> SwiggyQuantityProposalEvidence.snapshot(
+                    current.sourceItem, current.candidate,
+                    current.resolverVersion, current.packSize, current.contents,
+                )
+                is SwiggyQuantityProposalEvidence.Server -> {
+                    val row = current.review.rows.getOrNull(proposal.rowIndex)
+                    val offer = row?.selected
+                    require(row != null && row.id == current.rowId && row.source.text == proposal.source &&
+                        offer != null && offer.spinId == proposal.spinId && offer.skuId == proposal.skuId &&
+                        offer.cartUnits == proposal.quantity) { "Server proposal differs from its receipt" }
+                    current
+                }
+            }
+            proposal.copy(evidence = evidence)
         })
         require(copied.map { it.rowIndex }.toSet().size == copied.size) { "proposal row indices must be unique" }
         copied.forEach { proposal ->

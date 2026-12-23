@@ -209,7 +209,7 @@ class GroceryIntentGenericContainerOfferTest {
         )
         val assessed = assessSwiggyIntentQuantity(item, Recommendations(listOf(boxedTea)))
         val binding = requireNotNull(swiggyQuantityProposalBinding(0, assessed, boxedTea))
-        val contents = binding.evidence.contents as? SwiggyRetailOfferContents.Proven
+        val contents = (binding.evidence as SwiggyQuantityProposalEvidence.Parsed).contents as? SwiggyRetailOfferContents.Proven
         assertNotNull(contents)
         assertEquals(GroceryPackDimension.PIECES, contents?.measure?.dimension)
         assertEquals("1 box of 25 pieces", contents?.catalogue?.fields?.quantityDescription)
@@ -218,13 +218,13 @@ class GroceryIntentGenericContainerOfferTest {
         val proven = requireNotNull(contents)
         val changedContents = proven.copy(measure = GroceryPackMeasure.of(java.math.BigDecimal("24"), "pieces"))
         val changedEvidence = SwiggyQuantityProposalEvidence.snapshot(
-            assessed, boxedTea, binding.evidence.resolverVersion, proven.display,
+            assessed, boxedTea, (binding.evidence as SwiggyQuantityProposalEvidence.Parsed).resolverVersion, proven.display,
             contents = changedContents.copy(display = proven.display),
         )
         assertInvalidated(binding, binding.copy(evidence = changedEvidence))
 
         val changedSize = SwiggyQuantityProposalEvidence.snapshot(
-            assessed, boxedTea, binding.evidence.resolverVersion, "24 pieces",
+            assessed, boxedTea, (binding.evidence as SwiggyQuantityProposalEvidence.Parsed).resolverVersion, "24 pieces",
             contents = changedContents.copy(display = "24 pieces"),
         )
         assertInvalidated(binding, binding.copy(evidence = changedSize))

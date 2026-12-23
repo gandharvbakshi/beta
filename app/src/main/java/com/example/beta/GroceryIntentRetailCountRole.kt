@@ -20,7 +20,15 @@ internal data class SourceRetailCountReceipt(
     val container: IntRange,
     val identity: IntRange,
     val qualifier: IntRange?,
+    val terminalDiscourse: IntRange? = null,
+    val leadingFormContrast: IntRange? = null,
+    val attachedIngredient: IngredientPredicate? = null,
+    val perOuterMarker: IntRange? = null,
 ) {
+    val needsSellerNoun: Boolean get() = leadingFormContrast != null || terminalDiscourse != null &&
+        ProductLexicon.completeIdentityNoun(source.substring(identity)) == null
+    fun alternateLiteral(): String? = leadingFormContrast?.let(source::substring) ?:
+        if (needsSellerNoun) source.substring(identity.first).trimEnd(' ', '\t', '.', '!') else null
     override fun toString(): String = "SourceRetailCountReceipt(<redacted>)"
 }
 
@@ -34,10 +42,148 @@ internal fun sourceRetailCountReceipt(source: String): SourceRetailCountReceipt?
 internal fun sourceNamedRetailCountReceipt(source: String): SourceRetailCountReceipt? =
     sourceRetailCountReceipt(source)?.takeUnless { it.isGenericPacketCountSyntax() }
 
+// An entity and its possible speech act occupy disjoint original spans.
+// A retrieval hypothesis cannot establish the seller's product identity.
+private val terminalSpeechAct = Regex("[ \\t]+(?:${countCourtesy.pattern})[ \\t]*[.!]?[ \\t]*\\z", RegexOption.IGNORE_CASE)
+internal fun terminalGroceryDiscourse(source: String): IntRange? =
+    if (source.length !in 1..6000 || groceryIntentHasLiteralContext(source)) null else terminalSpeechAct.find(source)?.range
+
+// A retrieval alternative for a plain affirmative noun only. The full literal
+// remains a rival name; this does not extend the measured or dietary grammars.
+private val purchaseEnd = Regex("[ \\t]+(?:$POSITIVE_NOMINAL_END|$HINDI_PURCHASE_VERB)[ \\t]*[.!]?[ \\t]*\\z", RegexOption.IGNORE_CASE)
+internal fun bareNameRequestEdge(source: String): IntRange? {
+    terminalGroceryDiscourse(source)?.let { return it }
+    if (source.length !in 1..160 || groceryIntentHasLiteralContext(source)) return null
+    val edge = purchaseEnd.find(source)?.range ?: return null
+    val noun = source.take(edge.first)
+    return edge.takeIf { !groceryIntentContainsNumericAtom(noun) && !retailCountContainerPattern.containsMatchIn(noun) &&
+        affirmativeRequestMember(noun) && groceryIntentRetailNominalValid(noun) &&
+        GroceryIntentInputRepair.isLiteralMerchandiseTarget(noun) && !isPartOfRequirementModal(source, edge.first) }
+}
+
+/** Compose two existing grammars at the same original noun: the positive count/form/name
+ * and a separately enforceable attached condition. Never feed a shortened order to the cart. */
+internal fun standardRestrictedRetailSlots(source: String): SourceRetailCountReceipt? {
+    if (source.length !in 1..6000 || !source.contains("without", true) || groceryIntentHasLiteralContext(source)) return null
+    val positive = com.example.beta.automation.InstructionParser.attachedWithoutSubject(source) ?: return null
+    val retail = sourceNamedRetailCountReceipt(positive) ?: return null
+    val signed = standardIngredientStatement(source.substring(retail.identity.first).trimEnd(' ', '\t', '.', '!'))
+    val relation = ingredientPredicateClause(signed) ?: return null
+    val ingredient = relation.predicates.singleOrNull() ?: return null
+    if (relation.issueCode != null || relation.selector != source.substring(retail.identity) ||
+        literalSellerExclusion(ingredient.literalExclusion()) != ingredient) return null
+    return retail.copy(source = source, count = retail.count.copy(source = source),
+        size = retail.size?.copy(source = source), attachedIngredient = ingredient)
+}
+
+private fun SourceRetailCountReceipt.retainsRestrictions(item: ParsedItem): Boolean {
+    val required = listOfNotNull(attachedIngredient?.literalExclusion())
+    return item.avoidPhrases == required && item.sourceLiteralExclusions == required
+}
+
+/** Both readings survive discovery. Only for a whole, otherwise unaltered, bare
+ * name: an ingredient condition, package or amount cannot be projected this way. */
+internal fun ParsedItem.bareRetailNameAlternative(): String? {
+    if (quantity != Quantity.Default || hasAuditedIntent() || sourceLiteralExclusions.isNotEmpty()) return null
+    val edge = bareNameRequestEdge(rawText) ?: return null
+    if (!rawText.substring(0, edge.first).equals(query, ignoreCase = true)) return null
+    return rawText.trimEnd(' ', '\t', '.', '!')
+}
+
+internal fun ParsedItem.alternateSellerName(): String? =
+    (validNamedRetailReceipt()?.alternateLiteral() ?: bareRetailNameAlternative())?.takeIf { literal ->
+        // The optional server contract cannot represent every script or long title.
+        // Do not send a malformed batch. An unsupported row still cannot spend a missing clearance.
+        literal.length in 1..160 && literal.all { it == '\t' || it.code in 32..126 }
+    }
+
+/** Discover both readings of one untouched bare noun, even when the earlier
+ * search tokenizer kept the final speech act. Never shorten the original row. */
+internal fun ParsedItem.projectBareRetailReadings(): ParsedItem {
+    if (quantity != Quantity.Default || avoidPhrases.isNotEmpty() || sourceLiteralExclusions.isNotEmpty() ||
+        strictMatchPhrase != null || unprovenIdentityScope || ingredientProvenance != null) return this
+    val edge = bareNameRequestEdge(rawText) ?: return this
+    val literal = rawText.trimEnd(' ', '\t', '.', '!')
+    val noun = rawText.substring(0, edge.first)
+    if (!literal.equals(query, ignoreCase = true) || !groceryIntentRetailNominalValid(noun) ||
+        !GroceryIntentInputRepair.isLiteralMerchandiseTarget(noun)) return this
+    val candidate = copy(query = noun.lowercase(Locale.ROOT))
+    return candidate.takeIf { it.alternateSellerName() == literal } ?: this
+}
+/** A closed source proves the requested form/count, not what an unknown name denotes.
+ * Unknowns may reach discovery; the final candidate requires its own seller title. */
+internal fun standardRetailSlots(source: String, allowLeadingContrast: Boolean = true): SourceRetailCountReceipt? {
+    if ('(' in source) annotatedRetailSlots(source, allowLeadingContrast)?.let { return it }
+    sourceNamedRetailCountReceipt(source)?.let { return it }
+    productFirstRetail(source, measured = false)?.let { return it }
+    if (source.length !in 1..6000) return null
+    // A missing connector creates two readings: the package and its contents,
+    // or a longer product name. Keep both original spans. Only an independently
+    // recognised contents noun may reach this path; the unranked seller page
+    // and the final same-SKU outer/title check are still mandatory.
+    if (allowLeadingContrast && source.length <= 160 && !groceryIntentHasLiteralContext(source)) {
+        val slots = compileSourceRetailSyntax(source, requireOf = false)
+        if (slots != null && slots.size == null && slots.qualifier == null && slots.packaging in measuredNamedForms &&
+            source.substring(slots.container.last + 1, slots.identity.first).all { it == ' ' || it == '\t' } &&
+            knownPackedContentsNoun(source.substring(slots.identity)) &&
+            slots.literalQuery(includeOuter = false).equals(source.substring(slots.identity), ignoreCase = true)) {
+            return slots.copy(leadingFormContrast = slots.container.first..slots.identity.last)
+        }
+    }
+    val edge = terminalGroceryDiscourse(source) ?: return null
+    return compileSourceRetailSyntax(source, requireOf = true, coreEnd = edge.first)?.takeIf {
+        it.size == null && it.packaging !in setOf("pack", "packet") &&
+            (ProductLexicon.completeIdentityNoun(source.substring(it.identity)) != null ||
+                (it.qualifier == null && source.substring(it.identity.first, edge.last + 1).none(Char::isUpperCase) &&
+                    GroceryIntentInputRepair.isLiteralMerchandiseTarget(source.substring(it.identity)) &&
+                    it.literalQuery(includeOuter = false).equals(source.substring(it.identity), true)))
+    }?.copy(terminalDiscourse = edge)
+}
+
+/** Bind a whole trailing measure to an already-recognised item. Parentheses
+ * themselves are not filler: flavours, conditions and totals do not match.
+ * No new noun, container, unit or authority is introduced by the annotation. */
+private fun annotatedRetailSlots(source: String, allowLeadingContrast: Boolean): SourceRetailCountReceipt? {
+    if (source.length !in 1..320 || source.any { it.code < 32 && it != '\t' }) return null
+    val text = source.trimEnd(' ', '\t').removeSuffix(".")
+    val open = text.indexOf('(')
+    if (open <= 0 || text[open - 1] !in " \t" || !text.endsWith(')') ||
+        text.lastIndexOf('(') != open || text.indexOf(')') != text.lastIndex) return null
+    val prefix = text.substring(0, open).trimEnd(' ', '\t')
+    val group = standardRetailSlots(prefix, allowLeadingContrast) ?: return null
+    if (group.size != null || group.terminalDiscourse != null || group.qualifier != null ||
+        group.identity.last != prefix.lastIndex || group.container.last >= group.identity.first) return null
+    val note = text.substring(open + 1, text.lastIndex).trim(' ', '\t')
+    val measure = groceryPackMeasurePattern.find(note)?.takeIf { it.range.first == 0 } ?: return null
+    val relationship = note.substring(measure.range.last + 1)
+    // Bare "each" can name an inner product (a bag of apples, 150 g each).
+    // Only an expressly repeated outer binds a distribution without guessing.
+    val scope = relationship.trimStart(' ', '\t').substringBefore(' ')
+    if (relationship.isEmpty()) {
+        if (group.count.value.compareTo(BigDecimal.ONE) != 0) return null
+    } else if (scope.lowercase(Locale.ROOT) !in setOf("each", "per") ||
+        !relationship.equals(" $scope ${group.packaging.replace('_', ' ')}", ignoreCase = true)) return null
+    val atom = requireNotNull(measure.groups[1]).value
+    val start = text.indexOf(note, open + 1)
+    val unit = retailCountPhysicalUnits.singleOrNull {
+        GroceryIntentPhysicalUnitMatcher.after(source, start + atom.length, it)?.end == start + measure.value.length
+    } ?: return null
+    val size = sourceQuotedLocalAmount(source, atom, unit)?.takeIf {
+        it.startUtf16 == start && it.endUtf16 == start + atom.length && it.value.signum() > 0
+    } ?: return null
+    val count = group.count.copy(source = source)
+    if (sourceRetailCompositionIssue(source, count, size) != null) return null
+    val markerStart = start + measure.value.length + 1
+    return group.copy(source = source, count = count, size = size,
+        perOuterMarker = if (scope.isEmpty()) null else markerStart until markerStart + scope.length)
+}
+
 /** V1 product-first retail role. A single complete source, four disjoint original spans.
  * No virtual "of" sentence, inferred count/size, loose wrapper, or SKU authority. */
-internal fun productFirstMeasuredRetail(source: String): SourceRetailCountReceipt? {
-    val m = productFirstMeasuredSlots(source) ?: return null
+internal fun productFirstMeasuredRetail(source: String) = productFirstRetail(source, measured = true)
+
+private fun productFirstRetail(source: String, measured: Boolean): SourceRetailCountReceipt? {
+    val m = productFirstRetailSlots(source, measured) ?: return null
     if (intentV2HasCorrectionCue(source)) return null
     val nominal = m.groups["noun"] ?: return null
     val words = nominal.value.lowercase(Locale.ROOT).split(Regex("[ \\t'-]+"))
@@ -47,11 +193,17 @@ internal fun productFirstMeasuredRetail(source: String): SourceRetailCountReceip
             it in forbiddenGenericContainerNameWords || it in genitiveUnsafe || groceryIntentUncertainScope.matches(it) }) return null
     val form = requireNotNull(m.groups["form"])
     val packaging = groceryIntentRetailContainerKey(form.value)?.takeIf { it in measuredNamedForms } ?: return null
-    val countGroup = listOfNotNull(m.groups["leading"], m.groups["trailing"]).singleOrNull() ?: return null
+    val countGroup = listOfNotNull(m.groups["leading"], if (measured) m.groups["trailing"] else null).singleOrNull() ?: return null
     val count = sourceQuotedLocalAmount(source, countGroup.value, "count")?.takeIf {
         it.startUtf16 == countGroup.range.first && it.endUtf16 == countGroup.range.last + 1 &&
             it.value.stripTrailingZeros().scale() <= 0 && it.value >= BigDecimal.ONE && it.value <= BigDecimal(20)
     } ?: return null
+    if (!measured) {
+        if (groceryIntentHasLiteralContext(source) ||
+            groceryIntentHasNominalClausePredicate(nominal.value) ||
+            !GroceryIntentInputRepair.isLiteralMerchandiseTarget(nominal.value)) return null
+        return SourceRetailCountReceipt(source, count, null, packaging, form.range, nominal.range, null)
+    }
     val atom = requireNotNull(m.groups["size"])
     val originalUnit = requireNotNull(m.groups["unit"])
     val unit = retailCountPhysicalUnits.singleOrNull { key ->
@@ -68,11 +220,11 @@ internal fun productFirstMeasuredRetail(source: String): SourceRetailCountReceip
 
 // A recognised size/container with no proven outer role must not fall back to an
 // invented default. This detection is denial-only; the full receipt is still required.
-internal fun requiresProductFirstRetailProof(source: String): Boolean = productFirstMeasuredSlots(source) != null
-private fun productFirstMeasuredSlots(source: String): MatchResult? {
+internal fun requiresProductFirstRetailProof(source: String): Boolean = productFirstRetailSlots(source, measured = true) != null
+private fun productFirstRetailSlots(source: String, measured: Boolean): MatchResult? {
     if (source.length !in 1..320 || !genitiveLink.containsMatchIn(source) ||
         source.any { it.code > 127 || it.isISOControl() && it != '\t' }) return null
-    return genitiveMeasuredForm.matchEntire(source)?.takeIf {
+    return (if (measured) genitiveMeasuredForm else genitiveCountForm).matchEntire(source)?.takeIf {
         groceryIntentRetailContainerKey(requireNotNull(it.groups["form"]).value) in measuredNamedForms
     }
 }
@@ -80,9 +232,11 @@ private val genitiveLink = Regex("[ \\t]+(?:ka|ki|ke)[ \\t]+", RegexOption.IGNOR
 private val genitiveUnsafe = setOf("agar", "mat", "sirf", "chhod", "chhodkar", "today", "tomorrow",
     "yesterday", "before", "after", "later", "refillable", "replacement", "dispenser")
 internal val measuredNamedForms = setOf("bottle", "jar", "tube", "carton", "pouch", "box", "tin", "can", "tub", "sachet", "bag")
+private const val genitiveNoun = "(?<noun>[A-Za-z]+(?:[-'][A-Za-z]+)*(?:[ \\t]+[A-Za-z]+(?:[-'][A-Za-z]+)*){0,7})[ \\t]+(?:ka|ki|ke)[ \\t]+"
+private const val genitiveCount = "(?<leading>[A-Za-z]+|[0-9]{1,2})[ \\t]+"
+private val genitiveCountForm = Regex(genitiveNoun + genitiveCount + "(?<form>[A-Za-z]+)", RegexOption.IGNORE_CASE)
 private val genitiveMeasuredForm = Regex(
-    "(?<noun>[A-Za-z]+(?:[-'][A-Za-z]+)*(?:[ \\t]+[A-Za-z]+(?:[-'][A-Za-z]+)*){0,7})[ \\t]+(?:ka|ki|ke)[ \\t]+" +
-        "(?:(?<leading>[A-Za-z]+|[0-9]{1,2})[ \\t]+)?(?<size>[0-9]{1,5}(?:\\.[0-9]{1,3})?)[ \\t]*" +
+    genitiveNoun + "(?:$genitiveCount)?(?<size>[0-9]{1,5}(?:\\.[0-9]{1,3})?)[ \\t]*" +
         "(?<unit>[A-Za-z]+)[ \\t]+(?<form>[A-Za-z]+)(?:[ \\t]+(?<trailing>[A-Za-z]+|[0-9]{1,2}))?",
     RegexOption.IGNORE_CASE,
 )
@@ -105,7 +259,15 @@ internal fun sourcePacketCountSyntax(source: String): SourceRetailCountReceipt? 
 internal fun SourceRetailCountReceipt.isGenericPacketCountSyntax(): Boolean {
     if (packaging !in setOf("pack", "packet") || size != null || qualifier != null) return false
     val expectedForm = packaging + if (count.value.compareTo(BigDecimal.ONE) == 0) "" else "s"
-    return source.substring(container).equals(expectedForm, ignoreCase = true)
+    if (source.substring(container).equals(expectedForm, ignoreCase = true)) return true
+    // A count followed by "packet(s) of <noun>" still asks for a sale unit
+    // when number agreement is colloquial. It cannot bypass pack review.
+    // A bare "6 pack juice" may instead name a bundle edition: preserve its
+    // existing hold. A packet of recognised contents is reviewable, not Exact.
+    val link = source.substring(container.last + 1, identity.first).trim(' ', '\t')
+    return packaging == "packet" && source.substring(container).equals("packet", ignoreCase = true) &&
+        count.value > BigDecimal.ONE && (link.equals("of", ignoreCase = true) ||
+            link.isEmpty() && knownPackedContentsNoun(source.substring(identity)))
 }
 
 /** Revalidate the original amount and complete nominal independently of the
@@ -188,14 +350,15 @@ private fun compileSourceRetailSyntax(source: String, requireOf: Boolean, coreEn
     return matches.distinct().singleOrNull()
 }
 
-internal fun SourceRetailCountReceipt.literalIdentity(): String = listOfNotNull(
+internal fun SourceRetailCountReceipt.productNoun(): String = listOfNotNull(
     ProductLexicon.canonicalizeAliasesPreservingText(source.substring(identity)),
     qualifier?.let { source.substring(it) },
-    packaging.replace('_', ' '),
 ).joinToString(" ")
 
-internal fun SourceRetailCountReceipt.literalQuery(): String = listOfNotNull(
-    literalIdentity(),
+internal fun SourceRetailCountReceipt.literalIdentity(): String = productNoun() + " " + packaging.replace('_', ' ')
+
+internal fun SourceRetailCountReceipt.literalQuery(includeOuter: Boolean = true): String = listOfNotNull(
+    if (includeOuter) literalIdentity() else if (leadingFormContrast != null) source.substring(identity) else productNoun(),
     size?.let { normalizePack(it.value, it.unit) }?.let { "${it.first} ${it.second}" },
 ).joinToString(" ")
 
@@ -226,16 +389,16 @@ internal fun GroceryIntentItem.legacySourceRetailCountReceipt(): SourceRetailCou
 internal fun ParsedItem.validNamedRetailReceipt(): SourceRetailCountReceipt? {
     if (quantitySignal != null || unprovenIdentityScope) return null
     val proof = intentQuantityProvenance ?: return null
-    val receipt = sourceNamedRetailCountReceipt(rawText) ?: productFirstMeasuredRetail(rawText) ?: return null
+    if (!requiresIntentQuantityProof || proof.sourceCountRole != IntentSourceCountRole.NAMED_RETAIL) return null
+    val receipt = standardRetailSlots(rawText) ?: standardRestrictedRetailSlots(rawText) ?: productFirstMeasuredRetail(rawText) ?: return null
     if (!receipt.hasRepresentableSize()) return null
-    if (!requiresIntentQuantityProof || proof.sourceCountRole != IntentSourceCountRole.NAMED_RETAIL ||
-        proof.origin != IntentQuantityOrigin.LOCAL || proof.corrected != null || proof.genericContainerReceipt != null ||
+    if (proof.origin != IntentQuantityOrigin.LOCAL || proof.corrected != null || proof.genericContainerReceipt != null ||
         proof.rawText != rawText || proof.primaryText != rawText || proof.retailContainer != receipt.packaging ||
         proof.local != receipt.count.copy(unit = "pack") || proof.unitSize != receipt.size ||
         !retailPackCount || logicalPieceCount || !proof.retailPackCount || proof.logicalPieceCount ||
         query != receipt.literalQuery() || strictMatchPhrase != query || proof.query != query || proof.strictMatchPhrase != query ||
         quantity != Quantity.Count(receipt.count.value.intValueExact()) || proof.resolvedQuantity != quantity ||
-        avoidPhrases.isNotEmpty() || cartQuantityMode != IntentCartQuantityMode.TARGET ||
+        !receipt.retainsRestrictions(this) || cartQuantityMode != IntentCartQuantityMode.TARGET ||
         proof.cartQuantityMode != IntentCartQuantityMode.TARGET) return null
     return receipt
 }
@@ -243,15 +406,16 @@ internal fun ParsedItem.validNamedRetailReceipt(): SourceRetailCountReceipt? {
 /** The model-off parser uses the same source contract. This can only restore
  * omitted source words on an untyped, unchanged count; never overwrite another
  * provenance path, a user edit, an exclusion or a prior catalogue assessment. */
-internal fun ParsedItem.withSourceRetailCountReceipt(): ParsedItem {
+internal fun ParsedItem.withSourceRetailCountReceipt(allowLeadingContrast: Boolean = false): ParsedItem {
     if (requiresIntentQuantityProof || intentQuantityProvenance != null || intentQuantityCatalogueCheck != null ||
-        containerContentsProof != null || ingredientProvenance != null || avoidPhrases.isNotEmpty() ||
+        containerContentsProof != null || ingredientProvenance != null ||
         cartQuantityMode != IntentCartQuantityMode.TARGET) return this
-    val receipt = sourceNamedRetailCountReceipt(rawText) ?: return this
-    if (!receipt.hasRepresentableSize()) return this
+    val receipt = standardRetailSlots(rawText, allowLeadingContrast) ?: standardRestrictedRetailSlots(rawText) ?: return this
+    if (!receipt.hasRepresentableSize() || !receipt.retainsRestrictions(this)) return this
     if (quantity != Quantity.Count(receipt.count.value.intValueExact())) return this
     val identity = receipt.literalQuery()
-    val sourceTokens = intentEvidenceTokens(identity)
+    val sourceTokens = intentEvidenceTokens(identity) + if (receipt.attachedIngredient != null)
+        intentEvidenceTokens(rawText.substring(receipt.container.first, receipt.identity.last + 1)) else emptySet()
     if (query.isBlank() || !sourceTokens.containsAll(intentEvidenceTokens(query)) ||
         !sourceTokens.containsAll(intentEvidenceTokens(strictMatchPhrase.orEmpty()))) return this
     return copy(
@@ -302,10 +466,10 @@ internal fun groceryIntentSourceRetailReceiptValid(proof: IntentQuantityProvenan
         local.unit != "pack" || local.source != proof.primaryText ||
         runCatching { Quantity.Count(local.value.intValueExact()) }.getOrNull() != proof.resolvedQuantity) return false
     if (sourceRetailCountValid(packaging, proof.primaryText, local, proof.unitSize)) return true
-    if (proof.sourceCountRole != IntentSourceCountRole.NAMED_RETAIL || proof.unitSize == null) return false
-    val productFirst = productFirstMeasuredRetail(proof.primaryText) ?: return false
-    return productFirst.packaging == packaging && productFirst.count.copy(unit = "pack") == local &&
-        productFirst.size == proof.unitSize
+    if (proof.sourceCountRole != IntentSourceCountRole.NAMED_RETAIL) return false
+    val receipt = standardRetailSlots(proof.primaryText) ?: standardRestrictedRetailSlots(proof.primaryText) ?: productFirstMeasuredRetail(proof.primaryText) ?: return false
+    return receipt.packaging == packaging && receipt.count.copy(unit = "pack") == local && receipt.size == proof.unitSize
+        && proof.query == receipt.literalQuery() && proof.strictMatchPhrase == proof.query
 }
 
 private fun sourceRetailCountValid(packaging: String, source: String, count: IntentLocalAmount,
@@ -320,7 +484,8 @@ internal fun sourceRetailCountReceipt(packaging: String, source: String, count: 
 }
 
 private fun compileRetailSyntax(packaging: String, source: String, count: IntentLocalAmount,
-                                size: IntentLocalAmount?, requireOf: Boolean, coreEnd: Int = source.length): SourceRetailCountReceipt? {
+                                size: IntentLocalAmount?, requireOf: Boolean, coreEnd: Int = source.length,
+                                attributedPieces: Boolean = false): SourceRetailCountReceipt? {
     if (packaging !in retailCountContainerForms || packaging in setOf("cup", "spray") ||
         source.any { it.code > 127 || (it.code < 32 && it != '\t') } || intentV2HasCorrectionCue(source)) return null
     fun bound(amount: IntentLocalAmount): Boolean = amount.source == source && amount.startUtf16 >= 0 &&
@@ -343,16 +508,24 @@ private fun compileRetailSyntax(packaging: String, source: String, count: Intent
     if (size == null) {
         if (!Regex("[ \\t]+(?:(?:small|medium|large)[ \\t]+)?", RegexOption.IGNORE_CASE).matches(gap)) return null
     } else {
-        if (!bound(size) || size.unit !in retailCountPhysicalUnits) return null
-        val unitGap = Regex("^[ \\t]*").find(source.substring(size.endUtf16))!!.value.length
-        val physicalUnit = physicalUnitTokenFollowsAt(source, size.endUtf16 + unitGap, size.unit) ?: return null
-        val unitEnd = size.endUtf16 + unitGap + physicalUnit.length
+        if (!bound(size)) return null
+        val unitEnd = if (attributedPieces && size.unit == "piece") {
+            if (!Regex("[1-9][0-9]{0,2}").matches(size.atom) || count.value.compareTo(size.value) == 0 ||
+                (count.value.compareTo(BigDecimal.ONE) == 0) != container.value.equals(packaging, true) ||
+                !Regex("[A-Za-z]+|[1-9][0-9]?").matches(count.atom)) return null
+            Regex("-(?:count|piece)\\b", RegexOption.IGNORE_CASE).matchAt(source, size.endUtf16)?.range?.last?.plus(1) ?: return null
+        } else {
+            if (size.unit !in retailCountPhysicalUnits) return null
+            val unitGap = Regex("^[ \\t]*").find(source.substring(size.endUtf16))!!.value.length
+            val physicalUnit = physicalUnitTokenFollowsAt(source, size.endUtf16 + unitGap, size.unit) ?: return null
+            size.endUtf16 + unitGap + physicalUnit.length
+        }
         when {
             count.endUtf16 < size.startUtf16 && unitEnd < container.range.first -> {
                 if (!Regex("[ \\t]+").matches(source.substring(count.endUtf16, size.startUtf16)) ||
                     !Regex("[ \\t]+").matches(source.substring(unitEnd, container.range.first))) return null
             }
-            container.range.last + 1 < size.startUtf16 -> {
+            !attributedPieces && container.range.last + 1 < size.startUtf16 -> {
                 if (!Regex("[ \\t]+").matches(gap) ||
                     !Regex("[ \\t]+of[ \\t]+", RegexOption.IGNORE_CASE)
                         .matches(source.substring(container.range.last + 1, size.startUtf16))) return null
@@ -380,6 +553,16 @@ private fun compileRetailSyntax(packaging: String, source: String, count: Intent
     val qualifier = if (size == null) Regex("small|medium|large", RegexOption.IGNORE_CASE)
         .find(gap)?.range?.let { (count.endUtf16 + it.first)..(count.endUtf16 + it.last) } else null
     return SourceRetailCountReceipt(source, count, size, packaging, container.range, identity, qualifier)
+}
+
+/** Interpreted DEV only. Compile the same source receipt; legacy callers cannot enable the piece unit. */
+internal fun sourceAttributedPieceReceipt(source: String, count: IntentLocalAmount, size: IntentLocalAmount): SourceRetailCountReceipt? {
+    if (size.unit != "piece" || source.firstOrNull() in setOf(' ', '\t')) return null
+    val form = retailCountContainerPattern.find(source)?.value?.let(::groceryIntentRetailContainerKey) ?: return null
+    return compileRetailSyntax(form, source, count, size, requireOf = true, attributedPieces = true)?.takeIf {
+        val noun = source.substring(it.identity)
+        ScopedInterpretedCardinal.completeNounMatches(noun, noun) && !sourceNominalHasAmountOrRelation(noun)
+    }
 }
 
 internal fun groceryIntentRetailContainerKey(text: String): String? =

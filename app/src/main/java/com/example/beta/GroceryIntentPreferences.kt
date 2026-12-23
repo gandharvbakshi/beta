@@ -32,11 +32,15 @@ internal sealed interface GroceryIntentSelection {
         val mode: GroceryIntentPreferences.Mode,
         val contract: GroceryIntentContract,
         val revision: Long = 0L,
+        val shopperPreview: Boolean = false,
+        val shopperPick: Boolean = false,
     ) : GroceryIntentSelection {
         init {
             require(mode != GroceryIntentPreferences.Mode.OFF)
             require(contract != GroceryIntentContract.INTERPRETED || mode != GroceryIntentPreferences.Mode.AUTO)
+            require(!shopperPick || shopperPreview)
         }
+        val shopperConsentVersion: String? get() = if (shopperPreview) shopperConsentForBuild(shopperPick) else null
         val provider: GroceryIntentProvider
             get() = requireNotNull(mode.providerOrNull()) { "Enabled selection requires a provider" }
     }
@@ -44,7 +48,7 @@ internal sealed interface GroceryIntentSelection {
 
 /** Process-local guard: SharedPreferences can update memory even when commit() fails. */
 internal class GroceryIntentPreferenceAuthority {
-    private var revision = 0L
+    private var revision = 1L
     private var unavailable = false
 
     @Synchronized
@@ -128,14 +132,32 @@ object GroceryIntentPreferences {
         publicOpenAiEnabled: Boolean = BuildConfig.BETA_INTENT_PUBLIC_OPENAI_ENABLED,
     ): Boolean = debug && interpretedEnabled && !publicOpenAiEnabled
 
+    // A server-plan release must not re-enter an older phone matcher on upgrade.
+    internal fun serverOnly(
+        debug: Boolean = BuildConfig.DEBUG,
+        standardPlanEnabled: Boolean = BuildConfig.BETA_STANDARD_CART_PLAN_ENABLED,
+    ) = !debug && standardPlanEnabled
+
     internal fun resolveSelection(
         storedValue: String?, debug: Boolean, v2Enabled: Boolean, contextEnabled: Boolean,
         interpretedEnabled: Boolean, publicOpenAiEnabled: Boolean = false,
+        shopperPreview: Boolean = false,
+        serverOnly: Boolean = false,
+        shopperPick: Boolean = false,
     ): GroceryIntentSelection {
         // Keep the build-level exclusivity invariant even when a saved choice is invalid.
         selectContract(v2Enabled, contextEnabled, interpretedEnabled)
         if (storedValue == null || storedValue == Mode.OFF.storedValue) return GroceryIntentSelection.Disabled
+        if (serverOnly || shopperPick && !shopperPreview) return GroceryIntentSelection.Unavailable
 
+        if (shopperPreview) {
+            if (!isInterpretedTestAudience(debug, interpretedEnabled, publicOpenAiEnabled)) return GroceryIntentSelection.Unavailable
+            val mode = Mode.entries.firstOrNull {
+                it != Mode.OFF && it != Mode.AUTO && encodeShopperChoice(it, shopperPick) == storedValue
+            } ?: return GroceryIntentSelection.Unavailable
+            return GroceryIntentSelection.Enabled(mode, GroceryIntentContract.INTERPRETED, shopperPreview = true,
+                shopperPick = shopperPick)
+        }
         if (storedValue == encodePublicOpenAiReceipt()) {
             if (eligiblePublicOptionAudience(interpretedEnabled, publicOpenAiEnabled) != PUBLIC_OPENAI_AUDIENCE) {
                 return GroceryIntentSelection.Unavailable
@@ -180,14 +202,18 @@ object GroceryIntentPreferences {
         "v1|openai|${GroceryIntentContract.INTERPRETED.requestValue}|$PUBLIC_OPENAI_DISCLOSURE|$PUBLIC_OPENAI_AUDIENCE"
 
     internal fun savePublicOpenAiConsent(context: Context): Boolean {
-        if (eligiblePublicOptionAudience() != PUBLIC_OPENAI_AUDIENCE) return false
+        if (serverOnly() || eligiblePublicOptionAudience() != PUBLIC_OPENAI_AUDIENCE) return false
         return write(context, encodePublicOpenAiReceipt())
     }
+
+    internal fun encodeShopperChoice(mode: Mode, shopperPick: Boolean = false): String =
+        "private|${shopperConsentForBuild(shopperPick)}|${mode.storedValue}"
 
     internal fun setInterpretedDevelopmentMode(context: Context, mode: Mode): Boolean {
         if (!isInterpretedTestAudience()) return false
         if (mode == Mode.OFF || mode == Mode.AUTO) return false
-        return write(context, encodeInterpretedDevelopmentChoice(mode))
+        return write(context, if (BuildConfig.BETA_SHOPPER_PREVIEW_ENABLED) encodeShopperChoice(mode, BuildConfig.BETA_SHOPPER_PICK_V3_ENABLED)
+            else encodeInterpretedDevelopmentChoice(mode))
     }
 
     // Keep alternative adapters available for development without presenting an
@@ -207,7 +233,9 @@ object GroceryIntentPreferences {
             resolveSelection(
                 value, BuildConfig.DEBUG, BuildConfig.BETA_INTENT_V2_ENABLED,
                 BuildConfig.BETA_INTENT_CONTEXT_ENABLED, BuildConfig.BETA_INTENT_INTERPRETED_ENABLED,
-                BuildConfig.BETA_INTENT_PUBLIC_OPENAI_ENABLED,
+                BuildConfig.BETA_INTENT_PUBLIC_OPENAI_ENABLED, BuildConfig.BETA_SHOPPER_PREVIEW_ENABLED,
+                serverOnly = serverOnly(),
+                shopperPick = BuildConfig.BETA_SHOPPER_PICK_V3_ENABLED,
             )
         }
 
@@ -216,6 +244,7 @@ object GroceryIntentPreferences {
             { preferences(context).getString(KEY_MODE, null) })
 
     fun setMode(context: Context, mode: Mode): Boolean {
+        if (mode != Mode.OFF && serverOnly()) return false
         require(mode in availableModes()) { "This provider is not available in this build" }
         return write(context, mode.storedValue)
     }

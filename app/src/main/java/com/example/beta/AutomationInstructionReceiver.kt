@@ -38,7 +38,8 @@ class AutomationInstructionReceiver : BroadcastReceiver() {
             return
         }
 
-        val instruction = intent.getStringExtra("instruction")?.trim().orEmpty()
+        val preserveWords = preserveStandardComposerWords(context)
+        val instruction = submittedSwiggyWords(intent.getStringExtra("instruction").orEmpty(), preserveWords)
         if (instruction.isBlank()) {
             Log.w("BetaAgent", "AUTOMATION_INSTRUCTION_EMPTY")
             return
@@ -48,7 +49,8 @@ class AutomationInstructionReceiver : BroadcastReceiver() {
             CommerceAppLauncher.launchPreferred(context, instruction)
             return
         }
-        val handoffToken = SwiggyOrderHandoff.issue(instruction)
+        val handoffToken = SwiggyOrderHandoff.issue(instruction,
+            preserveWords = preserveWords)
         runCatching {
             context.startActivity(
                 Intent(context, MainActivity::class.java)

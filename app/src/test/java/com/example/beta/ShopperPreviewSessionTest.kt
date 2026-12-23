@@ -1,0 +1,227 @@
+package com.example.beta
+
+import org.junit.Assert.*
+import org.junit.Test
+
+class ShopperPreviewSessionTest {
+    private fun raw(id: String, extra: String = "", provider: String = "openai", units: Int = 2) = """
+        {"version":"shopper-preview-v1","consentVersion":"shopper-text-v2","provider":"$provider","addressId":"home","requestId":"$id","rows":[{"source":"rice","status":"selected","reason":"matched","offer":{"name":"Rice","pack":"500 g","cartUnits":$units,"unitPricePaise":4300,"spinId":"spin-1","skuId":"sku-1"}}]$extra}
+    """.trimIndent()
+
+    @Test fun session_rules_and_retry() {
+        val s = ShopperPreviewSession()
+        assertNull(s.begin("rice", "home", "bad", ShopperPreviewSession.CONSENT, 1, 1))
+        assertNull(s.begin("rice", "home", "openai", "legacy", 1, 1))
+        assertNull(s.begin("rice", "home", "openai", "shopper-v1", 1, 1))
+        val r = s.begin("rice", "home", "openai", ShopperPreviewSession.CONSENT, 7, 10)!!
+        assertTrue(s.take(r, "rice", "home", "openai", ShopperPreviewSession.CONSENT, 7, 10))
+        assertFalse(s.take(r, "rice", "home", "openai", ShopperPreviewSession.CONSENT, 7, 10))
+        val a = s.begin("rice", "home", "openai", ShopperPreviewSession.CONSENT, 7, 10)!!
+        assertFalse(s.take(a, "rice", "home", "gemini", ShopperPreviewSession.CONSENT, 7, 10))
+        assertFalse(s.take(a, "rice", "home", "openai", ShopperPreviewSession.CONSENT, 7, 10))
+        val b = s.begin("rice", "home", "openai", ShopperPreviewSession.CONSENT, 7, 10)!!
+        assertFalse(s.take(b, "rice", "home", "openai", ShopperPreviewSession.CONSENT, 7, 100000))
+        val c = s.begin("rice", "home", "openai", ShopperPreviewSession.CONSENT, 7, 10)!!
+        val d = s.begin("rice", "home", "openai", ShopperPreviewSession.CONSENT, 7, 11)!!
+        assertFalse(s.take(c, "rice", "home", "openai", ShopperPreviewSession.CONSENT, 7, 11))
+        assertTrue(s.take(d, "rice", "home", "openai", ShopperPreviewSession.CONSENT, 7, 11))
+        val e = s.begin("rice", "home", "openai", ShopperPreviewSession.CONSENT, 7, 10)!!
+        assertFalse(s.take(e, "rice", "home", "openai", ShopperPreviewSession.CONSENT, 8, 10))
+        val f = s.begin("rice", "home", "openai", ShopperPreviewSession.CONSENT, 7, 10)!!
+        s.invalidate()
+        assertFalse(s.take(f, "rice", "home", "openai", ShopperPreviewSession.CONSENT, 7, 10))
+        assertFalse(SwiggyMcpClient.permitsConnectionRetry(ShopperPreviewSession.PATH))
+    }
+
+    @Test fun preview_receipt_decode_and_bindings() {
+        val r = ShopperPreviewSession().begin("rice", "home", "openai", ShopperPreviewSession.CONSENT, 3, 1)!!
+        assertEquals(1, ShopperPreviewReceipt.decode(raw(r.requestId), r).rows.size)
+        assertTrue(runCatching { ShopperPreviewReceipt.decode(raw(r.requestId).replace("shopper-text-v2", "shopper-v1"), r) }.isFailure)
+        assertTrue(runCatching { ShopperPreviewReceipt.decode(raw(r.requestId, provider = "gemini"), r) }.isFailure)
+        assertTrue(runCatching { StandardCartReceipt.decode(raw(r.requestId), "rice", "home", r.requestId) }.isFailure)
+    }
+
+    @Test fun preview_receipt_rejects_token_plan_signed() {
+        val r = ShopperPreviewSession().begin("rice", "home", "openai", ShopperPreviewSession.CONSENT, 3, 1)!!
+        assertTrue(runCatching { ShopperPreviewReceipt.decode(raw(r.requestId, ""","token":null"""), r) }.isFailure)
+        assertTrue(runCatching { ShopperPreviewReceipt.decode(raw(r.requestId, ""","plan":null"""), r) }.isFailure)
+        assertTrue(runCatching { ShopperPreviewReceipt.decode(raw(r.requestId, ""","confirmationToken":null"""), r) }.isFailure)
+    }
+
+    @Test fun preview_accepts_horizontal_row_boundaries_only_when_unambiguous() {
+        fun decode(words: String, first: String = "rice", second: String = "tea",
+                   spin: String = "spin-2", sku: String = "sku-2"): List<String> {
+            val request = ShopperPreviewSession().begin(words, "home", "openai", ShopperPreviewSession.CONSENT, 3, 1)!!
+            val extra = """{"source":"$second","status":"selected","reason":"matched","offer":{"name":"Tea","pack":"250 g","cartUnits":1,"unitPricePaise":3000,"spinId":"$spin","skuId":"$sku"}}"""
+            val body = raw(request.requestId).replace("\"source\":\"rice\"", "\"source\":\"$first\"")
+                .replace("]}", ",$extra]}")
+            return ShopperPreviewReceipt.decode(body, request).rows.map { it.source }
+        }
+        for (gap in listOf(" ", "\t", " \t ", ", and ", "\n")) {
+            assertEquals(listOf("rice", "tea"), decode("rice${gap}tea"))
+        }
+        for (words in listOf("ricetea", "rice black tea", "rice , , tea", "rice\u00a0tea", "rice tea now")) {
+            assertTrue(words, runCatching { decode(words) }.isFailure)
+        }
+        assertTrue(runCatching { decode("ric e tea", "ric", "c e tea") }.isFailure)
+        assertTrue(runCatching { decode("rice  tea", "rice ") }.isFailure)
+        assertTrue(runCatching { decode("and tea", "and") }.isFailure)
+        assertTrue(runCatching { decode("rice aur", second = "aur") }.isFailure)
+        assertTrue(runCatching { decode("rice rice", second = "rice") }.isFailure)
+        assertTrue(runCatching { decode("rice tea", spin = "spin-1") }.isFailure)
+        assertTrue(runCatching { decode("rice tea", sku = "sku-1") }.isFailure)
+    }
+
+    @Test fun fresh_consent_only_and_standard_retry_cannot_activate_shopper() {
+        fun read(raw: String?, pilot: Boolean = true) =
+            GroceryIntentPreferences.resolveSelection(raw, debug=true, v2Enabled=false, contextEnabled=false,
+                interpretedEnabled=true, shopperPreview=pilot)
+        assertEquals(GroceryIntentSelection.Disabled, read(null))
+        assertEquals(GroceryIntentSelection.Unavailable, read("gemini"))
+        assertEquals(GroceryIntentSelection.Unavailable, read("private|shopper-v1|openai|qa-disclosure-nov07-v2"))
+        assertEquals(GroceryIntentSelection.Unavailable, read(GroceryIntentPreferences.encodePublicOpenAiReceipt()))
+        for (mode in listOf(GroceryIntentPreferences.Mode.GEMINI, GroceryIntentPreferences.Mode.OPENAI,
+                GroceryIntentPreferences.Mode.DEEPSEEK)) {
+            assertEquals(GroceryIntentSelection.Unavailable, read(GroceryIntentPreferences.encodeInterpretedDevelopmentChoice(mode)))
+            val raw = GroceryIntentPreferences.encodeShopperChoice(mode)
+            assertEquals(GroceryIntentSelection.Unavailable, read(raw, false))
+            val choice = GroceryIntentPreferenceAuthority().selection({ raw }) { read(it) } as GroceryIntentSelection.Enabled
+            assertEquals(mode, choice.mode)
+            val preview = requireNotNull(AddressNext.Plan.preview("rice",choice))
+            assertTrue(preview.isCurrent(choice))
+            assertFalse(preview.isCurrent(choice.copy(revision = choice.revision+1)))
+            assertTrue(runCatching { preview.revised("flour") }.isFailure)
+            assertNull(AddressNext.Plan.start("rice",true,choice,choice)?.shopper)
+        }
+    }
+
+    @Test fun only_private_shopper_uses_text_only_disclosure() {
+        assertEquals(R.string.matching_shopper_text_disclosure, matchingDisclosureResource(false, true))
+        assertEquals(R.string.matching_openai_disclosure, matchingDisclosureResource(false, false))
+        assertEquals(R.string.matching_openai_disclosure, matchingDisclosureResource(true, false))
+        assertEquals(R.string.matching_openai_disclosure, matchingDisclosureResource(true, true))
+        assertEquals(R.string.matching_shopper_pick_disclosure, matchingDisclosureResource(false, true, true))
+        assertEquals(R.string.matching_openai_disclosure, matchingDisclosureResource(true, true, true))
+    }
+
+    @Test fun listing_sharing_requires_new_provider_specific_private_grant() {
+        fun read(raw: String?, pick: Boolean, debug: Boolean = true, preview: Boolean = true,
+                 public: Boolean = false) = GroceryIntentPreferences.resolveSelection(raw, debug, false, false,
+            interpretedEnabled = true, publicOpenAiEnabled = public, shopperPreview = preview, shopperPick = pick)
+        for (mode in listOf(GroceryIntentPreferences.Mode.GEMINI, GroceryIntentPreferences.Mode.OPENAI,
+                GroceryIntentPreferences.Mode.DEEPSEEK)) {
+            val old = GroceryIntentPreferences.encodeShopperChoice(mode)
+            val fresh = GroceryIntentPreferences.encodeShopperChoice(mode, shopperPick = true)
+            assertEquals("private|shopper-pick-v3|${mode.storedValue}", fresh)
+            assertEquals(ShopperPreviewSession.CONSENT, (read(old, false) as GroceryIntentSelection.Enabled).shopperConsentVersion)
+            assertEquals(GroceryIntentSelection.Unavailable, read(old, true))
+            assertEquals(GroceryIntentSelection.Unavailable, read(fresh, false))
+            assertEquals(GroceryIntentSelection.Unavailable, read(fresh, true, debug = false))
+            assertEquals(GroceryIntentSelection.Unavailable, read(fresh, true, preview = false))
+            assertEquals(GroceryIntentSelection.Unavailable, read(fresh, true, public = true))
+            val actual = read(fresh, true) as GroceryIntentSelection.Enabled
+            assertEquals(mode, actual.mode)
+            assertEquals(ShopperPreviewSession.PICK_CONSENT, actual.shopperConsentVersion)
+        }
+        assertEquals(GroceryIntentSelection.Disabled, read(null, true))
+        assertEquals(GroceryIntentSelection.Unavailable, read("private|shopper-pick-v3|auto", true))
+    }
+
+    @Test fun listing_sharing_response_cannot_be_rebound_to_text_only_or_another_provider() {
+        val session = ShopperPreviewSession()
+        fun begin(consent: String) = session.begin("rice", "home", "openai", consent, 3, 1)!!
+        val textRequest = begin(ShopperPreviewSession.CONSENT)
+        val pickRequest = begin(ShopperPreviewSession.PICK_CONSENT)
+        val pickReply = suggestion(pickRequest.requestId, "rice", "check_product")
+        assertTrue(runCatching { ShopperPreviewReceipt.decode(raw(pickRequest.requestId), pickRequest) }.isFailure)
+        assertTrue(runCatching { ShopperPreviewReceipt.decode(pickReply.replace(pickRequest.requestId, textRequest.requestId), textRequest) }.isFailure)
+        val invalidTextReply = suggestion(textRequest.requestId, "rice", "check_product")
+            .replace(ShopperPreviewSession.PICK_CONSENT, ShopperPreviewSession.CONSENT)
+        assertTrue(runCatching { ShopperPreviewReceipt.decode(invalidTextReply, textRequest) }.isFailure)
+        assertFalse(session.take(pickRequest, "rice", "home", "openai", ShopperPreviewSession.CONSENT, 3, 2))
+        assertFalse(session.take(begin(ShopperPreviewSession.PICK_CONSENT), "rice", "home", "gemini", ShopperPreviewSession.PICK_CONSENT, 3, 2))
+        assertTrue(session.take(begin(ShopperPreviewSession.PICK_CONSENT), "rice", "home", "openai", ShopperPreviewSession.PICK_CONSENT, 3, 2))
+    }
+
+    @Test fun one_spoken_review_without_edit_or_cart_actions() {
+        val request = ShopperPreviewSession().begin("rice", "home", "openai", ShopperPreviewSession.CONSENT, 3, 1)!!
+        val reply = ShopperPreviewReceipt.decode(raw(request.requestId), request)
+        var closed = false
+        val screen = shopperPreviewScreen(reply, "Home") { closed = true }
+        assertEquals("Done",screen.primary?.label)
+        assertNull(screen.secondary)
+        assertNull(screen.tertiary)
+        assertTrue(screen.choices.isEmpty())
+        assertEquals("Suggested", screen.rows.single().badge)
+        assertTrue(screen.rows.all { it.action == null && it.changeField == null && it.reportField == null })
+        val spoken = screen.standardReviewAnnouncement()
+        assertTrue(listOf("Home", "Rice", "500 g", "2 ×", "Nothing has been added").all { it in spoken })
+        screen.primary!!.onClick()
+        assertTrue(closed)
+    }
+
+    @Test fun provider_failure_does_not_blame_the_list_or_retry() {
+        val path = ShopperPreviewSession.PATH
+        val body = """{"detail":{"reason":"intent_provider_unavailable","reconnectRequired":false}}"""
+        assertFalse(SwiggyMcpClient.swiggyRetryable(path,503))
+        assertFalse(SwiggyMcpClient.swiggyRetryable(path,429))
+        assertEquals("Matching is temporarily unavailable. Your list is saved. Nothing was added.",
+            SwiggyMcpClient.swiggyUserMessageForHttpCode(path,503,body))
+    }
+
+    @Test fun preview_receipt_rejects_invalid_quantity() {
+        val r = ShopperPreviewSession().begin("rice", "home", "openai", ShopperPreviewSession.CONSENT, 3, 1)!!
+        assertTrue(runCatching { ShopperPreviewReceipt.decode(raw(r.requestId, units = 0), r) }.isFailure)
+    }
+
+    @Test fun private_suggestions_show_actual_offer_and_reason_without_selection_or_actions() {
+        val original = "two 600 g packs of basmati rice"
+        val request = ShopperPreviewSession().begin(original, "home", "openai", ShopperPreviewSession.PICK_CONSENT, 3, 1)!!
+        for ((reason, label, explanation) in listOf(
+            Triple("check_product", "Check product", "doesn’t confirm all the product details"),
+            Triple("closest_size", "Closest size", "a different pack size"),
+            Triple("flavour_unconfirmed", "Possible option", "whether this milk is flavoured"),
+        )) {
+            val body = suggestion(request.requestId, original, reason)
+            val receipt = ShopperPreviewReceipt.decode(body, request)
+            val offer = receipt.rows.single().offer!!
+            assertNull(offer.spin)
+            assertNull(offer.sku)
+            val screen = shopperPreviewScreen(receipt, "Home") {}
+            val row = screen.rows.single()
+            assertEquals(original, row.title)
+            assertEquals("$label · Not selected", row.badge)
+            assertTrue(row.detail!!.contains("Basmati Rice · 500 g · 2 × ₹43"))
+            assertTrue(row.detail.contains(explanation))
+            assertTrue(screen.message.startsWith("0 of 1 matched"))
+            assertEquals("Done", screen.primary?.label)
+            assertTrue(row.action == null && row.secondaryAction == null && row.inlinePackChoices.isEmpty())
+            val spoken = screen.standardReviewAnnouncement()
+            assertTrue(listOf(original, "Basmati Rice", "500 g", "2 × ₹43", label, explanation, "Not selected").all { it in spoken })
+        }
+    }
+
+    @Test fun private_suggestions_reject_ids_wrong_shapes_and_wrong_status_reason_pairs() {
+        val request = ShopperPreviewSession().begin("rice", "home", "openai", ShopperPreviewSession.PICK_CONSENT, 3, 1)!!
+        fun rejects(body: String) = assertTrue(runCatching { ShopperPreviewReceipt.decode(body, request) }.isFailure)
+        for (reason in listOf("check_product", "closest_size")) {
+            val body = suggestion(request.requestId, request.words, reason)
+            for (id in listOf("spinId", "skuId", "productId")) {
+                rejects(body.replace("\"cartUnits\":2", "\"$id\":null,\"cartUnits\":2"))
+            }
+            rejects(body.replace("\"cartUnits\":2", "\"cartUnits\":\"2\""))
+            rejects(body.replace("\"unitPricePaise\":4300", "\"unitPricePaise\":null"))
+            rejects(body.replace("\"suggested\"", "\"selected\""))
+            rejects(body.replace("\"suggested\"", "\"not_matched\""))
+            rejects(body.replace("\"$reason\"", "\"matched\""))
+            rejects(body.replace("\"$reason\"", "\"unknown_suggestion\""))
+        }
+    }
+
+    private fun suggestion(id: String, source: String, reason: String) = raw(id)
+        .replace(ShopperPreviewSession.CONSENT, ShopperPreviewSession.PICK_CONSENT)
+        .replace("\"source\":\"rice\"", "\"source\":\"$source\"")
+        .replace("\"status\":\"selected\",\"reason\":\"matched\"", "\"status\":\"suggested\",\"reason\":\"$reason\"")
+        .replace("\"name\":\"Rice\"", "\"name\":\"Basmati Rice\"")
+        .replace(",\"spinId\":\"spin-1\",\"skuId\":\"sku-1\"", "")
+}

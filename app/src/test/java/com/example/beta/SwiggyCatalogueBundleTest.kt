@@ -137,7 +137,26 @@ class SwiggyCatalogueBundleTest {
     @Test
     fun ordinarySinglePacksRemainValidAndNameWordsAloneAreNotBundleEvidence() {
         val measured = parsed("milk", Quantity.Volume(1000))
-        val single = candidate("Milk 500 ml", "milk-single")
+        val bare = candidate("Milk 500 ml", "milk-single")
+        assertFalse(isSwiggyCandidateCountCompatible(measured, bare))
+        val spinId = bare.spinId
+        val skuId = requireNotNull(bare.skuId)
+        val single = bare.copy(
+            variant = "500 ml",
+            catalogueQuantity = CatalogueQuantityEvidence(
+                version = 1,
+                source = "search_variation",
+                spinId = spinId,
+                skuId = skuId,
+                fields = CatalogueQuantityFields(variantName = "500 ml"),
+            ),
+            catalogueIngredients = sellerTitleFixture(
+                spin = spinId,
+                sku = skuId,
+                title = "Milk",
+                variant = "500 ml",
+            ),
+        )
         assertTrue(isSwiggyCandidateAllowed(measured, single))
         assertTrue(isSwiggyCandidateCountCompatible(measured, single))
         assertEquals(2, swiggyRequestedCartQuantity(measured, single))

@@ -94,7 +94,7 @@ internal class GroceryIntentRecoveryView(
         }
 
         addView(sectionLabel("Not confirmed yet"), spacedParams(bottomDp = 12))
-        display.heldRows.forEach { addView(makeCard(it, amber = true), spacedParams(bottomDp = 12)) }
+        display.heldRows.forEach { addView(recoveryCard(activity, it, amber = true), spacedParams(bottomDp = 12)) }
 
         if (onEditWholeMessage != null) {
             wholeMessageButton = makeButton(
@@ -169,8 +169,8 @@ internal class GroceryIntentRecoveryView(
         ), spacedParams(bottomDp = 16))
 
         if (display.understoodRows.isNotEmpty()) {
-            addView(sectionLabel("Beta read these parts as"), spacedParams(bottomDp = 12))
-            display.understoodRows.forEach { addView(makeCard(it, amber = false), spacedParams(bottomDp = 12)) }
+            addView(sectionLabel(READ_BACK_HEADING), spacedParams(bottomDp = 12))
+            display.understoodRows.forEach { addView(recoveryCard(activity, it, amber = false), spacedParams(bottomDp = 12)) }
         }
 
         addView(sectionLabel("Your original words"), spacedParams(topDp = 4, bottomDp = 12))
@@ -258,45 +258,50 @@ internal class GroceryIntentRecoveryView(
         }
     }
 
-    private fun makeCard(row: GroceryIntentRecoveryTextRow, amber: Boolean): View =
-        LinearLayout(activity).apply {
-            orientation = VERTICAL
-            setPadding(dp(16), dp(14), dp(16), dp(14))
-            setBackgroundResource(if (amber) R.drawable.beta_card_amber else R.drawable.beta_card_soft)
-            contentDescription = row.spoken
-            isFocusable = true
-            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
+    companion object {
+        const val READ_BACK_HEADING = "Beta read these parts as"
+        fun recoveryCard(activity: Activity, row: GroceryIntentRecoveryTextRow, amber: Boolean): View {
+            fun dp(value: Int) = (value * activity.resources.displayMetrics.density).toInt()
+            return LinearLayout(activity).apply {
+                orientation = VERTICAL
+                setPadding(dp(16), dp(14), dp(16), dp(14))
+                setBackgroundResource(if (amber) R.drawable.beta_card_amber else R.drawable.beta_card_soft)
+                contentDescription = row.spoken
+                isFocusable = true
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
 
-            addView(TextView(activity).apply {
-                text = row.title
-                setTextAppearance(R.style.Beta_Body)
-                textSize = 17f
-                setTextColor(ContextCompat.getColor(activity, R.color.beta_text_primary))
-                typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL)
-                includeFontPadding = true
-                hyphenationFrequency = Layout.HYPHENATION_FREQUENCY_NONE
-                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
-            }, LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
-            if (row.detail.isNotBlank()) {
                 addView(TextView(activity).apply {
-                    text = row.detail
-                    setTextAppearance(R.style.Beta_BodySoft)
+                    text = row.title
+                    setTextAppearance(R.style.Beta_Body)
                     textSize = 17f
+                    setTextColor(ContextCompat.getColor(activity, R.color.beta_text_primary))
+                    typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL)
                     includeFontPadding = true
                     hyphenationFrequency = Layout.HYPHENATION_FREQUENCY_NONE
                     importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
-                    layoutParams = LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                        ViewGroup.LayoutParams.WRAP_CONTENT,
-                    ).apply { topMargin = dp(6) }
-                })
+                }, LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+                if (row.detail.isNotBlank()) {
+                    addView(TextView(activity).apply {
+                        text = row.detail
+                        setTextAppearance(R.style.Beta_BodySoft)
+                        textSize = 17f
+                        includeFontPadding = true
+                        hyphenationFrequency = Layout.HYPHENATION_FREQUENCY_NONE
+                        importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                        layoutParams = LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ).apply { topMargin = dp(6) }
+                    })
+                }
+            }.apply {
+                layoutParams = LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                )
             }
-        }.apply {
-            layoutParams = LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-            )
         }
+    }
 
     private fun makeReadOnlyCard(text: String): View = TextView(activity).apply {
         id = R.id.groceryIntentRecoveryOriginalWords

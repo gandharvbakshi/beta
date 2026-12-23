@@ -32,6 +32,43 @@ class SwiggyPurchaseLimitTest {
         assertNull(built(item,candidate))
     }
 
+    @Test fun sameSkuSellerTitleAndPackReachExactUnitsOnlyWithinACurrentVerifiedLimit() {
+        // Independent, complete search-variation response; keep legacy wire() unchanged.
+        fun decoded(capped: String? = null, titleSku: String? = "sku", title: String = "Rice"): RecommendationCandidate {
+            val weight = """"packSize":"500 g","quantityDescription":"Net weight: 500 g"""".trim()
+            val seller = titleSku?.let {
+                ""","catalogueIngredients":{"version":1,"source":"search_variation","spinId":"spin","skuId":"$it","fields":{"displayName":"$title",$weight}}"""
+            }.orEmpty()
+            return batch("""{"spinId":"spin","skuId":"sku","label":"Rice · 500 g","variant":"500 g",
+                "catalogueQuantity":{"version":1,"source":"search_variation","spinId":"spin","skuId":"sku","fields":{$weight}}$seller${capped?.let(::limit).orEmpty()}}""").candidates.single()
+        }
+        for (max in listOf(null, 2)) {
+            val offer = decoded(max?.let { cap(it.toString()) })
+            assertEquals(listOf("Rice"),offer.catalogueIngredients?.titlesFor("spin","sku"))
+            assertEquals("500 g",offer.catalogueQuantity?.fields?.packSize)
+            assertFalse(offer.cataloguePurchaseLimitInvalid)
+            assertEquals(max, offer.cataloguePurchaseLimit?.maxUnits)
+            assertEquals(SwiggyCartQuantityResolution.Exact(2),resolveSwiggyCartQuantity(assessed(rice,offer),offer))
+            val selected = requireNotNull(built(rice,offer)).requestedItems.single()
+            assertEquals("sku",selected.skuId)
+            assertEquals(2,selected.quantity)
+        }
+        val tooLow = decoded(cap("1"))
+        assertEquals(1,tooLow.cataloguePurchaseLimit?.maxUnits)
+        assertHeld(rice,tooLow)
+        for (bad in listOf(cap("2",sku="other"),cap("2",source="history"),cap("0"))) {
+            val offer = decoded(bad)
+            assertTrue(offer.cataloguePurchaseLimitInvalid)
+            assertHeld(rice,offer)
+        }
+        // A missing title, another SKU’s title, or another product’s title on this SKU
+        // must neither authorize the shelves at an otherwise sufficient cap nor bypass a cap.
+        for (max in listOf("1","2")) {
+            for (offer in listOf(decoded(cap(max),titleSku=null),decoded(cap(max),titleSku="other"),
+                    decoded(cap(max),title="Sugar"))) assertHeld(rice,offer)
+        }
+    }
+
     @Test fun exactCartUnitsAreNeverReducedAndOptionalCapCannotCreateAnExactQuantity() {
         val uncapped = parsed()
         assertNull(uncapped.cataloguePurchaseLimit)

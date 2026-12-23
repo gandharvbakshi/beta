@@ -651,6 +651,8 @@ class GroceryIntentSourcePiecesTest {
         },
     ) = RecommendationCandidate(
         spinId = "spin-eggs", label = label, skuId = "sku-eggs", catalogueQuantity = evidence,
+        merchandiseEvidenceRequested = true,
+        catalogueIngredients = sellerTitleFixture("spin-eggs", "sku-eggs", label, fields?.variantName),
     )
 
     private fun responseBody(case: FixtureCase, instruction: String = case.source): String =

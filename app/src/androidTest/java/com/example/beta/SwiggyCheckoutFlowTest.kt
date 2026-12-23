@@ -11,6 +11,8 @@ import androidx.test.espresso.assertion.ViewAssertions.matches
 import androidx.test.espresso.matcher.RootMatchers.isDialog
 import androidx.test.espresso.matcher.ViewMatchers.isAssignableFrom
 import androidx.test.espresso.matcher.ViewMatchers.isDisplayed
+import androidx.test.espresso.matcher.ViewMatchers.isNotChecked
+import androidx.test.espresso.matcher.ViewMatchers.isNotEnabled
 import androidx.test.espresso.matcher.ViewMatchers.withId
 import androidx.test.espresso.matcher.ViewMatchers.withText
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -53,6 +55,16 @@ class SwiggyCheckoutFlowTest {
         "corrupt",
         "placed-ack",
         "partial",
+        "fulfillment-restart",
+        "fulfillment-change",
+        "fulfillment-payment",
+        "fulfillment-expiry",
+        "fulfillment-corrupt",
+        "fulfillment-placed",
+        "fulfillment-failed",
+        "fulfillment-cancelled",
+        "fulfillment-partial",
+        "fulfillment-clear-failure",
     )
 
     @Test
@@ -314,6 +326,166 @@ class SwiggyCheckoutFlowTest {
                 .check(matches(withText(containsString("cart changed"))))
             assertEquals(1, gateway.placeCalls.get())
             assertEquals(1, gateway.reviewCalls.get())
+        }
+    }
+
+    @Test
+    fun persisted_delivery_notes_require_acknowledgement_before_fake_place() {
+        val tag = "fulfillment-restart"
+        val note = "Deliver only before 8 PM."
+        assertTrue(GroceryIntentConstraintStore(context, fulfillmentStoreFileName(tag))
+            .appendBeforeApply(listOf(note)))
+        val gateway = FakeGateway(
+            addressesResult = success(addresses(currentCart = true)),
+            reviewResults = arrayDequeOf(success(review(
+                quoteToken = "fulfillment-restart-quote", amount = "120", addressId = "fulfillment-address",
+                addressLabel = "Home", addressFull = "1 Synthetic Road, Pune",
+                items = listOf(SwiggyCheckoutLine("Milk", 1, "500 ml", "60")),
+                charges = listOf(SwiggyCheckoutCharge("Delivery fee", "0")),
+                methods = listOf(SwiggyCheckoutMethod("cod", "Cash on delivery", "COD")),
+            ))),
+            deferFirstPlace = true,
+        )
+
+        launchCoordinator(tag, gateway) { scenario, store, coordinator ->
+            scenario.onActivity { coordinator.startFromCart() }
+            waitForIdle()
+            onView(withText(containsString("Cash on delivery"))).inRoot(isDialog()).perform(scrollTo(), click())
+            waitForIdle()
+
+            onView(withText(containsString(note))).inRoot(isDialog()).perform(scrollTo()).check(matches(isDisplayed()))
+            onView(withId(R.id.swiggyStepAcknowledgement)).inRoot(isDialog()).perform(scrollTo())
+                .check(matches(isNotChecked()))
+            onView(withId(R.id.swiggyStepPrimary)).inRoot(isDialog()).perform(scrollTo())
+                .check(matches(isNotEnabled()))
+            assertEquals(0, gateway.placeCalls.get())
+
+            onView(withId(R.id.swiggyStepAcknowledgement)).inRoot(isDialog()).perform(scrollTo(), click())
+            onView(withId(R.id.swiggyStepPrimary)).inRoot(isDialog()).perform(scrollTo(), click())
+            waitForIdle()
+            assertEquals(1, gateway.placeCalls.get())
+            val id = requireNotNull(store.load())
+            gateway.releaseDeferredPlace(success(attempt(
+                attemptId = id, state = "placed", message = "Synthetic placed result.",
+                orderIds = listOf("synthetic-order"),
+            )))
+            waitForIdle()
+            onView(withId(R.id.swiggyStepPrimary)).inRoot(isDialog()).perform(scrollTo(), click())
+            assertEquals(GroceryIntentConstraintStore.State.Empty,
+                GroceryIntentConstraintStore(context, fulfillmentStoreFileName(tag)).read())
+        }
+    }
+
+    @Test
+    fun changed_delivery_notes_after_check_force_fresh_review_without_place() {
+        val tag = "fulfillment-change"
+        val original = "Use the side entrance."
+        val changed = "Call on arrival."
+        val fulfillmentStore = GroceryIntentConstraintStore(context, fulfillmentStoreFileName(tag))
+        assertTrue(fulfillmentStore.appendBeforeApply(listOf(original)))
+        val gateway = checkoutGateway(reviewResults = arrayDequeOf(success(review(
+            quoteToken = "changed-notes-quote", amount = "90", addressId = "changed-notes-address",
+            addressLabel = "Home", addressFull = "2 Synthetic Road, Pune",
+            items = listOf(SwiggyCheckoutLine("Bread", 1, "400 g", "45")),
+            charges = listOf(SwiggyCheckoutCharge("Delivery fee", "0")),
+            methods = listOf(SwiggyCheckoutMethod("cod", "Cash on delivery", "COD")),
+        ))))
+
+        launchCoordinator(tag, gateway) { scenario, _, coordinator ->
+            scenario.onActivity { coordinator.startFromCart() }
+            waitForIdle()
+            onView(withText(containsString("Cash on delivery"))).inRoot(isDialog()).perform(scrollTo(), click())
+            waitForIdle()
+            onView(withId(R.id.swiggyStepAcknowledgement)).inRoot(isDialog()).perform(scrollTo(), click())
+
+            assertTrue(fulfillmentStore.appendBeforeApply(listOf(changed)))
+            onView(withId(R.id.swiggyStepPrimary)).inRoot(isDialog()).perform(scrollTo(), click())
+            waitForIdle()
+
+            assertEquals(0, gateway.placeCalls.get())
+            assertEquals(1, gateway.reviewCalls.get())
+            onView(withText(containsString(changed))).inRoot(isDialog()).perform(scrollTo()).check(matches(isDisplayed()))
+            onView(withId(R.id.swiggyStepAcknowledgement)).inRoot(isDialog()).perform(scrollTo())
+                .check(matches(isNotChecked()))
+            onView(withId(R.id.swiggyStepPrimary)).inRoot(isDialog()).perform(scrollTo())
+                .check(matches(isNotEnabled()))
+        }
+    }
+
+    @Test
+    fun changing_payment_after_acknowledgement_requires_acknowledging_new_review() {
+        val tag = "fulfillment-payment"
+        assertTrue(GroceryIntentConstraintStore(context, fulfillmentStoreFileName(tag))
+            .appendBeforeApply(listOf("Leave at reception.")))
+        val gateway = checkoutGateway(reviewResults = arrayDequeOf(success(review(
+            quoteToken = "payment-change-quote", amount = "75", addressId = "payment-address",
+            addressLabel = "Home", addressFull = "3 Synthetic Road, Pune",
+            items = listOf(SwiggyCheckoutLine("Curd", 1, "400 g", "50")),
+            charges = listOf(SwiggyCheckoutCharge("Delivery fee", "0")),
+            methods = listOf(
+                SwiggyCheckoutMethod("cod", "Cash on delivery", "COD"),
+                SwiggyCheckoutMethod("upi", "UPI", "UPI"),
+            ),
+        ))))
+
+        launchCoordinator(tag, gateway) { scenario, _, coordinator ->
+            scenario.onActivity { coordinator.startFromCart() }
+            waitForIdle()
+            onView(withText(containsString("Cash on delivery"))).inRoot(isDialog()).perform(scrollTo(), click())
+            waitForIdle()
+            onView(withId(R.id.swiggyStepAcknowledgement)).inRoot(isDialog()).perform(scrollTo(), click())
+            onView(withId(R.id.swiggyStepSecondary)).inRoot(isDialog()).perform(scrollTo(), click())
+            waitForIdle()
+
+            onView(withText(containsString("UPI"))).inRoot(isDialog()).perform(scrollTo(), click())
+            waitForIdle()
+            onView(withId(R.id.swiggyStepAcknowledgement)).inRoot(isDialog()).perform(scrollTo())
+                .check(matches(isNotChecked()))
+            onView(withId(R.id.swiggyStepPrimary)).inRoot(isDialog()).perform(scrollTo())
+                .check(matches(isNotEnabled()))
+            assertEquals(0, gateway.placeCalls.get())
+        }
+    }
+
+    @Test
+    fun expired_review_requires_a_fresh_unacknowledged_review() {
+        val tag = "fulfillment-expiry"
+        assertTrue(GroceryIntentConstraintStore(context, fulfillmentStoreFileName(tag))
+            .appendBeforeApply(listOf("Please ring the bell.")))
+        val gateway = checkoutGateway(reviewResults = arrayDequeOf(
+            success(review(
+                quoteToken = "expired-quote", amount = "80", addressId = "expiry-address",
+                addressLabel = "Home", addressFull = "4 Synthetic Road, Pune",
+                items = listOf(SwiggyCheckoutLine("Rice", 1, "1 kg", "60")),
+                charges = listOf(SwiggyCheckoutCharge("Delivery fee", "0")),
+                methods = listOf(SwiggyCheckoutMethod("cod", "Cash on delivery", "COD")), expiresAt = 0L,
+            )),
+            success(review(
+                quoteToken = "fresh-quote", amount = "80", addressId = "expiry-address",
+                addressLabel = "Home", addressFull = "4 Synthetic Road, Pune",
+                items = listOf(SwiggyCheckoutLine("Rice", 1, "1 kg", "60")),
+                charges = listOf(SwiggyCheckoutCharge("Delivery fee", "0")),
+                methods = listOf(SwiggyCheckoutMethod("cod", "Cash on delivery", "COD")),
+            )),
+        ))
+
+        launchCoordinator(tag, gateway) { scenario, _, coordinator ->
+            scenario.onActivity { coordinator.startFromCart() }
+            waitForIdle()
+            onView(withText(containsString("Cash on delivery"))).inRoot(isDialog()).perform(scrollTo(), click())
+            waitForIdle()
+            onView(withId(R.id.swiggyStepAcknowledgement)).inRoot(isDialog()).perform(scrollTo(), click())
+            onView(withId(R.id.swiggyStepPrimary)).inRoot(isDialog()).perform(scrollTo(), click())
+            waitForIdle()
+
+            assertEquals(0, gateway.placeCalls.get())
+            assertEquals(2, gateway.reviewCalls.get())
+            onView(withText(containsString("Cash on delivery"))).inRoot(isDialog()).perform(scrollTo(), click())
+            waitForIdle()
+            onView(withId(R.id.swiggyStepAcknowledgement)).inRoot(isDialog()).perform(scrollTo())
+                .check(matches(isNotChecked()))
+            onView(withId(R.id.swiggyStepPrimary)).inRoot(isDialog()).perform(scrollTo())
+                .check(matches(isNotEnabled()))
         }
     }
 
@@ -587,6 +759,124 @@ class SwiggyCheckoutFlowTest {
     }
 
     @Test
+    fun corrupt_fulfillment_record_requires_explicit_discard_without_fake_place_or_retry() {
+        val tag = "fulfillment-corrupt"
+        File(context.noBackupFilesDir, fulfillmentStoreFileName(tag)).writeBytes(byteArrayOf(0x01, 0x02, 0x03))
+        val gateway = checkoutGateway(reviewResults = arrayDequeOf(success(review(
+            quoteToken = "corrupt-fulfillment-quote", amount = "55", addressId = "corrupt-address",
+            addressLabel = "Home", addressFull = "5 Synthetic Road, Pune",
+            items = listOf(SwiggyCheckoutLine("Tea", 1, "250 g", "55")),
+            charges = emptyList(), methods = listOf(SwiggyCheckoutMethod("cod", "Cash on delivery", "COD")),
+        ))))
+
+        launchCoordinator(tag, gateway) { scenario, _, coordinator ->
+            scenario.onActivity { coordinator.startFromCart() }
+            waitForIdle()
+            onView(withText(containsString("Cash on delivery"))).inRoot(isDialog()).perform(scrollTo(), click())
+            waitForIdle()
+
+            onView(withId(R.id.swiggyStepTitle)).inRoot(isDialog())
+                .check(matches(withText("Review an unreadable request")))
+            if (InstrumentationRegistry.getArguments().getString("betaCaptureFulfillmentReview") == "true") {
+                assertTrue(androidx.test.uiautomator.UiDevice.getInstance(
+                    InstrumentationRegistry.getInstrumentation()).takeScreenshot(
+                    File(context.cacheDir, "intent-fulfillment-recovery.png")))
+            }
+            onView(withId(R.id.swiggyStepPrimary)).inRoot(isDialog()).perform(scrollTo())
+                .check(matches(isNotEnabled()))
+            assertEquals(GroceryIntentConstraintStore.State.Unreadable,
+                GroceryIntentConstraintStore(context, fulfillmentStoreFileName(tag)).read())
+            onView(withId(R.id.swiggyStepAcknowledgement)).inRoot(isDialog()).perform(scrollTo(), click())
+            onView(withId(R.id.swiggyStepPrimary)).inRoot(isDialog()).perform(scrollTo(), click())
+            waitForIdle()
+            assertEquals(GroceryIntentConstraintStore.State.Empty,
+                GroceryIntentConstraintStore(context, fulfillmentStoreFileName(tag)).read())
+            assertEquals(0, gateway.placeCalls.get())
+            assertEquals(1, gateway.reviewCalls.get())
+        }
+    }
+
+    @Test
+    fun recovered_attempt_done_never_clears_notes_that_were_not_reviewed_here() {
+        val cases = listOf(
+            Triple("placed", "Done", false),
+            Triple("failed", "I checked my bank and refund status", false),
+            Triple("cancelled", "Done", false),
+            Triple("partial", "I reviewed the separate orders", false),
+        )
+        cases.forEach { (state, button, shouldClear) ->
+            val tag = "fulfillment-$state"
+            val note = "Do not substitute another product."
+            val fulfillmentStore = GroceryIntentConstraintStore(context, fulfillmentStoreFileName(tag))
+            assertTrue(fulfillmentStore.appendBeforeApply(listOf(note)))
+            val attemptId = UUID.randomUUID().toString()
+            val gateway = FakeGateway(statusResult = { id ->
+                assertEquals(attemptId, id)
+                success(attempt(
+                    attemptId = attemptId,
+                    state = state,
+                    message = "Synthetic $state state.",
+                    orderIds = listOf("synthetic-$state-order"),
+                ))
+            })
+
+            launchCoordinator(tag, gateway, seedPendingAttemptId = attemptId) { _, _, _ ->
+                onView(withId(R.id.swiggyStepPrimary)).inRoot(isDialog())
+                    .perform(scrollTo()).check(matches(withText(button)))
+                onView(withId(R.id.swiggyStepPrimary)).inRoot(isDialog()).perform(scrollTo(), click())
+                waitForIdle()
+                assertEquals(1, gateway.statusCalls.get())
+                assertEquals(0, gateway.placeCalls.get())
+            }
+
+            val expected = if (shouldClear) GroceryIntentConstraintStore.State.Empty
+                else GroceryIntentConstraintStore.State.Ready(listOf(note))
+            assertEquals(state, expected, fulfillmentStore.read())
+        }
+    }
+
+    @Test
+    fun note_clear_failure_does_not_strand_a_confirmed_order_or_erase_notes() {
+        val tag = "fulfillment-clear-failure"
+        val notes = listOf("Bring these groceries tomorrow:")
+        val noteStore = object : GroceryIntentConstraintStore(context, fulfillmentStoreFileName(tag)) {
+            override fun settlePlacedAfterReview(expectedQuotes: List<String>): Boolean {
+                assertEquals(notes, expectedQuotes)
+                return false
+            }
+        }
+        assertTrue(noteStore.appendBeforeApply(notes))
+        val settled = AtomicInteger(0)
+        val gateway = FakeGateway(
+            addressesResult = success(addresses(currentCart = true)),
+            reviewResults = arrayDequeOf(success(review(
+                quoteToken = "clear-failure-quote", amount = "75", addressId = "clear-failure-address",
+                addressLabel = "Home", addressFull = "Synthetic Road, Pune",
+                items = listOf(SwiggyCheckoutLine("Curd", 1, "400 g", "75")),
+                charges = emptyList(), methods = listOf(SwiggyCheckoutMethod("cod", "Cash on delivery", "COD")),
+            ))),
+            deferFirstPlace = true,
+        )
+        launchCoordinator(tag, gateway, onSettled = settled, fulfillmentOverride = noteStore) { scenario, store, coordinator ->
+            scenario.onActivity { coordinator.startFromCart() }
+            onView(withText(containsString("Cash on delivery"))).inRoot(isDialog()).perform(scrollTo(), click())
+            onView(withId(R.id.swiggyStepAcknowledgement)).inRoot(isDialog()).perform(scrollTo(), click())
+            onView(withId(R.id.swiggyStepPrimary)).inRoot(isDialog()).perform(scrollTo(), click())
+            gateway.releaseDeferredPlace(success(attempt(
+                attemptId = requireNotNull(store.load()), state = "placed", message = "Synthetic order confirmed.",
+                orderIds = listOf("synthetic-order"),
+            )))
+            waitForIdle()
+            onView(withId(R.id.swiggyStepPrimary)).inRoot(isDialog()).perform(scrollTo(), click())
+            waitForIdle()
+            assertTrue(!store.isPending())
+            assertEquals(1, settled.get())
+            assertEquals(1, gateway.placeCalls.get())
+            assertEquals(GroceryIntentConstraintStore.State.Ready(notes), noteStore.read())
+        }
+    }
+
+    @Test
     fun timeout_status_keeps_pending_attempt_and_does_not_start_fresh_checkout() {
         val attemptId = UUID.randomUUID().toString()
         val gateway = FakeGateway(
@@ -664,7 +954,8 @@ class SwiggyCheckoutFlowTest {
         val attemptId = UUID.randomUUID().toString()
         val settled = AtomicInteger(0)
 
-        launchCoordinator("placed-ack", gateway, seedPendingAttemptId = attemptId, onSettled = settled) { scenario, _, _ ->
+        val confirmed = AtomicInteger()
+        launchCoordinator("placed-ack", gateway, seedPendingAttemptId = attemptId, onSettled = settled, placedFeedback = confirmed) { scenario, _, _ ->
             waitForIdle()
             val doneButton = AtomicReference<android.view.View>()
             onView(withId(R.id.swiggyStepPrimary)).inRoot(isDialog())
@@ -676,6 +967,7 @@ class SwiggyCheckoutFlowTest {
             }
             waitForIdle()
             assertEquals(1, settled.get())
+            assertEquals(1, confirmed.get())
             assertEquals(1, gateway.statusCalls.get())
             onView(withId(R.id.swiggyStepTitle)).check(doesNotExist())
         }
@@ -683,6 +975,7 @@ class SwiggyCheckoutFlowTest {
 
     @Test
     fun not_submitted_state_is_terminal_and_does_not_false_success() {
+        val confirmed = AtomicInteger()
         val attemptId = UUID.randomUUID().toString()
         val gateway = FakeGateway(
             statusResult = { id ->
@@ -695,11 +988,14 @@ class SwiggyCheckoutFlowTest {
             },
         )
 
-        launchCoordinator("restart-pending", gateway, seedPendingAttemptId = attemptId) { _, _, _ ->
+        launchCoordinator("restart-pending", gateway, seedPendingAttemptId = attemptId, placedFeedback = confirmed) { _, _, _ ->
             waitForIdle()
             onView(withId(R.id.swiggyStepTitle)).inRoot(isDialog())
                 .check(matches(withText("No order was sent")))
             onView(withText("Open secure UPI payment")).check(doesNotExist())
+            onView(withId(R.id.swiggyStepPrimary)).inRoot(isDialog()).perform(click())
+            waitForIdle()
+            assertEquals(0, confirmed.get())
             assertEquals(1, gateway.statusCalls.get())
             assertEquals(0, gateway.placeCalls.get())
         }
@@ -717,6 +1013,9 @@ class SwiggyCheckoutFlowTest {
                 File(base.path + "-opened.bak"),
                 File(base.path + "-opened.new"),
             ).forEach { it.delete() }
+            val fulfillment = File(context.noBackupFilesDir, fulfillmentStoreFileName(tag))
+            listOf(fulfillment, File(fulfillment.path + ".bak"), File(fulfillment.path + ".new"))
+                .forEach { it.delete() }
         }
     }
 
@@ -725,6 +1024,8 @@ class SwiggyCheckoutFlowTest {
         gateway: FakeGateway,
         seedPendingAttemptId: String? = null,
         onSettled: AtomicInteger = AtomicInteger(0),
+        placedFeedback: AtomicInteger = AtomicInteger(0),
+        fulfillmentOverride: GroceryIntentConstraintStore? = null,
         block: (ActivityScenario<MainActivity>, SwiggyCheckoutStore, SwiggyCheckoutCoordinator) -> Unit,
     ) {
         val scenario = ActivityScenario.launch(MainActivity::class.java)
@@ -739,6 +1040,8 @@ class SwiggyCheckoutFlowTest {
                     announce = {},
                     store = store,
                     gateway = gateway,
+                    fulfillmentStore = fulfillmentOverride ?: GroceryIntentConstraintStore(activity, fulfillmentStoreFileName(tag)),
+                    onPlacedAcknowledged = { placedFeedback.incrementAndGet() },
                     onSettled = { onSettled.incrementAndGet() },
                 )
                 coordinator?.onResume()
@@ -758,6 +1061,15 @@ class SwiggyCheckoutFlowTest {
     }
 
     private fun storeFileName(tag: String): String = "test-swiggy-checkout-$tag-v1"
+
+    private fun fulfillmentStoreFileName(tag: String): String = "test-grocery-constraints-$tag-v1.bin"
+
+    private fun checkoutGateway(
+        reviewResults: ArrayDeque<SwiggyMcpResult<SwiggyCheckoutReview>>,
+    ) = FakeGateway(
+        addressesResult = success(addresses(currentCart = true)),
+        reviewResults = reviewResults,
+    )
 
     private fun addresses(currentCart: Boolean): List<SwiggyMcpClient.SwiggyAddress> {
         return listOf(

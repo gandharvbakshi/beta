@@ -10,11 +10,60 @@ import com.example.beta.automation.PreferenceSource
 import com.example.beta.automation.Quantity
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /** Synthetic safety regressions for parser normalization and source ownership boundaries. */
 class GroceryIntentParserBoundaryRegressionTest {
+    @Test fun standardMealPurposeIsNotAShopItemWhenAnExplicitRequestFollows() {
+        for (intro in listOf("For breakfast, get ", "For evening tea: please bring ")) {
+            val source = intro + "2 bananas, 1 kg oats"
+            val items = prepareSwiggyMcpItems(source) { null }
+            assertNull(source, swiggyMcpItemValidationMessage(source, items))
+            assertEquals(source, listOf(Quantity.Count(2), Quantity.Weight(1000)), items.map { it.quantity })
+            assertTrue(source, items[0].query in setOf("banana", "bananas") && items[1].query == "oats")
+        }
+        for (source in listOf("For breakfast cereal, get 2 bananas", "By dinner, get 2 bananas",
+                              "For breakfast, don't get 2 bananas", "For dinner if available, get oats")) {
+            assertEquals(source, source, standardGroceryRequestBody(source))
+        }
+    }
+    @Test fun standardDetachedNegativeModifierCannotBecomeMerchandise() {
+        data class Case(val source: String, val owner: String, val sibling: String, val forbiddenOffer: String)
+        val cases = listOf(
+            Case("detergent, not the scented one, and rice", "detergent", "rice", "Scented Detergent"),
+            Case("plain yogurt, not the sweetened one, oats", "yogurt", "oats", "Sweetened Plain Yogurt"),
+        )
+        for (case in cases) {
+            val rows = prepareSwiggyMcpItems(case.source) { null }
+            // A full hold is safe. If Standard can instead bind the restriction, it may proceed,
+            // but the excluded alternative cannot be searched as another item or silently ordered.
+            if (rows.isEmpty() || swiggyMcpItemValidationMessage(case.source, rows) != null) continue
+            assertEquals(case.source, 2, rows.size)
+            assertTrue(case.source, rows[0].query.contains(case.owner, ignoreCase = true))
+            assertEquals(case.source, case.sibling, rows[1].query)
+            val forbidden = RecommendationCandidate("synthetic-spin", case.forbiddenOffer, skuId = "synthetic-sku")
+            assertTrue(case.source, !isSwiggyCandidateAllowed(rows[0], forbidden))
+        }
+        for (ending in listOf(".", "!", "?", "।")) {
+            val source = "oats, detergent, not the scented one$ending"
+            val items = prepareSwiggyMcpItems(source) { null }
+            assertTrue(source, items.none { it.query.startsWith("not ") })
+            assertTrue(source, items.isEmpty() || swiggyMcpItemValidationMessage(source, items) != null ||
+                items.any { "scented" in it.avoidPhrases })
+        }
+    }
+
+    @Test fun standardNamedProductsWithNegativeWordsRemainMerchandise() {
+        for (name in listOf("no added sugar peanut butter", "unscented detergent", "Not Just Chocolate Biscuits")) {
+            val source = "$name, rice"
+            val rows = prepareSwiggyMcpItems(source) { null }
+            assertNull(source, swiggyMcpItemValidationMessage(source, rows))
+            assertEquals(source, listOf(name.lowercase(), "rice"), rows.map { it.query.lowercase() })
+        }
+    }
+
     @Test
     fun exactImplicitListsAreDistinctFromNestedContainerCounts() {
         val ordinary = InstructionParser.parse("2 milk 3 bread")
@@ -551,28 +600,59 @@ class GroceryIntentParserBoundaryRegressionTest {
     }
 
     @Test fun defaultOneSkuConservesVariantSizeButTypedPhysicalTotalsStillConvert() {
-        data class Case(val source: String, val product: String, val requested: String, val wrong: String)
+        data class Case(
+            val source: String,
+            val product: String,
+            val requested: String,
+            val wrong: String,
+            val exclusion: String? = null,
+        )
         val cases = listOf(
-            Case("6 pieces lemon without seeds", "Lemon", "6 pieces", "3 pieces"),
+            Case("6 pieces lemon without seeds", "Lemon", "6 pieces", "3 pieces", "seeds"),
             Case("rice 500 g without added salt", "Rice", "500 g", "250 g"),
             Case("milk 500 ml without lactose", "Lactose Free Milk", "500 ml", "250 ml"),
-            Case("batteries 4 pieces without charger", "Batteries", "4 pieces", "2 pieces"),
+            Case("batteries 4 pieces without charger", "Batteries", "4 pieces", "2 pieces", "charger"),
+            Case("6 pieces orange without seeds", "Orange", "6 pieces", "3 pieces", "seeds"),
+            Case("6 pieces guava without seeds", "Guava", "6 pieces", "3 pieces", "seeds"),
         )
         fun offer(id: String, label: String, size: String) = RecommendationCandidate(
             id, "$label $size", skuId = id,
-            catalogueQuantity = CatalogueQuantityEvidence(1, "search_variation", id, id,
-                CatalogueQuantityFields(variantName = size)),
+            catalogueQuantity = CatalogueQuantityEvidence(
+                1, "search_variation", id, id, CatalogueQuantityFields(variantName = size),
+            ),
         )
         val failures = mutableListOf<String>()
         cases.forEachIndexed { index, case ->
-            // Piece rows exercise the actual parser. Physical-dimension
-            // rows explicitly exercise the legacy untyped Default boundary;
-            // typed physical totals are a separate positive control below.
-            val item = if (index == 0 || index == 3) InstructionParser.parse(case.source).single()
+            val exclusion = case.exclusion
+            // Physical rows exercise the legacy untyped boundary.
+            val item = if (exclusion != null) InstructionParser.parse(case.source).single()
                 else ParsedItem("${case.product} ${case.requested}", "${case.product} ${case.requested}")
             assertEquals(case.source, Quantity.Default, item.quantity)
+            if (exclusion != null) {
+                assertEquals(case.source, item.rawText)
+                assertEquals(listOf(exclusion), item.avoidPhrases)
+                assertEquals(listOf(exclusion), item.sourceLiteralExclusions)
+            }
             for ((size, matches) in listOf(case.requested to true, case.wrong to false)) {
-                val candidate = offer("variant-$index-$matches", case.product, size)
+                val id = "variant-$index-$matches"
+                val bare = offer(id, case.product, size)
+                if (exclusion != null) {
+                    val claim = "Without $exclusion"
+                    val plain = bare.copy(merchandiseEvidenceRequested = true)
+                    val controls = listOf(
+                        plain,
+                        plain.copy(catalogueIngredients =
+                            sellerTitleFixture(id, "$id-sibling", case.product, size, detail = claim)),
+                    )
+                    for (unproven in controls) {
+                        val assessed = assessSwiggyIntentQuantity(item, Recommendations(listOf(unproven)))
+                        assertTrue(case.source, resolveSwiggyCartQuantity(assessed, unproven) is SwiggyCartQuantityResolution.Held)
+                    }
+                }
+                val candidate = if (exclusion == null) bare else bare.copy(
+                    catalogueIngredients = sellerTitleFixture(id, id, case.product, size, detail = "Without $exclusion"),
+                    merchandiseEvidenceRequested = true,
+                )
                 val checked = assessSwiggyIntentQuantity(item, Recommendations(listOf(candidate)))
                 val result = resolveSwiggyCartQuantity(checked, candidate)
                 if (if (matches) result != SwiggyCartQuantityResolution.Exact(1)

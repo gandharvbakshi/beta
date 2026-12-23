@@ -66,6 +66,7 @@ data class IntentQuantityProvenance(
     // A model audit is not source grammar or seller proof. Its own immutable
     // basket binding must survive through discovery and the final review.
     val audited: com.example.beta.AuditedIntentProvenance? = null,
+    val sellingFormContrast: com.example.beta.SellingFormContrast? = null,
 )
 
 data class IntentQuantityCandidate(
@@ -78,6 +79,8 @@ data class IntentQuantityCandidate(
     val catalogueQuantityInvalid: Boolean = false,
     val catalogueIngredientKey: String? = null,
     val catalogueIngredientInvalid: Boolean = false,
+    val merchandiseEvidenceRequested: Boolean = false,
+    val explicitUnitRatePaise: Long? = null,
 )
 
 /** Binds the full-list check to the source, interpreted amount, and exact candidates. */
@@ -86,4 +89,5 @@ data class IntentQuantityCatalogueCheck(
     val query: String,
     val candidates: List<IntentQuantityCandidate>,
     val issue: String?,
+    val bareNameSource: String? = null,
 )

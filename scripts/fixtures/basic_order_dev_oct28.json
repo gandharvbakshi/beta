@@ -1,0 +1,21 @@
+{
+  "classification": "Exposed synthetic DEV controls only; not a qualification set",
+  "cases": [
+    {"id":"basic-dev-01","instruction":"1 apple"},
+    {"id":"basic-dev-02","instruction":"two bananas"},
+    {"id":"basic-dev-03","instruction":"one packet of milk"},
+    {"id":"basic-dev-04","instruction":"one 1 litre tetra pack milk"},
+    {"id":"basic-dev-05","instruction":"2 packs of 500 g atta"},
+    {"id":"basic-dev-06","instruction":"half kilo sugar"},
+    {"id":"basic-dev-07","instruction":"do doodh ke packet aur ek bread"},
+    {"id":"basic-dev-08","instruction":"one milk with less cream"},
+    {"id":"basic-dev-09","instruction":"one sugar-free ready-made tea"},
+    {"id":"basic-dev-10","instruction":"one pack of ready-made butter popcorn"},
+    {"id":"basic-dev-11","instruction":"1 litre milk, 500 g sugar, 2 apples"},
+    {"id":"basic-dev-12","instruction":"Amul dark chocolate ke do packet"},
+    {"id":"basic-dev-13","instruction":"500 ml milk, 1 kg rice and two apples"},
+    {"id":"basic-dev-14","instruction":"2 milk packets, sorry make that 3"},
+    {"id":"basic-dev-15","instruction":"one plain milk, not flavoured"},
+    {"id":"basic-dev-16","instruction":"1 kg rice, 500 g sugar, 1 packet salt, 2 bars of dark chocolate, 1 litre milk"}
+  ]
+}

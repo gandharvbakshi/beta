@@ -35,6 +35,7 @@ internal class OrderVoiceInputController(
     },
 ) {
     enum class State { IDLE, LISTENING, PROCESSING }
+    private val preserveSubmittedWords = { preserveStandardComposerWords(context) }
     enum class Error { UNAVAILABLE, NO_MATCH, BUSY, NETWORK, PERMISSION, OTHER }
 
     private var session: OrderSpeechSession? = null
@@ -138,5 +139,5 @@ internal class OrderVoiceInputController(
 
     private fun Bundle?.bestResult(): String = this
         ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-        ?.firstOrNull()?.trim().orEmpty()
+        ?.firstOrNull()?.let { submittedSwiggyWords(it, preserveSubmittedWords()) }.orEmpty()
 }

@@ -82,11 +82,14 @@ internal fun isSourcePhysicalTotal(amount: IntentLocalAmount): Boolean {
     val suffix = Regex("(?-u)(.+?)[ \\t]+(?:in[ \\t]+total|total|altogether|kul)$", RegexOption.IGNORE_CASE)
         .matchEntire(after)
     val totalWords = "(?-u)(?:total|altogether|kul)"
+    val partitive = Regex("(?-u)^of[ \\t]+", RegexOption.IGNORE_CASE)
     val nominal = when {
-        Regex(totalWords, RegexOption.IGNORE_CASE).matches(before) ->
-            Regex("(?-u)^of[ \\t]+", RegexOption.IGNORE_CASE).replaceFirst(after, "")
-        before.isEmpty() && Regex("(?-u)^of[ \\t]+", RegexOption.IGNORE_CASE).containsMatchIn(after) ->
-            Regex("(?-u)^of[ \\t]+", RegexOption.IGNORE_CASE).replaceFirst(after, "")
+        Regex(totalWords, RegexOption.IGNORE_CASE).matches(before) ||
+            before.isEmpty() && partitive.containsMatchIn(after) -> {
+            // A bare terminal "Total" can be part of the product's name.
+            val complete = Regex("(?-u)(.+?)[ \\t]+in[ \\t]+total", RegexOption.IGNORE_CASE).matchEntire(after)
+            partitive.replaceFirst(complete?.groupValues?.get(1) ?: after, "")
+        }
         before.isEmpty() && suffix != null -> suffix.groupValues[1]
         before.isNotEmpty() && Regex("(?-u)(?:in[ \\t]+total|" + totalWords + ")", RegexOption.IGNORE_CASE).matches(after) -> before
         else -> return false

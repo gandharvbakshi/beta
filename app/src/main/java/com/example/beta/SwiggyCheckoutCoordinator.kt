@@ -16,6 +16,7 @@ internal class SwiggyCheckoutCoordinator(
     private val store: SwiggyCheckoutStore = SwiggyCheckoutStore(activity),
     private val gateway: SwiggyCheckoutGateway = LiveSwiggyCheckoutGateway(activity),
     private val fulfillmentStore: GroceryIntentConstraintStore = GroceryIntentConstraintStore(activity),
+    private val onPlacedAcknowledged: () -> Unit = {},
     private val onSettled: () -> Unit,
 ) {
     private val screen = SwiggyOrderStepDialog(activity)
@@ -68,9 +69,11 @@ internal class SwiggyCheckoutCoordinator(
         } }
     }
 
-    fun start(addressId: String) {
+    private var learningSource:String?=null
+    fun start(addressId: String,learningBasket:String?=null) {
         if (!BuildConfig.BETA_SWIGGY_CHECKOUT_ENABLED || !resumed || busy) return
         if (store.isPending()) { recover(); return }
+        learningSource=learningBasket
         val generation = ++epoch
         progress("Checking for an earlier order", "Beta checks existing attempts before preparing a new order.")
         gateway.status(null) { result -> ui(generation) {
@@ -187,6 +190,7 @@ internal class SwiggyCheckoutCoordinator(
         if (System.currentTimeMillis() / 1000 >= review.expiresAt) { this.review(review.addressId); return }
         val id = UUID.randomUUID().toString()
         if (!store.save(id)) { problem("Beta could not save a safe recovery record. No order was sent."); return }
+        BasketLearning.bindCheckout(activity,id,learningSource)
         submittedFulfillment = id to fulfillment.toList()
         val generation = ++epoch
         progress("Sending your confirmed order", "Please wait. If interrupted, Beta checks this attempt and never sends it again automatically.")
@@ -243,7 +247,9 @@ internal class SwiggyCheckoutCoordinator(
                 attempt.state == "not_submitted" -> "This attempt is safely closed. Review your current cart before confirming a new order."
                 else -> "An unclear result does not mean that payment or the order failed. Do not pay twice."
             },
-            rows = attempt.orderIds.map { SwiggyStepRow("Swiggy order", it, if (paid) "Confirmed" else "Check status") },
+            rows = attempt.orderIds.map { SwiggyStepRow("Swiggy order", it, if (paid) "Confirmed" else "Check status") } +
+                listOfNotNull(attempt.attemptId?.takeIf { paid && it==store.load() }?.let { BasketLearning.checkoutBasket(activity,it) }
+                    ?.let { (basket,instance)->basketRatingRow(activity,basket,"confirmed_order",instance) }),
             primary = if (canPay) SwiggyStepAction("Open secure UPI payment") { openPayment(attempt) }
                 else if (terminal) SwiggyStepAction(
                     when (attempt.state) {
@@ -306,6 +312,7 @@ internal class SwiggyCheckoutCoordinator(
             notesRetained = true
             android.util.Log.i("BetaAgent", "Confirmed-order fulfillment notes retained after settlement failure")
         }
+        val placed = lastAttempt?.let { it.state == "placed" && it.attemptId != null && it.attemptId == store.load() } == true
         // Clear cart receipt before attempt marker so recovery wins across a crash.
         if (!SwiggyCartReviewStore(activity).clear() || !SwiggyPendingCartStore(activity).clear() || !store.clear()) {
             uncertain(); return
@@ -314,6 +321,7 @@ internal class SwiggyCheckoutCoordinator(
         submittedFulfillment = null
         dismiss()
         if (notesRetained) announce("Your order is confirmed. Earlier delivery requests may appear again at your next review.")
+        if (placed) onPlacedAcknowledged()
         onSettled()
     }
 

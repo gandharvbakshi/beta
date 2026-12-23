@@ -16,11 +16,98 @@ private val formWrappers = setOf("version", "versions", "variant", "variants", "
 private fun productFormWords(text: String): List<String> = Regex("[\\p{L}\\p{N}_]+")
     .findAll(Normalizer.normalize(text, Normalizer.Form.NFKC).lowercase(Locale.ROOT)).map { it.value }.toList()
 
+// Negative evidence only. Preserve word order: a requested noun can be the
+// modifier/ingredient of another seller noun, even when ranking matched it.
+// Do not classify arbitrary prefixes as brands, remove arbitrary variant suffixes,
+// or promote the lack of a conflict to positive product or quantity evidence.
+internal fun swiggyBareCountMerchandiseConflict(item: ParsedItem, c: SwiggyMcpClient.RecommendationCandidate): Boolean {
+    val count = (item.quantity as? com.example.beta.automation.Quantity.Count)?.n ?: return false
+    val source = swiggyIntentQuantitySource(item) ?: item.rawText
+    val amount = sourceLocalAmount(source, count.toBigDecimal(), "count") ?: return false
+    if (source.take(amount.startUtf16).isNotBlank() || source.getOrNull(amount.endUtf16)?.isWhitespace() != true) return false
+    val literal = source.substring(amount.endUtf16).trim().trimEnd('.', '!', '?', '।').trimEnd()
+    if (literal.isEmpty() || !literal.all { it.isLetter() || it == ' ' || it == '-' }) return false
+    // Keep the complete source noun. Drop only a separately written fragment
+    // the original parser already recognizes as courtesy, never arbitrary query suffixes.
+    val q = item.query
+    val nominal = if (q.isNotBlank() && literal.startsWith(q + " ", ignoreCase = true) &&
+        com.example.beta.automation.InstructionParser.isNeutralDetachedFragment(literal.substring(q.length)))
+        literal.take(q.length) else literal
+    val wanted = productFormWords(nominal)
+    if (wanted.isEmpty() || wanted.any { it in bareCountRelations }) return false
+    val owner = c.catalogueIngredients
+    val owned = owner?.fieldsFor(c.spinId, c.skuId)
+    if (c.catalogueIngredientsInvalid || owner != null && owned == null) return true
+    val maker = c.catalogueBrand?.takeIf { !c.catalogueBrandUncertain && it.source == "search_variation" &&
+        it.spinId == c.spinId && it.skuId == c.skuId }?.name
+    val display = c.variant?.let { c.label.removeSuffix(" · $it") } ?: c.label
+    val fields = (listOfNotNull(display, c.variant, c.subtitle) + owned.orEmpty() +
+        c.catalogueQuantityFields().orEmpty().map { it.second }).distinct()
+    return fields.any { field ->
+        val title = maker?.let { c.nounAfterSellerMaker(field, it) } ?: field
+        // A complete trailing size is display decoration here; it remains untouched
+        // for every quantity/conflict/price check. Never strip a bare number or other word.
+        val size = groceryPackMeasurePattern.findAll(title).lastOrNull { it.range.last == title.lastIndex }
+        val text = if (size == null) title else title.take(size.range.first)
+        val labelled = bareCountLabelledDetail.find(text)
+        val words = productFormWords(if (labelled == null) text else text.take(labelled.range.first))
+        sellerNamesDifferentHead(wanted,words)
+    }
+}
+
+/** Negative evidence only: a mention after "for" or as a modifier of another item
+ * is not the purchased merchandise. Independent of how its amount was requested. */
+internal fun sellerNamesDifferentHead(nominal: String, title: String): Boolean =
+    sellerNamesDifferentHead(productFormWords(nominal), productFormWords(title))
+
+private fun sellerNamesDifferentHead(wanted: List<String>, words: List<String>): Boolean {
+    if (wanted.isEmpty() || words.isEmpty() || wanted.any { it in bareCountRelations }) return false
+    fun same(a: String, b: String): Boolean = a == b || a == b + "s" || b == a + "s"
+    fun occurrences(part: List<String>) = part.windowed(wanted.size).mapIndexedNotNull { i, window ->
+        i.takeIf { window.dropLast(1) == wanted.dropLast(1) && same(window.last(), wanted.last()) }
+    }
+    val relation = words.indexOfFirst { it in bareCountRelations }
+    val named = if (relation < 0) words else words.take(relation)
+    val positions = occurrences(named)
+    return positions.any { it + wanted.size < named.size } ||
+        (relation > 0 && positions.isEmpty() && occurrences(words.drop(relation + 1)).isNotEmpty())
+}
+
+private val bareCountRelations = setOf("for", "with", "from", "of", "contains", "containing")
+private val bareCountLabelledDetail = Regex("\\s+(?:edition|origin):\\s+", RegexOption.IGNORE_CASE)
+
 private fun excludedFormClass(phrase: String): String? {
     var words = productFormWords(phrase)
     if (words.firstOrNull() == "the") words = words.drop(1)
     if (words.lastOrNull() in formWrappers) words = words.dropLast(1)
     return words.singleOrNull()?.let(preservationForms::get)
+}
+
+/** An intact seller statement about processing, not a product word or ingredient claim.
+ * Never infer "fresh" or derive a negative from a missing field. */
+internal fun SwiggyMcpClient.RecommendationCandidate.excludedProcessingForm(
+    item: ParsedItem,
+): String? {
+    val excluded = item.avoidPhrases.singleOrNull()?.takeIf { it in preservationForms.values } ?: return null
+    val statement = subtitle ?: return null
+    if (statement.lowercase(Locale.ROOT) !in setOf("not $excluded", "never $excluded") ||
+        !merchandiseEvidenceRequested || catalogueIngredientsInvalid || catalogueBrandUncertain ||
+        catalogueQuantityIssue() != null || catalogueBrand != null ||
+        listOfNotNull(item.query, item.strictMatchPhrase).any { excluded in productFormWords(it).map(preservationForms::get) })
+        return null
+    val seller = catalogueIngredients ?: return null
+    val fields = seller.fieldsFor(spinId, skuId) ?: return null
+    val size = variant ?: return null
+    val title = label.removeSuffix(" · $size")
+    if (title == label || title == statement || !groceryPackMeasurePattern.matches(size) ||
+        seller.variantsFor(spinId, skuId)?.distinct() != listOf(size) ||
+        seller.titlesFor(spinId, skuId)?.distinct() != listOf(title) ||
+        !seller.agreesOnSharedFields(spinId, skuId, catalogueQuantityFields().orEmpty()) ||
+        fields.any { it != title && it != size && it != statement } ||
+        seller.fieldsFor(spinId, skuId, "subTitle" to statement) == fields ||
+        catalogueQuantityFields().orEmpty().any { (k,v) -> v != if (k == "subTitle") statement else size })
+        return null
+    return excluded
 }
 
 internal fun swiggyProductFormsAllowed(requests: List<String>, exclusions: List<String>, fields: List<String>): Boolean {
@@ -220,6 +307,15 @@ internal fun swiggyNamedCompoundIdentityAllowed(requests: List<String>, primary:
 /** Candidate text is evidence of identity, not just a bag of overlapping words. */
 internal fun swiggyMatchesProductIdentity(item: ParsedItem, label: String, identityFields: List<String> = listOf(label),
     offer: SwiggyMcpClient.RecommendationCandidate? = null): Boolean {
+    // A priced, size-only variation has no product noun of its own. Match the
+    // complete shopper noun to the bound merchandise, not to words anywhere
+    // in the display. Net contents remain independent of this identity check.
+    offer?.privateListingEdition()?.let { listing ->
+        val slots = item.validNamedRetailReceipt() ?: return false
+        val noun = slots.productNoun()
+        if (!ProductLexicon.sameQualifiedNoun(noun, listing.merchandise) &&
+            !wholeMeasuredTitleMatches(noun, listing.merchandise, offer)) return false
+    }
     if (sellerOperandOnly(item,identityFields)) return false
     if (!swiggyNamedCompoundIdentityAllowed(listOf(item.query, item.strictMatchPhrase.orEmpty()),
             identityFields.firstOrNull() ?: label, identityFields.drop(1))) return false
@@ -238,13 +334,16 @@ internal fun swiggyMatchesProductIdentity(item: ParsedItem, label: String, ident
                 (!swiggyHasAffirmativeOrganicClaim(it) || !swiggyHasAffirmativeOrganicClaim(label))
         }) return false
     val strict = !item.strictMatchPhrase.isNullOrBlank()
-    if (strict && !swiggyStrictPackMatches(item.strictMatchPhrase.orEmpty(), label, offer)) return false
+    if (strict && !swiggyStrictPackMatches(item.strictMatchPhrase.orEmpty(), label, offer, item.auditedIntent())) return false
     val requested = item.strictMatchPhrase?.takeIf { it.isNotBlank() } ?: item.query
     // Pack evidence is not merchandise evidence. A newly recognised sale-unit
     // must not turn any item mentioning the noun into that product.
     val nominal = measuredNominal(requested)
     val paired = if (nominal != null) offer?.ownedOuterAndNetSize() else null
-    val containerKey = item.auditedIntent()?.packaging
+    // Standard's validated receipt owns the packaging word just as an audited
+    // interpretation does. Only the separately confirmed seller outer may
+    // discharge that word; the complete remaining merchandise name must match.
+    val containerKey = item.auditedIntent()?.packaging ?: item.validNamedRetailReceipt()?.packaging
     val terminalForm = nominal?.let { text -> retailCountContainerPattern.findAll(text).lastOrNull {
         it.range.last == text.lastIndex && it.range.first > 0 && text[it.range.first - 1].isWhitespace()
     } }
@@ -255,14 +354,15 @@ internal fun swiggyMatchesProductIdentity(item: ParsedItem, label: String, ident
         // The numbered selling form belongs to this exact variation, not
         // to a stemmed merchandise name or a borrowed sibling description.
         if (paired?.outer != containerKey || offer.catalogueIngredientsInvalid) return false
-        val name = offer.label.removeSuffix(" · ${offer.variant}")
         val titles = offer.catalogueIngredients?.titlesFor(offer.spinId, offer.skuId).orEmpty()
-        if (titles.isEmpty() || titles.any { !it.trim().equals(name, true) }) return false
+        val name = offer.outerSizeDisplayName(requireNotNull(offer.variant), titles)
+        if (titles.isEmpty() || titles.any { !it.withoutExactOuterSize(offer.variant).trim().equals(name, true) }) return false
         val subject = nominal.substring(0, requireNotNull(terminalForm).range.first).trimEnd()
         if (listOf(nominal, subject, "$subject ${requireNotNull(containerKey).replace('_', ' ')}")
                 .none { wholeMeasuredTitleMatches(it, name, offer) }) return false
     } else if (offer != null && nominal != null && paired != null) {
-        val name = offer.label.removeSuffix(" · ${offer.variant}")
+        val name = offer.outerSizeDisplayName(requireNotNull(offer.variant),
+            offer.catalogueIngredients?.titlesFor(offer.spinId, offer.skuId).orEmpty())
         val container = containerKey?.replace('_', ' ')
         if (!wholeMeasuredTitleMatches(nominal, name, offer) && (container == null || paired.outer != container ||
                 !nominal.endsWith(" $container", true) ||
@@ -324,6 +424,13 @@ internal fun swiggyMatchesProductIdentity(item: ParsedItem, label: String, ident
     if (query.any { it in setOf("batter", "dough") } && query.none { it in setOf("mix", "powder") } &&
         candidate.any { it in setOf("mix", "powder") }) return false
     if (candidate.containsAll(query)) return true
+    // A short seller title may omit its maker. Use the exact, separately bound maker
+    // only for missing name words here, after all claim, form, pack and subject checks.
+    // Never add maker words to the candidate used to prove a dietary or form property.
+    val source = item.auditedIntent()
+    if (source != null && offer != null && item.avoidPhrases.isEmpty() &&
+        offer.sellerAssessment?.namesMerchandise(source, offer, title) == true &&
+        swiggyIdentityTokens(offer.catalogueBrand?.name.orEmpty()).containsAll(query - candidate)) return true
     if (strict || query.size > 4) return false
     val missing = (query - candidate).sorted()
     val available = subject.intersect(candidate) - query
@@ -403,13 +510,31 @@ private fun measuredNominal(text: String): String? {
  * primary title must name the complete source merchandise; display/variant contradictions still veto. */
 internal fun swiggyOwnsMerchandise(proof: AuditedIntentProvenance, offer: SwiggyMcpClient.RecommendationCandidate): Boolean {
     if (offer.catalogueIngredientsInvalid || offer.catalogueQuantityIssue() != null) return false
+    // The strict sale-label reader has already checked every primary title against the
+    // complete source name, both SKU-bound field sets and the separately named single outer.
+    // This answers identity only; the caller still checks restrictions and quantity.
+    if (offer.physicalSellingLabel(proof) != null) return true
     val evidence = offer.catalogueIngredients ?: return false
     val titles = evidence.titlesFor(offer.spinId, offer.skuId)?.takeIf { it.isNotEmpty() } ?: return false
     val variants = evidence.variantsFor(offer.spinId, offer.skuId).orEmpty() + offer.catalogueQuantityFields().orEmpty()
         .filter { it.first == "variantName" || it.first == "variant" }.map { it.second }
     val selectedVariant = offer.variant
     val netContents = offer.auditedVariantNetContents(proof)
-    if (selectedVariant != null && selectedVariant !in variants && netContents == null &&
+    val assessedMeasure = offer.quantityAssessment?.physicalMeasure(proof.project(), offer)
+    val assessedDisplaySize = selectedVariant != null && assessedMeasure != null &&
+        groceryPackMeasurePattern.matches(selectedVariant.trim()) && groceryPackMeasures(selectedVariant) == setOf(assessedMeasure)
+    val namedUnits = offer.namedSaleUnits(proof)
+    val sellingSize = offer.requestedSellingSize(proof)
+    // A seller may display the outer instead of its net weight. This discharges
+    // a display field only; it never states how many individual pieces are inside.
+    val splitOuterDetail = offer.catalogueQuantity?.fields?.quantityDescription?.takeIf { value ->
+        if (proof.role !in setOf("physical_total", "requested_pieces") || !value.startsWith("1 ")) return@takeIf false
+        val outer = groceryIntentRetailContainerKey(value.substring(2)) ?: return@takeIf false
+        (proof.packaging == null || proof.packaging == outer) &&
+            swiggyCatalogueSourcePhysicalMeasure(offer, defaultVariant = true) { it == outer } != null
+    }
+    if (selectedVariant != null && selectedVariant !in variants && netContents == null && !assessedDisplaySize &&
+        selectedVariant != splitOuterDetail &&
         (proof.packaging == null || offer.ownedOuterAndNetSize()?.outer != proof.packaging)) return false
     val maker = offer.catalogueBrand?.let { b ->
         if (b.source != "search_variation" || b.spinId != offer.spinId || b.skuId != offer.skuId ||
@@ -418,9 +543,19 @@ internal fun swiggyOwnsMerchandise(proof: AuditedIntentProvenance, offer: Swiggy
     }
     val verifiedProperties = proof.sellerProperties()?.takeIf { offer.sellerAssessment?.matches(it, offer) == true }
         ?.requirements.orEmpty().map { it.text }
+    val typedOuter = selectedVariant?.takeIf { offer.ownedOuterAndNetSize() != null }
+    val displayCore = typedOuter?.let { offer.outerSizeDisplayName(it, titles) }
+    if (proof.merchandise.compoundOuterSpelling != null &&
+        (titles.map { raw -> typedOuter?.let { raw.withoutExactOuterSize(it) } ?: raw } + (displayCore ?: offer.label)).any { title ->
+        val core = maker?.let { offer.nounAfterSellerMaker(title, it) } ?: title
+        !proof.merchandise.matchesCompoundTitle(core)
+    }) return false
     fun qualifier(v: String) = verifiedProperties.any { it.equals(v, true) } || proof.predicates().any { it.exactSellerQualifier(v) }
     // Counted merchandise words (tablets, batteries, etc.) are not neutral units for a different subject.
     fun isAmount(v: String): Boolean {
+        if (v == namedUnits?.variant || v == sellingSize?.variant) return true
+        if (proof.merchandise.pieceContents?.matchesTypedContents(v) == true &&
+            offer.catalogueQuantityFields().orEmpty().any { it.second == v }) return true
         val unit = groceryPackMeasurePattern.matchEntire(v)?.groupValues?.get(2)?.lowercase(Locale.ROOT)
         if (unit != null) return unit in setOf("pc", "pcs", "piece", "pieces", "count", "pack", "packs") ||
             groceryPackMeasures(v).singleOrNull()?.dimension in setOf(GroceryPackDimension.WEIGHT, GroceryPackDimension.VOLUME)
@@ -430,7 +565,7 @@ internal fun swiggyOwnsMerchandise(proof: AuditedIntentProvenance, offer: Swiggy
             (joined.outer == sourceForm || sourceForm == null && proof.packAtom != null)
         return sourceForm != null && v.startsWith("1 ") && groceryIntentRetailContainerKey(v.substring(2)) == sourceForm
     }
-    fun nounOf(value: String) = proof.merchandise.matchesSourceName(value) ||
+    fun nounOf(value: String) = proof.merchandise.matchesSourceName(value) || proof.merchandise.matchesCompoundTitle(value) ||
         proof.merchandise.merchantNoun.equals(value + "s", true) && isBareGroceryIntentCommodityHead(value.substringAfterLast(' ')) &&
         isBareGroceryIntentCommodityHead(proof.merchandise.merchantNoun.substringAfterLast(' '))
     fun literal(value: String): Boolean {
@@ -444,7 +579,10 @@ internal fun swiggyOwnsMerchandise(proof: AuditedIntentProvenance, offer: Swiggy
     }
     val usedEditions = mutableSetOf<String>()
     fun namesMerchandise(raw: String, variantField: Boolean = false): Boolean {
-        var title = raw
+        var title = if (typedOuter != null && !variantField &&
+            (raw == offer.label || raw in titles)) {
+            if (raw == offer.label) requireNotNull(displayCore) else raw.withoutExactOuterSize(typedOuter)
+        } else raw
         // This is the only recognized display join. Both components still have to prove their own role.
         selectedVariant?.let { title = title.removeSuffix(" · $it") }
         variants.filter(::isAmount).firstOrNull { title.endsWith(" $it", true) }?.let { title = title.dropLast(it.length + 1) }
@@ -453,7 +591,7 @@ internal fun swiggyOwnsMerchandise(proof: AuditedIntentProvenance, offer: Swiggy
         // requested edition AND every same-SKU primary title, not just its size.
         if (!variantField && title == netContents?.primaryTitle) return true
         // A maker is not a product modifier: a brand called "Green" cannot prove the apples are green.
-        val noun = if (maker != null && title.startsWith("$maker ", true)) title.drop(maker.length + 1) else title
+        val noun = maker?.let { offer.nounAfterSellerMaker(title, it) } ?: title
         fun owned(value: String): Boolean {
             if (literal(value)) return true
             val form = value.substringAfterLast(' ', "")
@@ -480,10 +618,7 @@ internal fun swiggyOwnsMerchandise(proof: AuditedIntentProvenance, offer: Swiggy
         offer.catalogueQuantityFields().orEmpty().map { it.second } + listOfNotNull(offer.subtitle)
     fun provedOuterDetail(value: String): Boolean {
         if (offer.catalogueQuantity?.fields?.quantityDescription != value) return false
-        proof.packaging?.let { if (swiggyAuditedDescribedOuterMeasure(offer, it) != null) return true }
-        if (proof.role != "physical_total" || !value.startsWith("1 ")) return false
-        val outer = groceryIntentRetailContainerKey(value.substring(2)) ?: return false
-        return swiggyCatalogueSourcePhysicalMeasure(offer, defaultVariant = true) { it == outer } != null
+        return value == splitOuterDetail || proof.packaging?.let { swiggyAuditedDescribedOuterMeasure(offer, it) } != null
     }
     return secondary.distinct().all { value ->
         value in titles || value in variants || value == measuredVariant || isAmount(value) || qualifier(value) || namesMerchandise(value) || provedOuterDetail(value) ||
@@ -498,21 +633,44 @@ internal fun swiggyOwnsMerchandise(proof: AuditedIntentProvenance, offer: Swiggy
 
 private val corroboratedSellerDetail = Regex("(brand|manufacturer|net weight|net volume|net quantity|pack size):[ \\t]*(.+)", RegexOption.IGNORE_CASE)
 // A complete storage instruction, not arbitrary prose after a "storage"/"recipe" heading.
-private val neutralStorageNote = Regex("(?:(?:storage|storage instructions):[ \\t]*)?(?:keep|store) (?:refrigerated|in a (?:cool,? dry|dry|cool) place)\\.?", RegexOption.IGNORE_CASE)
+internal val neutralStorageNote = Regex("(?:(?:storage|storage instructions):[ \\t]*)?(?:keep|store) (?:refrigerated|in a (?:cool,? dry|dry|cool) place)\\.?", RegexOption.IGNORE_CASE)
+
+/** Seller title only; callers have bound the complete maker to this selected variation.
+ * Accept one literal display divider, never remove punctuation or words from the noun. */
+internal fun SwiggyMcpClient.RecommendationCandidate.nounAfterSellerMaker(title: String, maker: String): String? {
+    if (!title.startsWith("$maker ", ignoreCase = true)) return null
+    val noun = title.substring(maker.length + 1)
+    return if (noun.startsWith("- ") && !catalogueBrandUncertain && !propertyHasUnprovedNegation(maker))
+        noun.substring(2) else noun
+}
+
+internal fun SwiggyMcpClient.RecommendationCandidate.provesMeasuredProduceTitle(
+    request: ProduceLiteral, source: String, title: String,
+): Boolean {
+    val nominal = measuredNominal(source) ?: return false
+    val unit = ownedOuterAndNetSize() ?: return false
+    if (unit.outer !in setOf("pack", "packet", "bag") || unit.size.dimension != GroceryPackDimension.WEIGHT ||
+        groceryPackMeasures(source) != setOf(unit.size) || !request.sellerFieldAgrees(nominal, true)) return false
+    return ProductLexicon.sameQualifiedNoun(nominal, title)
+}
 
 private fun wholeMeasuredTitleMatches(nominal: String, title: String,
     offer: SwiggyMcpClient.RecommendationCandidate?): Boolean {
     if (title.equals(nominal, true)) return true
+    if (offer?.catalogueBrandUncertain == true) return false
+    // A complete SKU title does not need a maker prefix to translate its noun.
+    // Reuse the existing whole-name comparison; this never removes a modifier.
+    if (offer != null && offer.catalogueBrand == null && offer.ownedOuterAndNetSize() != null)
+        return ProductLexicon.sameQualifiedNoun(nominal, title)
     val maker = offer?.catalogueBrand?.takeIf { it.source == "search_variation" &&
         it.spinId == offer.spinId && it.skuId == offer.skuId }?.name ?: return false
-    if (!title.startsWith("$maker ", ignoreCase = true)) return false
-    val sellerNoun = title.substring(maker.length + 1)
+    val sellerNoun = offer.nounAfterSellerMaker(title, maker) ?: return false
     val sourceNoun = if (nominal.startsWith("$maker ", ignoreCase = true)) nominal.substring(maker.length + 1) else nominal
     return ProductLexicon.sameQualifiedNoun(sourceNoun, sellerNoun)
 }
 
 internal fun swiggyStrictPackMatches(request: String, label: String,
-    offer: SwiggyMcpClient.RecommendationCandidate? = null): Boolean {
+    offer: SwiggyMcpClient.RecommendationCandidate? = null, audited: AuditedIntentProvenance? = null): Boolean {
     val measure = groceryPackMeasurePattern
     val required = groceryPackMeasures(request)
     // Generic pieces are a numeric dimension, not interchangeable contents.
@@ -549,7 +707,12 @@ internal fun swiggyStrictPackMatches(request: String, label: String,
     val offered = groceryPackMeasures(label)
     val matches = required.isEmpty() || offered == required || (required.size == 1 && offer != null &&
         label == swiggyCandidateLabel(offer) && offered == required + GroceryPackMeasure.of(java.math.BigDecimal.ONE, "pack") &&
-        offer.ownedOuterAndNetSize()?.let { it.outer in setOf("pack", "packet") && it.size in required } == true)
+        ((offer.ownedOuterAndNetSize() ?: offer.privateListingNetSize())?.let { it.outer in setOf("pack", "packet") && it.size in required } == true ||
+            // A separately bound "1 pack" counts the sale unit. It is not an additional
+            // requested dimension, and the label alone never establishes net contents.
+            audited?.let { offer.requestedSellingSize(it) }?.let { receipt ->
+                receipt.catalogue.fields.quantityDescription == "1 pack" && groceryPackMeasures(receipt.display) == required
+            } == true))
     return matches &&
         (required.isEmpty() && multipliers(request).isEmpty() || multipliers(request) == multipliers(label))
 }
@@ -680,7 +843,7 @@ internal fun swiggyHasSugarContradiction(label: String): Boolean {
 }
 
 /** Literal catalogue evidence, not independent certification of the product. */
-private fun swiggyHasAffirmativeOrganicClaim(value: String): Boolean {
+internal fun swiggyHasAffirmativeOrganicClaim(value: String): Boolean {
     val text = value.lowercase(Locale.ROOT)
     val words = text.replace(Regex("[^\\p{L}\\p{N}]+"), " ")
     if (!Regex("\\borganic\\b").containsMatchIn(words)) return false

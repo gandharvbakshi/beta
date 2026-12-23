@@ -10,6 +10,24 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class SwiggyCatalogueBrandEvidenceTest {
+    @Test fun absentAndUntrustworthyMakerCannotBeInterchangedAcrossCopies() {
+        val absent = parseCandidate(null)
+        assertFalse(absent.catalogueBrandUncertain)
+        val malformed = listOf(parseCandidate("null"), parseCandidate(evidenceJson(skuId = "sibling")),
+            parseCandidate(evidenceJson().replace("\"name\":", "\"name\":\"other\",\"name\":")))
+        for (bad in malformed) {
+            assertNull(bad.catalogueBrand)
+            assertTrue(bad.catalogueBrandUncertain)
+        }
+        val declared = parseCandidate(evidenceJson())
+        for (other in malformed + declared) for (pair in listOf(absent to other, other to absent)) {
+            val rows = SwiggyMcpClient.reconcileCatalogueVetoes(listOf(
+                SwiggyMcpClient.Recommendations(listOf(pair.first)), SwiggyMcpClient.Recommendations(listOf(pair.second))))
+            assertTrue(rows.all { it.candidates.single().catalogueBrandUncertain })
+        }
+        assertFalse(SwiggyMcpClient.reconcileCatalogueVetoes(listOf(SwiggyMcpClient.Recommendations(
+            listOf(absent, declared.copy(skuId = "independent"))))).single().candidates.first().catalogueBrandUncertain)
+    }
     @Test fun acceptsOnlyExactCandidateBoundSearchVariationEvidence() {
         val candidate = parseCandidate(evidenceJson())
 

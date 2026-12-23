@@ -10,6 +10,45 @@ import com.example.beta.automation.ParsedItem
 import com.example.beta.automation.ProductLexicon
 
 class GroceryIntentContextDraftTest {
+    @Test
+    fun directPoliteColonListRequestCoversOnlyCompleteInitialPrefix() {
+        listOf(
+            "please get: one 200 g lentil pack",
+            "Could you please get:\n\tone 200 g lentil pack",
+            "would you kindly pick up:\r\n  one 200 g lentil pack",
+        ).forEach { instruction ->
+            val first = instruction.indexOf("one 200 g lentil pack")
+            val spans = neutralGroceryIntentContextSpans(
+                instruction, listOf(GroceryIntentCoverageSpan(first, instruction.length)),
+            )
+            assertTrue("complete initial request frame: ${instruction.substring(0, first)}",
+                spans.contains(GroceryIntentCoverageSpan(0, first)))
+        }
+    }
+
+    @Test
+    fun directColonRequestRejectsHostilePrefixesAndInvalidPrimaryRanges() {
+        listOf(
+            "please get under 200: ", "please get dairy-free: ", "please get if available: ",
+            "please get not: ", "please get extra words: ", "please get:\n\n", "please get:\r", "Kindly buy:\n",
+        ).forEach { prefix ->
+            val instruction = prefix + "one 200 g lentil pack"
+            val first = prefix.length
+            assertFalse(prefix, neutralGroceryIntentContextSpans(
+                instruction, listOf(GroceryIntentCoverageSpan(first, instruction.length)),
+            ).contains(GroceryIntentCoverageSpan(0, first)))
+        }
+        val instruction = "please get: one 200 g lentil pack"
+        val first = instruction.indexOf("one 200 g lentil pack")
+        assertTrue(neutralGroceryIntentContextSpans(instruction, listOf(
+            GroceryIntentCoverageSpan(-1, first),
+        )).isEmpty())
+        assertTrue(neutralGroceryIntentContextSpans(instruction, listOf(
+            GroceryIntentCoverageSpan(first, instruction.length),
+            GroceryIntentCoverageSpan(first + 2, instruction.length),
+        )).isEmpty())
+    }
+
     @Test fun typedRequestContextAndExclusionsCannotWaiveNativeLocalScope() {
         for (source in listOf("दूध नहीं", "500 g दूध नहीं", "2 मिल जाए तो दूध")) {
             val instruction = "Please add $source"

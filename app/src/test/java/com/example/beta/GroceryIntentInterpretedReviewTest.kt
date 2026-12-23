@@ -1,6 +1,7 @@
 package com.example.beta
 
 import com.example.beta.SwiggyMcpClient.RecommendationCandidate
+import com.example.beta.SwiggyMcpClient.Recommendations
 import com.example.beta.automation.IntentLocalAmount
 import com.example.beta.automation.IntentQuantityOrigin
 import com.example.beta.automation.Quantity
@@ -14,6 +15,540 @@ import org.junit.Test
 
 /** Synthetic wire fixtures only: this exercises the OFF-default interpreted-review boundary. */
 class GroceryIntentInterpretedReviewTest {
+
+    // Frozen synthetic DeepSeek p01 result + its two actual returned candidates, not reconstructed retailer responses.
+    // Unlike the other two arms, this source did not introduce an "idli" seller obligation.
+    private fun spentP01Source(): GroceryIntentPreparation = prepare("""{
+"contract_version":"grocery-intent-interpreted-v2",
+"requires_review":true,
+"instruction":"Would you get me a kilo of idli rice and 250 g of raisins, please?",
+"source_item_count":2,
+"claims":[{"name":"idli rice","quantity":1,"quantity_unit":"kg","pack_value":null,"pack_unit":"unspecified","required":[],"excluded":[],"source_text":"a kilo of idli rice","needs_clarification":false},{"name":"raisins","quantity":250,"quantity_unit":"g","pack_value":null,"pack_unit":"unspecified","required":[],"excluded":[],"source_text":"250 g of raisins","needs_clarification":false}],
+"rows":[{"row_index":0,"item":{"name":"idli rice","quantity":1,"quantity_unit":"kg","pack_value":null,"pack_unit":"unspecified","packaging":null,"required":[],"excluded":[],"source_text":"a kilo of idli rice","supporting_text":[],"needs_clarification":false,"quantity_text":"a","pack_text":null},"evidence":{"primary":{"text":"a kilo of idli rice","start_utf16":17,"end_utf16":36},"supporting":[]},"quantity_atom":{"text":"a","start_utf16":17,"end_utf16":18},"pack_atom":null,"requirements":[],"unassigned_numeric":[]},{"row_index":1,"item":{"name":"raisins","quantity":250,"quantity_unit":"g","pack_value":null,"pack_unit":"unspecified","packaging":null,"required":[],"excluded":[],"source_text":"250 g of raisins","supporting_text":[],"needs_clarification":false,"quantity_text":"250","pack_text":null},"evidence":{"primary":{"text":"250 g of raisins","start_utf16":41,"end_utf16":57},"supporting":[]},"quantity_atom":{"text":"250","start_utf16":41,"end_utf16":44},"pack_atom":null,"requirements":[],"unassigned_numeric":[]}],
+"requirements":[[],[]],
+"blocked_rows":[],
+"context":[{"kind":"background","source":{"text":"Would you get me","start_utf16":0,"end_utf16":16}},{"kind":"background","source":{"text":"and","start_utf16":37,"end_utf16":40}},{"kind":"background","source":{"text":"please?","start_utf16":59,"end_utf16":66}}],
+"audit":{"version":"value-audit-v3","request_fingerprint":"91b2e8ceb450dce28fb5e726bfadae002a7b2b111f1a2d369ec22b43310f5872","rows":[{"row_index":0,"issues":[],"quantity_role":"physical_total","package_size_role":"unstated","packaging":null,"requirements":[]},{"row_index":1,"issues":[],"quantity_role":"physical_total","package_size_role":"unstated","packaging":null,"requirements":[]}],"source":[{"source":{"text":"Would you get me","start_utf16":0,"end_utf16":16},"role":"background","row_indices":[]},{"source":{"text":"a kilo of idli rice","start_utf16":17,"end_utf16":36},"role":"item","row_indices":[0]},{"source":{"text":"and","start_utf16":37,"end_utf16":40},"role":"background","row_indices":[]},{"source":{"text":"250 g of raisins","start_utf16":41,"end_utf16":57},"role":"item","row_indices":[1]},{"source":{"text":", ","start_utf16":57,"end_utf16":59},"role":"background","row_indices":[]},{"source":{"text":"please?","start_utf16":59,"end_utf16":66},"role":"background","row_indices":[]}]}
+    }""".trimIndent())
+    private val spentP01Cards = listOf(
+"""{"catalogueIngredients":{"fields":{"quantityDescription":"1 bag","title":"Idli rice","variantName":"1 kg bag"},"skuId":"idli_rice_1kg","source":"search_variation","spinId":"dev-spin-idli_rice_1kg","version":1},"catalogueQuantity":{"fields":{"quantityDescription":"1 bag","variantName":"1 kg bag"},"skuId":"idli_rice_1kg","source":"search_variation","spinId":"dev-spin-idli_rice_1kg","version":1},"catalogueUnitPrice":{"amountPaise":8800,"currency":"INR","skuId":"idli_rice_1kg","source":"search_variation_explicit_unit_rate","spinId":"dev-spin-idli_rice_1kg","version":1},"label":"Idli rice · 1 kg bag","name":"Idli rice","occurrences":1,"price":88,"score":80,"skuId":"idli_rice_1kg","sources":["search"],"spinId":"dev-spin-idli_rice_1kg","variant":"1 kg bag"}""",
+"""{"catalogueIngredients":{"fields":{"quantityDescription":"1 pack","title":"Raisins","variantName":"250 g pack"},"skuId":"raisins_250g","source":"search_variation","spinId":"dev-spin-raisins_250g","version":1},"catalogueQuantity":{"fields":{"quantityDescription":"1 pack","variantName":"250 g pack"},"skuId":"raisins_250g","source":"search_variation","spinId":"dev-spin-raisins_250g","version":1},"catalogueUnitPrice":{"amountPaise":9200,"currency":"INR","skuId":"raisins_250g","source":"search_variation_explicit_unit_rate","spinId":"dev-spin-raisins_250g","version":1},"label":"Raisins · 250 g pack","name":"Raisins","occurrences":1,"price":92,"score":80,"skuId":"raisins_250g","sources":["search"],"spinId":"dev-spin-raisins_250g","variant":"250 g pack"}"""
+    )
+    private fun readP01Card(json: String) = SwiggyMcpClient.parseRecommendationBatch(
+        """{"results":[{"candidates":[$json]}]}""").single().candidates.single()
+
+    @Test fun spentP01ExactTitleAndMetricOuterOwnMerchandiseIndependentlyOfPhysicalQuantity() {
+        val items = spentP01Source().items
+        assertEquals(listOf(Quantity.Weight(1000),Quantity.Weight(250)),items.map { it.quantity })
+        val offers = spentP01Cards.map(::readP01Card)
+        for ((i,item) in items.withIndex()) {
+            val proof = requireNotNull(item.auditedIntent())
+            val offer = offers[i]
+            assertEquals("physical_total",proof.role)
+            assertNull(proof.packaging)
+            assertNull(proof.packAtom)
+            assertEquals(listOf("1 kg bag","250 g pack")[i],offer.variant)
+            assertEquals(listOf("1 bag","1 pack")[i],offer.catalogueQuantity?.fields?.quantityDescription)
+            assertTrue("Exact SKU merchandise, irrespective of the quantity verdict",swiggyOwnsMerchandise(proof,offer))
+        }
+    }
+
+    @Test fun spentP01QualificationAndCurrentSkuCannotBeBorrowedForIdentityOrListing() {
+        val items = spentP01Source().items
+        val offers = spentP01Cards.map(::readP01Card)
+        for ((i,item) in items.withIndex()) {
+            val original = offers[i]
+            val raw = spentP01Cards[i]
+            val title = listOf("Idli rice","Raisins")[i]
+            val other = listOf("Idli rice flour","Chocolate-coated raisins")[i]
+            val count = listOf("1 bag","1 pack")[i]
+            val metric = listOf("1 kg bag","250 g pack")[i]
+            val conflicts = listOf(
+                readP01Card(raw.replace(title,other)),
+                // Matching display/name on the parent cannot cure a different active variation title.
+                readP01Card(raw.replace("\"title\":\"$title\"","\"title\":\"$other\"")),
+                original.copy(skuId = "different-sku"),
+                original.copy(catalogueIngredients = offers[1-i].catalogueIngredients),
+                original.copy(catalogueQuantity = offers[1-i].catalogueQuantity),
+                readP01Card(raw.replace("\"quantityDescription\":\"$count\"","\"quantityDescription\":\"1 bottle\"")),
+                readP01Card(raw.replace("\"quantityDescription\":\"$count\"","\"quantityDescription\":\"2 packs\"")),
+                readP01Card(raw.replace("\"quantityDescription\":\"$count\"","\"quantityDescription\":\"Net weight: 750 g\"")),
+                original.copy(variant = metric.replaceFirst(if (i == 0) "1" else "250","750")),
+            )
+            conflicts.forEachIndexed { n,c ->
+                assertFalse("conflicting packet $i/$n",swiggyOwnsMerchandise(requireNotNull(item.auditedIntent()),c))
+                assertTrue("no unselected substitute from conflict $i/$n",swiggyProductReadingReviewOffers(item,Recommendations(listOf(c))).isEmpty())
+            }
+        }
+    }
+
+    @Test fun spentP01PackageReadingOffersOneListedUnitUntickedWithoutOrdinaryCartAuthority() {
+        val prep = spentP01Source()
+        val cards = spentP01Cards.map(::readP01Card)
+        val checked = prep.items.mapIndexed { i,item -> assessSwiggyIntentQuantity(item,Recommendations(listOf(cards[i]))) }
+        val lines = checked.mapIndexed { i,item ->
+            val c = cards[i]
+            val shelf = Recommendations(listOf(c))
+            assertTrue(resolveSwiggyCartQuantity(item,c) is SwiggyCartQuantityResolution.Held)
+            assertTrue(swiggyUsableCandidates(item,shelf).isEmpty())
+            val reading = swiggyProductReadingReviewOffers(item,shelf).single()
+            assertTrue(reading.belongsTo(item,c))
+            assertEquals(1,reading.units)
+            assertEquals(listOf(8800L,9200L)[i],c.catalogueUnitPrice?.takeIf { it.belongsTo(c) }?.amountPaise)
+            SwiggyPackReviewLine(i,swiggyDisplayItem(item),listOf(reading.candidate),null,true,
+                listOf(swiggyIdentityListing(c) + " — " + swiggyPackPriceLine(1,c,null)),listOf(reading.units),
+                originalProductRequest=item.rawText,productReadings=listOf(reading))
+        }
+        val model = swiggyInlinePackReviewScreen(lines,{ _,_ -> error("This test does not choose anything") },{}, {})
+        assertTrue(model.rows.all { !it.inlinePackChoices.single().selected })
+        assertNull(model.primary)
+        assertEquals("Add to cart",model.blockedPrimaryLabel)
+        assertNull(SwiggyCartReviewRequest.build(checked,cards.indices.associateWith { cards[it] },emptySet(),prep.auditedBasket))
+        // New synthetic sibling: two smaller packs are not the one same-size listed SKU.
+        val small = readP01Card(spentP01Cards[1].replace("raisins_250g","small-raisins").replace("250 g pack","125 g pack"))
+        assertTrue(swiggyProductReadingReviewOffers(checked[1],Recommendations(listOf(small))).isEmpty())
+    }
+
+    @Test fun explicitSameSkuNetMetricIsSeparateFromSpentP01PackageOnlyObservation() {
+        val item = spentP01Source().items[1]
+        // Separate positive control, not an observation on the saved reply.
+        val net = readP01Card(spentP01Cards[1].replace("250 g pack","250 g").replace("1 pack","Net weight: 250 g"))
+        assertTrue(net.hasExplicitNetMetric(GroceryPackMeasure.of(250.toBigDecimal(),"g")))
+        val checked = assessSwiggyIntentQuantity(item,Recommendations(listOf(net)))
+        assertTrue(swiggyOwnsMerchandise(requireNotNull(checked.auditedIntent()),net))
+        assertEquals(SwiggyCartQuantityResolution.Exact(1),resolveSwiggyCartQuantity(checked,net))
+    }
+
+    @Test fun measuredPackNetStatementCannotDisagreeAcrossTwoViewsOfOneSellerField() {
+        val source = "250 g of oats"
+        val item = prepare(wireRows(source,listOf(Row("oats",250,"g","physical_total",
+            source=source,quantityText="250")))).items.single()
+        val key = "\"quantityDescription\":\"1 pack\""
+        fun pack(field: String) = readP01Card(spentP01Cards[1].replace("Raisins","Oats").replace(key,"$key,\"packSize\":\"$field\""))
+        val net = pack("Net weight: 250 g")
+        val bare = pack("250 g")
+        fun selected(c: RecommendationCandidate): Int? {
+            val bound = assessSwiggyIntentQuantity(item, Recommendations(listOf(c)))
+            return (resolveSwiggyCartQuantity(bound,c) as? SwiggyCartQuantityResolution.Exact)?.cartUnits
+        }
+        assertEquals(1,selected(net))
+        for (conflict in listOf(net.copy(catalogueIngredients=bare.catalogueIngredients),
+            bare.copy(catalogueIngredients=net.catalogueIngredients))) {
+            assertNull("Copies of one seller field cannot disagree about its role",selected(conflict))
+            assertTrue(swiggyProductReadingReviewOffers(assessSwiggyIntentQuantity(item,Recommendations(listOf(conflict))),
+                Recommendations(listOf(conflict))).isEmpty())
+        }
+        for (outer in listOf("bottle","bag")) {
+            val phrase = "500 ml porcelain jug"
+            val jug = prepare(wireRows(phrase,listOf(Row("porcelain jug",500,"ml","physical_total",
+                source=phrase,quantityText="500"))))
+            val c = readP01Card(spentP01Cards[1].replace("Raisins","Porcelain Jug").replace("250 g pack","500 ml $outer")
+                .replace(key,"\"quantityDescription\":\"1 $outer\",\"packSize\":\"Net volume: 500 ml\""))
+            val bound = assessSwiggyIntentQuantity(jug.items.single(),Recommendations(listOf(c)))
+            assertNull("The outer must not certify the product's own measurement",
+                SwiggyCartReviewRequest.build(listOf(bound),mapOf(0 to c),emptySet(),jug.auditedBasket))
+            if (outer == "bottle") assertTrue(swiggyProductReadingReviewOffers(bound,Recommendations(listOf(c))).isEmpty())
+        }
+    }
+    @Test fun measuredUnbrandedNamesSurviveWholeReviewWithoutLosingPackCountsOrQualifiers() {
+        val sources = listOf("two packs of plain dahi 250 g each", "three packs of gud 100 g each")
+        val names = listOf("plain dahi", "gud")
+        val counts = listOf(2, 3)
+        val sizes = listOf(250, 100)
+        val original = sources.joinToString(" and ")
+        val wire = wireRows(original, sources.mapIndexed { i, source ->
+            Row(names[i], counts[i], "pack", "retail_units", "pack", source = source,
+                quantityText = source.substringBefore(' '), packValue = sizes[i], packUnit = "g", packText = sizes[i].toString())
+        })
+        val interpreted = GroceryIntentInterpretedReview.parse(wire, original)
+        assertTrue("source holds: ${interpreted.holdReasons}", interpreted.holdReasons.isEmpty())
+        val prep = interpreted.prepareForReview()
+        prep.items.forEachIndexed { i, item ->
+            val pack = requireNotNull(item.auditedIntent()?.packAtom)
+            assertEquals(sources[i], pack.source)
+            assertEquals(sizes[i].toString(), pack.source.substring(pack.startUtf16, pack.endUtf16))
+        }
+        fun sale(i: Int, sku: String, title: String, variant: String = "1 pack · ${sizes[i]} g") =
+            candidate("shop-$i", title, variant, sku, CatalogueQuantityFields(variantName = variant))
+        val right = listOf(sale(0, "curd", "Plain Curd"), sale(1, "jaggery", "Jaggery"))
+        val lookalikes = listOf(listOf(sale(0, "dish", "Plain Curd Rice"), sale(0, "missing-modifier", "Curd"),
+            sale(0, "wrong-size", "Plain Curd", "1 pack · 200 g"),
+            sale(0, "uncertain", "Plain Curd").copy(catalogueBrandUncertain = true)), listOf(sale(1, "sweet", "Jaggery Candy"),
+            sale(1, "multipack", "Jaggery", "2 packs · 100 g")))
+        val shelves = right.indices.map { i -> SwiggyMcpClient.Recommendations(lookalikes[i] + right[i]) }
+        val checked = prep.items.mapIndexed { i, item -> assessSwiggyIntentQuantity(item, shelves[i]) }
+        val selected = checked.indices.associateWith { i ->
+            val usable = swiggyUsableCandidates(checked[i], shelves[i])
+            assertEquals("eligible row $i", listOf(right[i]), usable)
+            usable.single()
+        }
+        val review = requireNotNull(SwiggyCartReviewRequest.build(checked, selected, emptySet(), prep.auditedBasket))
+        assertEquals(listOf("curd" to 2, "jaggery" to 3), review.requestedItems.map { it.skuId to it.quantity })
+        for (i in checked.indices) for (wrong in lookalikes[i]) {
+            assertNull("direct review cannot substitute ${wrong.skuId}",
+                SwiggyCartReviewRequest.build(checked, selected + (i to wrong), emptySet(), prep.auditedBasket))
+        }
+    }
+
+    @Test fun aSingleTrailingEachStillCannotAssignOneSizeAcrossAJoinedList() {
+        val a = "two packs of plain dahi"
+        val b = "three packs of gud 100 g each"
+        val first = Row("plain dahi", 2, "pack", "retail_units", "pack", source = a, quantityText = "two")
+        val last = Row("gud", 3, "pack", "retail_units", "pack", source = b, quantityText = "three",
+            packValue = 100, packUnit = "g", packText = "100")
+        for (rows in listOf(listOf(first, last),
+            listOf(first, last, last.copy(name = "atta", source = "four packs of atta 500 g each",
+                quantity = 4, quantityText = "four", packValue = 500, packText = "500")))) {
+            val original = rows.joinToString(" and ") { it.source }
+            val parsed = GroceryIntentInterpretedReview.parse(wireRows(original, rows), original)
+            assertTrue(parsed.holdReasons.any { it.rowIndex == 1 && it.code == GroceryIntentInterpretedHoldCode.UNSUPPORTED_CONTEXT })
+            assertThrows(IntentNeedsReviewException::class.java) { parsed.prepareForReview() }
+        }
+    }
+    @Test fun attributedPieceIdentityCannotDischargeAnIngredientObligation() {
+        val original = "two 6-piece boxes of sugar-free mints"
+        val sugar = IngredientPredicate(IngredientPredicateOperator.ABSENT, "sugar")
+        val diet = Requirement("sugar-free", "ingredient", listOf(sugar))
+        val seller = Requirement("boxes", "seller")
+        val base = Row("sugar-free mints", 2, "count", "retail_units", "box", source = original, quantityText = "two",
+            packValue = 6, packUnit = "piece", packText = "6")
+        for ((claims, expected) in listOf(
+            listOf(diet) to GroceryIntentInterpretedHoldCode.UNSUPPORTED_CONTEXT,
+            listOf(seller, diet) to GroceryIntentInterpretedHoldCode.UNSUPPORTED_CONTEXT,
+            listOf(seller) to GroceryIntentInterpretedHoldCode.UNSUPPORTED_PROPERTY,
+            emptyList<Requirement>() to GroceryIntentInterpretedHoldCode.UNSUPPORTED_PROPERTY)) {
+            val parsed = GroceryIntentInterpretedReview.parse(wireRows(original, listOf(base.copy(requirements = claims))), original)
+            assertEquals(setOf(GroceryIntentInterpretedHoldReason(expected, 0)), parsed.holdReasons)
+            assertThrows(IntentNeedsReviewException::class.java) { parsed.prepareForReview() }
+        }
+        for (name in listOf("mints", "sugar-free mints", "sugar free mints")) {
+            for (claims in listOf(listOf(diet), listOf(seller, diet), listOf(seller), emptyList(),
+                    listOf(Requirement("sugar-free", "seller")), listOf(diet.copy(predicates = listOf(
+                        IngredientPredicate(IngredientPredicateOperator.NO_ADDITION, "sugar")))))) {
+                // The attributed-pieces arm only owns seller spans, never ingredient claims.
+                // A malformed wire may stop earlier, but cannot yield a preparation or any review request.
+                val outcome = runCatching { prepare(wireRows(original, listOf(base.copy(name = name, requirements = claims)))) }
+                assertTrue("$name /${claims.map { it.kind }}", outcome.exceptionOrNull().let {
+                    it is IntentNeedsReviewException || it is IllegalArgumentException })
+            }
+        }
+        val companion = "sugar-free gum"
+        val list = "$original and $companion"
+        val sparse = GroceryIntentInterpretedReview.parse(wireRows(list, listOf(base.copy(requirements = listOf(seller)),
+            Row("gum", null, "unspecified", "unstated", source = companion, requirements = listOf(diet)))), list)
+        assertTrue(GroceryIntentInterpretedHoldReason(GroceryIntentInterpretedHoldCode.UNSUPPORTED_PROPERTY, 0) in sparse.holdReasons)
+        assertThrows(IntentNeedsReviewException::class.java) { sparse.prepareForReview() }
+    }
+
+    @Test fun mintReviewRequiresSourceBoundAbsenceAndFreshSameSkuIngredientProof() {
+        val source = "sugar-free mints"
+        val sugar = IngredientPredicate(IngredientPredicateOperator.ABSENT, "sugar")
+        val typed = Requirement("sugar-free", "ingredient", listOf(sugar))
+        val prep = prepare(wireRows(source, listOf(Row("mints", null, "unspecified", "unstated", requirements = listOf(typed)))))
+        val item = prep.items.single()
+        assertEquals(listOf(sugar), validatedIngredientPredicates(item))
+        val good = candidate("mints", "Mints", sku = "sku").copy(
+            catalogueIngredients = sellerTitleFixture("spin-mints", "sku", "Mints", detail = "Sugar-free"))
+        val assessed = assessSwiggyIntentQuantity(item, SwiggyMcpClient.Recommendations(listOf(good)))
+        assertTrue(isSwiggyCandidateAllowed(item, good))
+        assertTrue(resolveSwiggyCartQuantity(assessed, good) is SwiggyCartQuantityResolution.Exact)
+        assertTrue(SwiggyCartReviewRequest.build(listOf(assessed), mapOf(0 to good), emptySet(), prep.auditedBasket) != null)
+        val noDiet = sellerTitleFixture("spin-mints", "sku", "Mints")
+        val sizeOnly = candidate("mints", "Mints", "Box of 6 Pieces", "sku",
+            CatalogueQuantityFields(variantName = "Box of 6 Pieces")).copy(subtitle = "₹20", suggested = true)
+        for ((why, offer) in listOf(
+            "price and verified count" to sizeOnly, "wrong ingredient on same SKU" to good.copy(
+                catalogueIngredients = sellerTitleFixture("spin-mints","sku","Mints",detail = "No added sugar")),
+            "conflicting field" to good.copy(subtitle = "contains sugar"), "missing evidence" to good.copy(catalogueIngredients = null),
+            "false display claim" to good.copy(label = "Sugar-free Mints", catalogueIngredients = noDiet),
+            "another SKU" to good.copy(skuId = "other"), "invalidated" to good.copy(catalogueIngredientsInvalid = true))) {
+            assertFalse(why, isSwiggyCandidateAllowed(item, offer))
+            val fresh = assessSwiggyIntentQuantity(item, SwiggyMcpClient.Recommendations(listOf(offer)))
+            for (snapshot in listOf(assessed, fresh)) {
+                assertTrue(why, resolveSwiggyCartQuantity(snapshot, offer) is SwiggyCartQuantityResolution.Held)
+                assertNull(why, SwiggyCartReviewRequest.build(listOf(snapshot), mapOf(0 to offer), emptySet(), prep.auditedBasket))
+            }
+        }
+        val altered = assessed.copy(rawText = "two 6-piece boxes of sugar-free mints")
+        assertFalse(isSwiggyCandidateAllowed(altered, good))
+        assertTrue(resolveSwiggyCartQuantity(altered, good) is SwiggyCartQuantityResolution.Held)
+        assertNull(SwiggyCartReviewRequest.build(listOf(altered), mapOf(0 to good), emptySet(), prep.auditedBasket))
+    }
+
+    @Test fun catalogueBrandCannotReplaceDietaryEvidenceOnAnAcceptedSource() {
+        val source = "sugar-free mints"
+        val predicate = IngredientPredicate(IngredientPredicateOperator.ABSENT, "sugar")
+        val requirement = Requirement("sugar-free", "ingredient", listOf(predicate))
+        val prep = prepare(wireRows(source, listOf(Row("mints", null, "unspecified", "unstated",
+            requirements = listOf(requirement)))))
+        val item = prep.items.single()
+        for (brandName in listOf("Northwind", "Other Foods")) {
+            val brandOnly = candidate("mints", "Mints", sku = "sku-mints").copy(
+                catalogueBrand = SwiggyMcpClient.CatalogueBrandEvidence(
+                    brandName, "spin-mints", "sku-mints", "search_variation"))
+            assertFalse("$brandName identity cannot assert absent sugar", isSwiggyCandidateAllowed(item, brandOnly))
+            val checked = assessSwiggyIntentQuantity(item, SwiggyMcpClient.Recommendations(listOf(brandOnly)))
+            assertTrue(resolveSwiggyCartQuantity(checked, brandOnly) is SwiggyCartQuantityResolution.Held)
+        }
+    }
+
+    @Test fun standardWeightsApplyToOneExactSourceGoodNotAnIngredientOrAnotherSize() {
+        for (name in listOf("black tea", "brown rice", "white sugar")) {
+            val source = "500 g $name"
+            val item = prepare(wireRows(source, listOf(Row(name, 500, "g", "physical_total",
+                source = source, quantityText = "500")))).items.single()
+            fun accepted(title: String, size: String, note: String? = null): Boolean {
+                val offer = candidate(name, title, size, "sku", CatalogueQuantityFields(variantName = size))
+                    .copy(catalogueIngredients = sellerTitleFixture("spin-$name", "sku", title, size, detail = note))
+                val row = assessSwiggyIntentQuantity(item, SwiggyMcpClient.Recommendations(listOf(offer)))
+                return isSwiggyCandidateAllowed(row, offer) &&
+                    resolveSwiggyCartQuantity(row, offer) is SwiggyCartQuantityResolution.Exact
+            }
+            assertTrue(name, accepted(name, "500 g"))
+            assertFalse(name, accepted("$name scrub", "500 g"))
+            assertFalse(name, accepted("snack with $name", "500 g"))
+            assertFalse(name, accepted(name, "500 ml"))
+            assertFalse(name, accepted(name, "300 g"))
+            for (note in listOf("Yields 500 g", "Capacity: 500 g", "Per serving: 500 g", "Net weight: 250 g"))
+                assertFalse("$name $note", accepted(name, "500 g", note))
+        }
+    }
+
+    @Test fun sellerDisplayDividerOnlySeparatesAnIndependentlyBoundMakerFromTheWholeRequestedNoun() {
+        for ((name, maker) in listOf("black tea" to "Hill Grove", "chana dal" to "Tata Sampann")) {
+            val source = "500 g $name"
+            val item = prepare(wireRows(source, listOf(Row(name, 500, "g", "physical_total",
+                source = source, quantityText = "500")))).items.single()
+            val spin = "spin-$name"
+            fun listing(title: String, bound: String? = maker, sku: String = "sku", size: String = "500 g") =
+                candidate(name, title, size, "sku", CatalogueQuantityFields(variantName = size)).copy(
+                    catalogueBrand = bound?.let { SwiggyMcpClient.CatalogueBrandEvidence(it, spin, sku, "search_variation") })
+            fun admitted(offer: RecommendationCandidate): Boolean {
+                val assessed = assessSwiggyIntentQuantity(item, SwiggyMcpClient.Recommendations(listOf(offer)))
+                return isSwiggyCandidateAllowed(assessed, offer) &&
+                    resolveSwiggyCartQuantity(assessed, offer) == SwiggyCartQuantityResolution.Exact(1)
+            }
+            val title = "$maker - $name"
+            val valid = listing(title)
+            for (offer in listOf(listing(name, bound = null), listing("$maker $name"), valid))
+                assertTrue(offer.label, admitted(offer))
+            for (offer in listOf(listing(title, bound = null), listing(title, bound = "Different"),
+                    listing(title, sku = "sibling"), valid.copy(catalogueBrandUncertain = true),
+                    listing("$maker - - $name"), listing("$maker-$name"), listing("$maker - organic $name"),
+                    listing("$maker - snack with $name"), listing("$maker - snack without $name"),
+                    listing(title, size = "750 g"), valid.copy(catalogueIngredients = sellerTitleFixture(
+                        spin, "sku", title, "500 g", extraTitle = "$maker - $name flour")),
+                    valid.copy(catalogueIngredients = sellerTitleFixture(spin, "sku", title, "snack with $name"))))
+                assertFalse(offer.label, admitted(offer))
+        }
+    }
+
+    @Test fun sellerDisplayDividerCannotMakeAnIngredientClaimInTheMakerEvidenceForTheFood() {
+        val source = "gluten-free mints"
+        val predicate = IngredientPredicate(IngredientPredicateOperator.ABSENT, "gluten")
+        val item = prepare(wireRows(source, listOf(Row("mints", null, "unspecified", "unstated",
+            requirements = listOf(Requirement("gluten-free", "ingredient", listOf(predicate))))))).items.single()
+        val brand = SwiggyMcpClient.CatalogueBrandEvidence("Gluten Free", "spin-mints", "sku-mints", "search_variation")
+        for (title in listOf("Gluten Free Mints", "Gluten Free - Mints")) {
+            val offer = candidate("mints", title, sku = "sku-mints").copy(catalogueBrand = brand)
+            assertFalse(title, isSwiggyCandidateAllowed(item, offer))
+            // The same maker may be compact in its isolated brand field and spaced on the title.
+            assertFalse(swiggyTypedIngredientsMatch(item, offer.copy(catalogueBrand = brand.copy(name = "GlutenFree"))))
+            val independent = offer.copy(catalogueIngredients = sellerTitleFixture(offer.spinId, brand.skuId, title, detail = "without gluten"))
+            assertTrue("independent same-SKU claim: $title", isSwiggyCandidateAllowed(item, independent))
+            assertFalse(swiggyTypedIngredientsMatch(item, independent.copy(catalogueBrand = brand.copy(skuId = "another-sku"))))
+            assertFalse(swiggyTypedIngredientsMatch(item, independent.copy(catalogueBrandUncertain = true)))
+            for (fields in listOf("without gluten" to "contains gluten", "contains gluten" to "without gluten")) {
+                val conflict = independent.copy(catalogueIngredients =
+                    sellerTitleFixture(offer.spinId, brand.skuId, title, variant = fields.first, detail = fields.second))
+                assertFalse(swiggyTypedIngredientsMatch(item, conflict))
+                assertFalse(isSwiggyCandidateAllowed(item, conflict))
+            }
+        }
+    }
+
+    @Test fun anItemSizeIsNotPermissionToSumSeveralSmallerItemsIntoAPhysicalTotal() {
+        fun result(source: String, noun: String, amount: Int, unit: String, title: String, size: String,
+                   label: String?, alter: (RecommendationCandidate) -> RecommendationCandidate = { it }):
+                Pair<SwiggyCartQuantityResolution, Int?> {
+            val prep = prepare(wireRows(source, listOf(Row(noun, amount, unit, "physical_total",
+                source = source, quantityText = amount.toString()))))
+            val sku = "unit"
+            val fields = CatalogueQuantityFields(variantName = size, quantityDescription = label)
+            val pick = alter(candidate(noun, title, size, sku, fields).copy(catalogueIngredients =
+                sellerTitleFixture("spin-$noun", sku, title, size, detail = label)))
+            val checked = assessSwiggyIntentQuantity(prep.items.single(), SwiggyMcpClient.Recommendations(listOf(pick)))
+            return resolveSwiggyCartQuantity(checked, pick) to SwiggyCartReviewRequest.build(
+                listOf(checked), mapOf(0 to pick), emptySet(), prep.auditedBasket)?.requestedItems?.single()?.quantity
+        }
+        // The bare source can mean a product of that size. Two smaller vessels do not meet it.
+        for (amount in listOf(250, 500)) {
+            val noSaleSize = result("$amount g of oats", "oats", amount, "g", "Oats", "250 g", null) { pick ->
+                pick.copy(label = "Oats", variant = null, subtitle = "250 g",
+                    catalogueQuantity = pick.catalogueQuantity!!.copy(fields = CatalogueQuantityFields(subTitle = "250 g")),
+                    catalogueIngredients = sellerTitleFixture(pick.spinId, "unit", "Oats", detail = "250 g"))
+            }
+            assertTrue(noSaleSize.first is SwiggyCartQuantityResolution.Held)
+            assertNull(noSaleSize.second)
+        }
+        fun jug(amount: Int, size: String = "1 l", detail: String = "Net volume: $size") =
+            result("$amount litre porcelain jug", "porcelain jug", amount, "l", "Porcelain Jug", size, detail)
+        fun dal(change: (RecommendationCandidate) -> RecommendationCandidate = { it }) =
+            result("2 kg chana dal", "chana dal", 2, "kg", "Chana Dal", "1 kg", "Net weight: 1 kg", change)
+        // The *same* scalar can be net contents, prepared yield, dose, or strength.
+        // Repeating the variant does not create an independent statement about its role.
+        for ((name, n, unit) in listOf(Triple("soup concentrate", 500, "ml"),
+            Triple("liquid antacid", 5, "ml"), Triple("effervescent tablets", 1, "g"))) {
+            val scalar = "$n $unit"
+            val text = "$scalar of $name"
+            val kind = if (unit == "g") "weight" else "volume"
+            val wrongKind = if (unit == "g") "volume" else "weight"
+            for (detail in listOf(null, scalar, "Prepared yield: $scalar", "Net $wrongKind: $scalar")) {
+                val (resolution, requested) = result(text, name, n, unit, name, scalar, detail)
+                assertTrue("$name: bare metric $detail: $resolution", resolution is SwiggyCartQuantityResolution.Held)
+                assertNull("Ambiguous sale amount reached final request for $name", requested)
+            }
+            assertEquals("explicit same-SKU net contents: $name", 1,
+                result(text, name, n, unit, name, scalar, "Net $kind: $scalar").second)
+        }
+        val held = listOf(jug(2), jug(2, detail = "Capacity: 1 l"), jug(2, size = "500 g"),
+            result("1000 g stoneware bowl", "stoneware bowl", 1000, "g", "Stoneware Bowl", "500 g", "Net weight: 500 g"),
+            result("1000 g stoneware bowl", "stoneware bowl", 1000, "g", "Stoneware Bowl", "500 g", "Tare weight: 500 g"),
+            dal { it.copy(skuId = "stale") },
+            dal { it.copy(catalogueIngredients = sellerTitleFixture(it.spinId, "unit", "Chana Dal", "1 kg",
+                extraTitle = "Chana Dal Storage Canister")) },
+            dal { it.copy(subtitle = "Capacity: 1 kg") })
+        for ((resolution, count) in held) {
+            assertTrue("the printed number is not a sale-contents basis: $resolution", resolution is SwiggyCartQuantityResolution.Held)
+            assertNull(count)
+        }
+        assertEquals(SwiggyCartQuantityResolution.Exact(1) to 1, jug(1))
+        assertEquals(SwiggyCartQuantityResolution.Exact(2) to 2, dal())
+        assertEquals(SwiggyCartQuantityResolution.Exact(2) to 2,
+            result("2 litre apple juice", "apple juice", 2, "l", "Apple Juice", "1 l", "Net volume: 1 l"))
+
+        val halves = listOf("2 litre porcelain jug", "2 kg chana dal")
+        val basket = prepare(wireRows(halves.joinToString(" and "), listOf(
+            Row("porcelain jug", 2, "l", "physical_total", source = halves[0], quantityText = "2"),
+            Row("chana dal", 2, "kg", "physical_total", source = halves[1], quantityText = "2"))))
+        val offers = listOf(candidate("jug", "Porcelain Jug", "1 l", "vessel", CatalogueQuantityFields(variantName = "1 l")),
+            candidate("dal", "Chana Dal", "1 kg", "pulse", CatalogueQuantityFields(variantName = "1 kg")))
+        val checked = basket.items.mapIndexed { i, row -> assessSwiggyIntentQuantity(row, SwiggyMcpClient.Recommendations(listOf(offers[i]))) }
+        assertEquals(SwiggyCartQuantityResolution.Exact(2), resolveSwiggyCartQuantity(checked[1], offers[1]))
+        assertNull(SwiggyCartReviewRequest.build(checked, mapOf(0 to offers[0], 1 to offers[1]), emptySet(), basket.auditedBasket))
+    }
+
+    @Test fun aSingleAlphabeticNounSeparatorCannotRemoveOrReorderMerchandiseWords() {
+        val source = "500 ml Nandini toned-milk"
+        val row = Row("Nandini toned milk", 500, "ml", "physical_total", source = source, quantityText = "500")
+        val item = prepare(wireRows(source, listOf(row))).items.single()
+        assertEquals(source, item.rawText)
+        val proof = requireNotNull(item.auditedIntent())
+        assertEquals("Nandini toned-milk", proof.merchandise.merchantNoun)
+        val offer = candidate(row.name, "Nandini toned milk", "500 ml", "sku",
+            CatalogueQuantityFields(variantName = "500 ml"))
+        val resolved = resolveSwiggyCartQuantity(assessSwiggyIntentQuantity(item,
+            SwiggyMcpClient.Recommendations(listOf(offer))), offer)
+        assertEquals(SwiggyCartQuantityResolution.Exact(1), resolved)
+        for (bad in listOf("Nandini milk", "Nandini tonedmilk", "Nandini milk toned", "Nandini-toned milk",
+                "Nandini toned–milk", "Nandini toned--milk", "Nandini toned - milk", "Nandini toned-milk 2")) {
+            assertFalse(bad, proof.merchandise.matchesSourceName(bad))
+            assertTrue(bad, runCatching { prepare(wireRows(source, listOf(row.copy(name = bad)))) }.isFailure)
+        }
+        val diet = "500 ml unsweetened oat-milk"
+        assertTrue(runCatching { prepare(wireRows(diet, listOf(row.copy(source = diet, name = "oat milk")))) }.isFailure)
+    }
+
+    @Test fun attributedPieceSizeOwnsTheNamedOuterButNeverManufacturesItsContents() {
+        for ((text, row, seller) in listOf(
+            Triple("one 8-count pack of candles", Row("candles", 1, "pack", "retail_units", "pack",
+                quantityText = "one", packValue = 8, packUnit = "piece", packText = "8"), "Pack of 8 Pieces"),
+            Triple("two 6-piece boxes of crayons", Row("crayons", 2, "pack", "retail_units", "box",
+                quantityText = "two", packValue = 6, packUnit = "piece", packText = "6"), "Box of 6 Pieces"),
+            Triple("a 6-count bunch of robusta bananas", Row("robusta bananas", 1, "pack", "retail_units", "bunch",
+                quantityText = "a", packValue = 6, packUnit = "piece", packText = "6"), "Bunch of 6 Pieces"),
+        )) {
+            val item = prepare(wireRows(text, listOf(row))).items.single()
+            fun offer(size: String?) = candidate(row.name, row.name, variant = size, sku = "sku",
+                quantityFields = size?.let { CatalogueQuantityFields(variantName = it) })
+            fun result(c: RecommendationCandidate) = resolveSwiggyCartQuantity(
+                assessSwiggyIntentQuantity(item, SwiggyMcpClient.Recommendations(listOf(c))), c)
+            val good = offer(seller)
+            val proposal = result(good)
+            assertTrue("$text: $proposal", proposal is SwiggyCartQuantityResolution.RetailProposal)
+            assertEquals(row.quantity!!.toInt(), (proposal as SwiggyCartQuantityResolution.RetailProposal).cartUnits)
+            for (bad in listOf(offer(seller.replace(row.packText!!, "7")), good.copy(catalogueQuantity = null),
+                good.copy(skuId = "sibling"), good.copy(variant = "7 pieces"),
+                offer("${row.packText} pieces"), offer(seller.replaceBefore(" of ", "Tin")),
+                good.copy(label = "unrelated accessory"), good.copy(subtitle = "bonus 1 piece"))) {
+                assertTrue(text, result(bad) is SwiggyCartQuantityResolution.Held)
+            }
+        }
+    }
+
+    @Test fun attributedPieceRowsKeepSeparateOriginalAmountsAndCannotSaveAHeldSibling() {
+        val first = Row("crayons", 2, "pack", "retail_units", "box", source = "two 6-piece boxes of crayons",
+            quantityText = "two", packValue = 6, packUnit = "piece", packText = "6")
+        val second = Row("candles", 1, "pack", "retail_units", "pack", source = "one 8-count pack of candles",
+            quantityText = "one", packValue = 8, packUnit = "piece", packText = "8")
+        val original = first.source + " and " + second.source
+        val prepared = prepare(wireRows(original, listOf(first, second)))
+        assertEquals(listOf(first.source, second.source), prepared.items.map { it.rawText })
+        assertEquals(listOf("6", "8"), prepared.items.map { it.auditedIntent()?.packAtom?.atom })
+        for (bad in listOf(first.copy(name = "candles"), first.copy(packValue = 8, packText = "6"),
+            first.copy(auditIssues = listOf("shared_allocation")))) {
+            assertTrue(runCatching { prepare(wireRows(original, listOf(bad, second))) }.isFailure)
+        }
+    }
+
+    @Test fun attributedPiecesRetainBothLiteralSellerObligationsThroughReview() {
+        val source = "a 6-count bunch of robusta bananas"
+        val row = Row("robusta bananas", 1, "count", "retail_units", "bunch", source = source, quantityText = "a",
+            packValue = 6, packUnit = "piece", packText = "6", requirements = listOf(Requirement("bunch","seller"), Requirement("robusta","seller")))
+        val item = prepare(wireRows(source, listOf(row))).items.single()
+        val req = requireNotNull(validatedSellerPropertyRequirement(item))
+        assertEquals(listOf("bunch", "robusta"), req.requirements.map { it.text })
+        val size = "Bunch of 6 Pieces"
+        val offer = candidate("bananas", row.name, size, "sku", CatalogueQuantityFields(variantName = size))
+        fun resolve(c: RecommendationCandidate) = resolveSwiggyCartQuantity(assessSwiggyIntentQuantity(item,
+            SwiggyMcpClient.Recommendations(listOf(c))), c)
+        assertTrue(resolve(offer) is SwiggyCartQuantityResolution.Held)
+        val ingredients = """{"version":1,"source":"search_variation","spinId":"spin-bananas","skuId":"sku","fields":{"title":"robusta bananas","variantName":"Bunch of 6 Pieces"}}"""
+        val projection = """{"spinId":"spin-bananas","skuId":"sku","label":"robusta bananas","variant":"Bunch of 6 Pieces","subtitle":null,"catalogueIngredients":$ingredients}"""
+        val ids = req.properties.joinToString(prefix="[", postfix="]") { JSONObject.quote(it) }
+        val receipt = """{"policy":"seller-assessment-v3","snapshotFingerprint":"${"a".repeat(64)}","requirement":${payloadJson(req)},"candidate":$projection,"properties":$ids}"""
+        val checked = offer.copy(sellerAssessment = SwiggySellerAssessment.parse(JsonParser(receipt).parseStrict(),
+            JsonParser(projection).parseStrict() as JsonValue.Obj, req, offer))
+        assertTrue(resolve(checked) is SwiggyCartQuantityResolution.RetailProposal)
+        assertTrue(resolve(checked.copy(subtitle = "changed")) is SwiggyCartQuantityResolution.Held)
+        for (bad in listOf("6-count","count bunch","of robusta","robust")) {
+            assertTrue(bad, runCatching { prepare(wireRows(source, listOf(row.copy(requirements =
+                listOf(Requirement(bad,"seller")))))) }.isFailure)
+        }
+    }
+
+    @Test fun attributedPieceSizeRejectsSwappedCroppedOrUnownedAmountsAndNouns() {
+        val row = Row("candles", 1, "pack", "retail_units", "pack", quantityText = "one",
+            packValue = 8, packUnit = "piece", packText = "8")
+        val valid = "one 8-count pack of candles"
+        for ((text, claim) in listOf(
+            valid to row.copy(quantity = 8, quantityText = "8", packValue = 1, packText = "one"),
+            valid to row.copy(name = "matches"), valid to row.copy(role = "requested_pieces", unit = "piece"),
+            valid to row.copy(packaging = "box"), valid to row.copy(packValue = null, packText = null, packUnit = "unspecified"),
+            "one 8-9-count pack of candles" to row, "one 8-count packs of candles" to row,
+            "one 8-count pack of candles or matches" to row, "one 8-count pack of scented candles" to row,
+            "one 8-count pack of candles each" to row, "one 8-count pack of candles plus 8 more" to row,
+            "one 8-count pack of candles if available" to row.copy(source = valid),
+            "one 1-count pack of candles" to row.copy(packValue = 1, packText = "1"),
+            "one 12-count tray of regular eggs" to row.copy(name = "regular eggs", packaging = null, packValue = 12, packText = "12"),
+            "one 8-count cup of candles" to row.copy(packaging = "cup"),
+            "one 8-count spray of candles" to row.copy(packaging = "spray"),
+            "one 8-count pack of candle boxes" to row.copy(name = "candle boxes"),
+            "one 8-count pack of candles" to row.copy(quantity = null, quantityText = null, unit = "unspecified", role = "unstated"),
+            "one 8+2-count pack of candles" to row, "one 8–count pack of candles" to row,
+        )) assertTrue("$text / ${claim.name}", runCatching { prepare(wireRows(text, listOf(claim))) }.isFailure)
+    }
+
     @Test fun originalTamilAndKannadaMetricUnitsBindOneNounNotAnOrderOrPackRole() {
         for ((source, number) in listOf("250 ಗ್ರಾಂ oats" to "250", "௨௫௦ கிராம் oats" to "௨௫௦")) {
             val row = Row("oats", 250, "g", "physical_total", source = source, quantityText = number)
@@ -217,6 +752,31 @@ class GroceryIntentInterpretedReviewTest {
     }
 
     @Test
+    fun leadingMetricPartitiveProvesTotalNotPackSizeAndPreservesTheFullNoun() {
+        data class Case(val source: String, val noun: String, val amount: Int, val unit: String, val total: Quantity)
+        for ((source, noun, amount, unit, total) in listOf(
+            Case("a kilo of atta", "atta", 1, "kg", Quantity.Weight(1000)),
+            Case("250 grams of green lentils", "green lentils", 250, "g", Quantity.Weight(250)),
+            Case("a litre of plain lassi", "plain lassi", 1, "l", Quantity.Volume(1000)),
+            Case("500 ml of oat milk", "oat milk", 500, "ml", Quantity.Volume(500)),
+        )) {
+            val atom = source.substringBefore(' ')
+            val row = Row(noun, amount, unit, "physical_total", quantityText = atom)
+            val prep = prepare(wireRows(source, listOf(row)))
+            assertEquals(source, total, prep.items.single().quantity)
+            assertNull(SwiggyCartReviewRequest.build(prep.items, emptyMap(), emptySet(), prep.auditedBasket))
+            for (switched in listOf(
+                row.copy(name = "oranges"),
+                Row(noun, null, "unspecified", "unstated", packValue = amount, packUnit = unit, packText = atom),
+            )) assertThrows(source, IllegalArgumentException::class.java) { prepare(wireRows(source, listOf(switched))) }
+        }
+        val protected = "500 ml of sugar free syrup"
+        assertThrows(IllegalArgumentException::class.java) {
+            prepare(wireRows(protected, listOf(Row("syrup", 500, "ml", "physical_total", quantityText = "500"))))
+        }
+    }
+
+    @Test
     fun countedRetailCannotShopAnotherNounOrDropAnOrderedQualifierEvenWhenBothModelsAgree() {
         assertNull(dry("2 packet barley", "doodh", "Doodh"))
         assertNull(dry("2 packet plain barley", "barley", "Barley"))
@@ -251,6 +811,30 @@ class GroceryIntentInterpretedReviewTest {
             val exact = "2 200 g packets of $noun"
             assertEquals(exact, "sku-$noun", dry(exact, noun, noun, size = 200))
             assertNull(exact, dry(exact, noun, noun, size = 200, offeredSize = 250))
+        }
+    }
+
+    @Test
+    fun verifiedGreetingAndTerminalRequestComposeIndependentlyOfModelBoundaries() {
+        val first = Row("lentils", 300, "g", "physical_total", source = "300 g lentils", quantityText = "300")
+        val second = Row("barley", 2, "kg", "physical_total", source = "2 kg barley", quantityText = "2")
+        for (greeting in listOf("Bhai, ", "Didi, ")) {
+            val source = greeting + first.source + " aur " + second.source + " chahiye."
+            for (last in listOf(second, second.copy(source = second.source + " chahiye."))) {
+                val items = prepare(wireRows(source, listOf(first, last))).items
+                assertEquals(listOf(Quantity.Weight(300), Quantity.Weight(2000)), items.map { it.quantity })
+                assertEquals(listOf(first.source, last.source), items.map { it.rawText })
+            }
+            for (unsafe in listOf(
+                source.replace(greeting, greeting + "only if available, "),
+                source.replace(greeting, greeting + "nahi, "),
+                source.replace(greeting, greeting + "sirf "),
+                source.replace(" aur ", ", flour aur "),
+                source.replace(" aur ", " aur Bhai, "),
+                source.replace(" chahiye.", " nahi chahiye."),
+                source.replace(" chahiye.", " aur tea chahiye."),
+                source + " Tomorrow only.",
+            )) assertThrows(unsafe, IllegalArgumentException::class.java) { prepare(wireRows(unsafe, listOf(first, second))) }
         }
     }
 
@@ -298,6 +882,32 @@ class GroceryIntentInterpretedReviewTest {
             packText = "200", packValue = 200, packUnit = "g")
         assertEquals(Quantity.Count(2),
             prepare(wireRows("two 200g blocks of paneer", listOf(conventional))).items.single().quantity)
+    }
+
+    @Test
+    fun repeatedDisplayContainerAndSeparateFormDescribeTheSameMeasuredOrder() {
+        for ((noun, plural, form) in listOf(Triple("flour", "bags", "bag"), Triple("yogurt", "tubs", "tub"),
+            Triple("tea", "packets", "packet"), Triple("plain curd", "tubs", "tub"))) {
+            val source = "two 100 g $noun $plural"
+            val row = Row(noun, 2, "count", "retail_units", form, quantityText = "two",
+                packValue = 100, packUnit = "g", packText = "100")
+            fun item(name: String) = prepare(wireRows(source, listOf(row.copy(name = name)))).items.single()
+            val base = item(noun)
+            val repeated = item("$noun $plural")
+            assertEquals(base.query, repeated.query)
+            assertEquals(base.strictMatchPhrase, repeated.strictMatchPhrase)
+            assertEquals(base.quantity, repeated.quantity)
+            assertEquals(form, repeated.auditedIntent()!!.packaging)
+            assertEquals(noun, repeated.auditedIntent()!!.merchandise.merchantNoun)
+            assertEquals(listOf("two", "100"), repeated.auditedIntent()!!.amountAtoms().map { it.atom })
+            for (bad in listOf("$noun cartons", "$noun $plural $plural", "other $plural", "$noun $plural of syrup")) {
+                assertThrows(bad, IllegalArgumentException::class.java) { item(bad) }
+            }
+            assertThrows(IllegalArgumentException::class.java) {
+                prepare(wireRows(source, listOf(row.copy(name = "$noun $plural", packaging = "box"))))
+            }
+            if (noun == "plain curd") assertThrows(IllegalArgumentException::class.java) { item("curd tubs") }
+        }
     }
 
     @Test
@@ -903,13 +1513,81 @@ class GroceryIntentInterpretedReviewTest {
     }
 
     @Test
+    fun explicitlyNamedOrdinaryRetailUnitsResolveOnlyAsAcknowledgementBoundSaleGeometry() {
+        data class Case(val source: String, val noun: String, val count: Int, val unit: String,
+                        val direct: String, val multipack: String, val packUnits: Int)
+        for (case in listOf(
+            Case("3 bars of bathing soap", "bathing soap", 3, "bar", "1 bar", "3 bars per pack", 1),
+            Case("6 bottles of juice", "juice", 6, "bottle", "1 bottle", "3 bottles per pack", 2),
+        )) {
+            val row = Row(case.noun, case.count, "count", "retail_units", case.unit,
+                source = case.source, quantityText = case.count.toString())
+            val prep = prepare(wireRows(case.source, listOf(row)))
+            val item = prep.items.single()
+            assertEquals("source is retained", case.source, item.rawText)
+
+            fun sale(title: String = case.noun, variant: String, sku: String = "sku-good") =
+                candidate(case.noun, title, variant, sku,
+                    CatalogueQuantityFields(variantName = variant))
+            val direct = sale(variant = case.direct)
+            val multi = sale(variant = case.multipack)
+            for ((offer, cartUnits) in listOf(direct to case.count, multi to case.packUnits)) {
+                val checked = assessSwiggyIntentQuantity(item, SwiggyMcpClient.Recommendations(listOf(offer)))
+                val resolution = resolveSwiggyCartQuantity(checked, offer)
+                assertTrue("must remain an explicit proposal: $resolution", resolution is SwiggyCartQuantityResolution.RetailProposal)
+                assertEquals(cartUnits, (resolution as SwiggyCartQuantityResolution.RetailProposal).cartUnits)
+                val request = requireNotNull(SwiggyCartReviewRequest.build(listOf(checked), mapOf(0 to offer), emptySet(), prep.auditedBasket))
+                assertEquals(case.source, (request.origin as SwiggyCartReviewOrigin.Parsed).items.single().rawText)
+                assertEquals(offer.skuId to cartUnits, request.requestedItems.single().let { it.skuId to it.quantity })
+                assertEquals("proposal is still visible for acknowledgement", listOf(offer.skuId), request.quantityProposals.map { it.skuId })
+            }
+
+            val wrong = listOf(
+                "wrong noun" to sale(title = if (case.noun == "juice") "Apple Drink" else "Bathing Soap Holder", variant = case.direct),
+                "wrong container" to sale(variant = if (case.unit == "bottle") "3 pouches per pack" else "3 packets per pack"),
+                "raw contents without SKU geometry" to sale(variant = "${case.count} ${case.unit}s"),
+                "title-only sale geometry" to direct.copy(catalogueQuantity = null),
+                "ambiguous nested count and size" to sale(variant = "${case.multipack} + 250 ml"),
+                "extra title scope" to sale(title = "${case.noun} holder", variant = case.direct),
+                "ambiguous plural" to sale(variant = "${case.unit}s"),
+                "stale SKU evidence" to direct.copy(skuId = "changed-sku"),
+                "promo geometry" to sale(variant = "${case.direct} + free ${case.unit}"),
+                "wrong seller qualifier" to sale(title = "Premium ${case.noun}", variant = case.direct),
+            )
+            for ((reason, offer) in wrong) {
+                val checked = assessSwiggyIntentQuantity(item, SwiggyMcpClient.Recommendations(listOf(offer)))
+                assertTrue("$reason: ${offer.label} ${offer.variant}",
+                    resolveSwiggyCartQuantity(checked, offer) is SwiggyCartQuantityResolution.Held)
+                assertNull("$reason cannot enter cart review", SwiggyCartReviewRequest.build(
+                    listOf(checked), mapOf(0 to offer), emptySet(), prep.auditedBasket))
+            }
+
+            if (case.count == 3) {
+                val twoBar = sale(variant = "2 bars per pack")
+                val checked = assessSwiggyIntentQuantity(item, SwiggyMcpClient.Recommendations(listOf(twoBar)))
+                assertTrue("3 requested bars cannot round to two-bar packs",
+                    resolveSwiggyCartQuantity(checked, twoBar) is SwiggyCartQuantityResolution.Held)
+                assertNull(SwiggyCartReviewRequest.build(listOf(checked), mapOf(0 to twoBar), emptySet(), prep.auditedBasket))
+            }
+            val changed = item.copy(quantity = Quantity.Count(case.count + 1))
+            val changedCheck = assessSwiggyIntentQuantity(changed, SwiggyMcpClient.Recommendations(listOf(direct)))
+            assertTrue("edited quantity is not source-bound",
+                resolveSwiggyCartQuantity(changedCheck, direct) is SwiggyCartQuantityResolution.Held)
+            assertNull(SwiggyCartReviewRequest.build(listOf(changedCheck), mapOf(0 to direct), emptySet(), prep.auditedBasket))
+        }
+    }
+
+    @Test
     fun requestedPiecesConvertOnlyByExactSameSkuDivisorAndUnstatedDefaultsToOneSku() {
         val instruction = "twelve bananas"
         val preparation = prepare(wireRows(instruction, listOf(Row("bananas", 12, "piece", "requested_pieces"))))
         val bananas = preparation.items.single()
         assertEquals(IntentQuantityOrigin.INTERPRETED, bananas.intentQuantityProvenance?.origin)
-        val sixPack = candidate("bananas", "Bananas", "Banana pack", sku = "sku-bananas",
+        val sixPack = candidate("bananas", "Bananas", "6 pieces", sku = "sku-bananas",
             quantityFields = CatalogueQuantityFields(variantName = "6 pieces"))
+        val mismatched = sixPack.copy(catalogueIngredients = sellerTitleFixture(sixPack.spinId, "sku-bananas", "Bananas", "Banana pack"))
+        assertTrue(resolveSwiggyCartQuantity(assessSwiggyIntentQuantity(bananas,
+            SwiggyMcpClient.Recommendations(listOf(mismatched))), mismatched) is SwiggyCartQuantityResolution.Held)
         val checked = assessSwiggyIntentQuantity(bananas, SwiggyMcpClient.Recommendations(listOf(sixPack)))
         assertTrue(resolveSwiggyCartQuantity(checked, sixPack) is SwiggyCartQuantityResolution.Exact)
         assertEquals(2, (resolveSwiggyCartQuantity(checked, sixPack) as SwiggyCartQuantityResolution.Exact).cartUnits)
@@ -941,7 +1619,10 @@ class GroceryIntentInterpretedReviewTest {
         val recs = SwiggyMcpClient.Recommendations(listOf(offer), suggested = offer)
         val item = assessSwiggyIntentQuantity(prep.items.single(), recs)
         val usable = swiggyUsableCandidates(item, recs)
-        val msg = "${item.rawText} / ${offer.label}"
+        val proof = item.auditedIntent()
+        val msg = "${item.rawText} / ${offer.label}: resolution=${resolveSwiggyCartQuantity(item,offer)}, " +
+            "content=${swiggyCatalogueContentHold(item,offer)}, signedSize=${proof?.let { offer.auditedVariantNetContents(it)?.size }}, " +
+            "sourceIssue=${item.intentQuantityCatalogueCheck?.issue}"
         assertEquals(msg, units != null, usable.isNotEmpty())
         if (units != null) assertEquals(msg, offer, swiggyDefaultSuggestion(item, usable, recs.suggested))
         // Direct submission deliberately bypasses selection; the final boundary must agree.
@@ -958,6 +1639,148 @@ class GroceryIntentInterpretedReviewTest {
     private fun variation(title: String, variant: String) = candidate("shop",title,variant,sku="sku",
         quantityFields=CatalogueQuantityFields(variantName=variant)).copy(label="$title · $variant")
 
+    private fun editionPacks(name: String, count: Int, value: Int, unit: String,
+                             form: String = "pack", sellerProperties: List<String> = emptyList()): GroceryIntentPreparation {
+        val source = "$count ${form}s of $name $value $unit each"
+        val row = Row(name, count, "count", "retail_units", form, source = source,
+            quantityText = count.toString(), packValue = value, packUnit = unit, packText = value.toString(),
+            requirements = sellerProperties.map { Requirement(it, "seller") })
+        return prepare(wireRows(source, listOf(row)))
+    }
+
+    @Test fun splitEditionAndNetSizeReachTheSameCountedReviewAsAWholeTitle() {
+        data class Case(val edition: String, val base: String, val count: Int, val value: Int, val unit: String)
+        for ((edition, base, count, value, unit) in listOf(
+            Case("rolled", "oats", 3, 400, "g"), Case("roasted", "cumin seeds", 2, 250, "g")
+        )) {
+            val name = "$edition $base"
+            val prepared = editionPacks(name, count, value, unit)
+            for (offer in listOf(variation(name, "1 pack · $value $unit"),
+                variation(base, "$edition, pack, $value $unit"))) {
+                assertSkuReview(prepared, offer, count)
+                val request = resolveSwiggyCartQuantity(assessSwiggyIntentQuantity(prepared.items.single(),
+                    SwiggyMcpClient.Recommendations(listOf(offer))), offer)
+                assertTrue("Preview count, not inferred pieces: $request", request is SwiggyCartQuantityResolution.RetailProposal)
+                val contents = (request as SwiggyCartQuantityResolution.RetailProposal).contents as SwiggyRetailOfferContents.Proven
+                assertEquals("Net contents of each SKU, not the whole order", GroceryPackMeasure.of(value.toBigDecimal(), unit), contents.measure)
+            }
+        }
+    }
+
+    @Test fun splitEditionDoesNotTurnAMetricIntoNewGoodsContainersOrPieces() {
+        val name = "rolled oats"
+        val prep = editionPacks(name, 2, 400, "g")
+        val original = variation("oats", "rolled, pack, 400 g")
+        val quantity = requireNotNull(original.catalogueQuantity)
+        for (bad in listOf(variation("oats", "instant, pack, 400 g"),
+            variation("oats", "rolled premium, pack, 400 g"), variation("oats", "pack, 400 g"),
+            variation("oats", "pack, rolled, 400 g"), variation("oats", "rolled, 2 packs, 400 g"),
+            variation("oats", "rolled rolled, pack, 400 g"), variation("oats", "rolled, packet, 400 g"),
+            variation("oats bowl", "rolled, pack, 400 g"), variation("oats", "rolled, pack, 200 g"),
+            variation("oats", "rolled, pack, 400 ml"), variation("oats", "rolled, pack, 400 g + free scoop"),
+            original.copy(catalogueQuantity = quantity.copy(skuId = "sibling")),
+            original.copy(catalogueQuantity = quantity.copy(fields = quantity.fields.copy(packSize = "500 g"))),
+            original.copy(catalogueIngredients = sellerTitleFixture("spin-shop", "sku", "oat flour", original.variant)),
+            original.copy(catalogueIngredients = null)))
+            assertSkuReview(prep, bad, null)
+        val organic = editionPacks("organic oats", 2, 400, "g", sellerProperties = listOf("organic"))
+        assertEquals(listOf("organic"), requireNotNull(validatedSellerPropertyRequirement(organic.items.single())).requirements.map { it.text })
+        assertSkuReview(organic, variation("oats", "organic, pack, 400 g"), null)
+        val literal = editionPacks("unsweetened oats", 2, 400, "g", sellerProperties = listOf("unsweetened"))
+        val literalProof = requireNotNull(literal.items.single().auditedIntent())
+        val literalOffer = variation("oats", "unsweetened, pack, 400 g")
+        assertTrue(literalProof.predicates().isEmpty())
+        assertNull(literalOffer.auditedVariantNetContents(literalProof))
+        assertSkuReview(literal, literalOffer, null)
+        // Independently check the seller-identity boundary on a known shopping-ready dietary source.
+        val source = "one cereal no added sugar"
+        val predicate = IngredientPredicate(IngredientPredicateOperator.NO_ADDITION, "sugar")
+        val dietary = prepare(wireRows(source, listOf(Row("cereal", 1, "count", "requested_pieces",
+            requirements = listOf(Requirement("no added sugar", "ingredient", listOf(predicate)))))))
+        val dietProof = requireNotNull(dietary.items.single().auditedIntent())
+        val dietOffer = variation("cereal", "unsweetened, pack, 400 g")
+        assertEquals(setOf(predicate), dietProof.predicates().toSet())
+        assertTrue(isSwiggyCandidateAllowed(dietary.items.single(), candidate("cereal", "Cereal", sku = "control", ingredientField = "No added sugar")))
+        assertFalse(isSwiggyCandidateAllowed(dietary.items.single(), dietOffer))
+        assertSkuReview(dietary, dietOffer, null)
+        exercise("water bottle", 1, "l", variation("bottle", "water, pack, 500 ml"), null)
+        assertSkuReview(editionPacks(name, 2, 400, "g", form = "carton"), original, null)
+        val pieces = prepare(wireRows("2 pieces of $name", listOf(Row(name, 2, "piece", "requested_pieces", quantityText = "2"))))
+        assertSkuReview(pieces, original, null)
+        val noSize = prepare(wireRows("2 packs of $name", listOf(Row(name, 2, "count", "retail_units", "pack", quantityText = "2"))))
+        assertSkuReview(noSize, original, null)
+    }
+
+    @Test fun assessedSplitEditionRemainsBoundToTheUnchangedSellerSnapshot() {
+        val prep = editionPacks("sona masoori rice", 2, 1, "kg", sellerProperties = listOf("sona masoori"))
+        val req = requireNotNull(validatedSellerPropertyRequirement(prep.items.single()))
+        val offer = variation("rice", "sona masoori, pack, 1 kg")
+        assertSkuReview(prep, offer, null)
+        // This static synthetic seller response applies to the original offer only.
+        val ingredients = """{"version":1,"source":"search_variation","spinId":"spin-shop","skuId":"sku","fields":{"title":"rice","variantName":"sona masoori, pack, 1 kg"}}"""
+        val snapshot = """{"spinId":"spin-shop","skuId":"sku","label":"rice · sona masoori, pack, 1 kg","variant":"sona masoori, pack, 1 kg","subtitle":null,"catalogueIngredients":$ingredients}"""
+        val ids = req.properties.joinToString(prefix="[", postfix="]") { JSONObject.quote(it) }
+        val receipt = """{"policy":"seller-assessment-v3","snapshotFingerprint":"${"a".repeat(64)}","requirement":${payloadJson(req)},"candidate":$snapshot,"properties":$ids}"""
+        val checked = offer.copy(sellerAssessment = SwiggySellerAssessment.parse(JsonParser(receipt).parseStrict(),
+            JsonParser(snapshot).parseStrict() as JsonValue.Obj, req, offer))
+        assertSkuReview(prep, checked, 2)
+        for (stale in listOf(checked.copy(subtitle = "Plastic storage box"), checked.copy(skuId = "sibling"),
+            checked.copy(label = "rice flour · sona masoori, pack, 1 kg"), checked.copy(variant = "basmati, pack, 1 kg")))
+            assertSkuReview(prep, stale, null)
+    }
+
+    @Test fun namedOuterPerUnitSizeNeedsWholeTitleAndPositiveSameSkuQualifierReceipt() {
+        val source = "two 1 kg bags of sona masoori rice"
+        val prep = prepare(wireRows(source, listOf(Row("sona masoori rice", 2, "count", "retail_units", "bag",
+            source = source, quantityText = "two", packValue = 1, packUnit = "kg", packText = "1",
+            requirements = listOf(Requirement("sona masoori", "seller"))))))
+        val item = prep.items.single()
+        val requirement = requireNotNull(validatedSellerPropertyRequirement(item))
+        val spin = "spin-sona-rice"
+
+        fun offer(title: String = "Sona Masoori Rice", variant: String = "1 kg bag", sku: String = "sku-sona-rice"):
+            RecommendationCandidate {
+            val ingredientsJson = """{"version":1,"source":"search_variation","spinId":"$spin","skuId":"$sku","fields":{"title":${JSONObject.quote(title)},"variantName":${JSONObject.quote(variant)}}}"""
+            val evidence = requireNotNull(CatalogueIngredientEvidence.parse(
+                JsonParser(ingredientsJson).parseStrict(), spin, sku, emptySet()))
+            val candidate = RecommendationCandidate(spinId = spin, skuId = sku,
+                label = "$title · $variant", variant = variant,
+                catalogueQuantity = CatalogueQuantityEvidence(1, "search_variation", spin, sku,
+                    CatalogueQuantityFields(variantName = variant)), catalogueIngredients = evidence)
+            val projection = """{"spinId":"$spin","skuId":${JSONObject.quote(sku)},"label":${JSONObject.quote(candidate.label)},"variant":${JSONObject.quote(variant)},"subtitle":null,"catalogueIngredients":$ingredientsJson}"""
+            val receipt = """{"policy":"seller-assessment-v3","snapshotFingerprint":"${"a".repeat(64)}","requirement":${payloadJson(requirement)},"candidate":$projection,"properties":${requirement.properties.joinToString(prefix = "[", postfix = "]", transform = JSONObject::quote)}}"""
+            return candidate.copy(sellerAssessment = SwiggySellerAssessment.parse(
+                JsonParser(receipt).parseStrict(), JsonParser(projection).parseStrict() as JsonValue.Obj,
+                requirement, candidate))
+        }
+
+        val good = offer()
+        val checked = assessSwiggyIntentQuantity(item, SwiggyMcpClient.Recommendations(listOf(good)))
+        val resolution = resolveSwiggyCartQuantity(checked, good)
+        assertTrue("named outer and exact per-unit size: $resolution", resolution is SwiggyCartQuantityResolution.RetailProposal)
+        assertEquals(2, (resolution as SwiggyCartQuantityResolution.RetailProposal).cartUnits)
+        val request = requireNotNull(SwiggyCartReviewRequest.build(
+            listOf(checked), mapOf(0 to good), emptySet(), prep.auditedBasket))
+        assertEquals("sku-sona-rice", request.requestedItems.single().skuId)
+        assertEquals(2, request.requestedItems.single().quantity)
+
+        val badOffers = listOf(
+            offer().copy(sellerAssessment = null),
+            offer().copy(skuId = "changed-sku"),
+            offer(title = "Sona Masoori Rice Flour"),
+            offer(title = "Sona Masoori Rice", variant = "500 g bag"),
+            offer(title = "Sona Masoori Rice", variant = "2 kg bag"),
+            offer(title = "Sona Masoori Rice", variant = "1 kg pouch"),
+            offer(title = "Sona Masoori Rice", variant = "1 kg bag without sona masoori"),
+        )
+        for (bad in badOffers) {
+            val assessed = assessSwiggyIntentQuantity(item, SwiggyMcpClient.Recommendations(listOf(bad)))
+            assertTrue("must not qualify: ${bad.label}", resolveSwiggyCartQuantity(assessed, bad) is SwiggyCartQuantityResolution.Held)
+            assertNull("must not enter cart review: ${bad.label}", SwiggyCartReviewRequest.build(
+                listOf(assessed), mapOf(0 to bad), emptySet(), prep.auditedBasket))
+        }
+    }
+
     @Test fun projectedPlainSizeNeedsTheSameFirstOwnedFieldInBothViewsAndCannotProveAContainer() {
         fun evidence(fields: Map<String,String>, sku: String = "sku"): JsonValue {
             val json = fields.entries.joinToString(",") { (k,v) -> "${JSONObject.quote(k)}:${JSONObject.quote(v)}" }
@@ -967,6 +1790,7 @@ class GroceryIntentInterpretedReviewTest {
                   merchantTitle: String? = title): RecommendationCandidate {
             val titles = merchantTitle?.let { mapOf("displayName" to it) }.orEmpty()
             return RecommendationCandidate("spin", "$title · $descriptor", skuId="sku", variant=descriptor,
+                merchandiseEvidenceRequested=true,
                 catalogueIngredients=CatalogueIngredientEvidence.parse(evidence(titles+identity),"spin","sku",emptySet()),
                 catalogueQuantity=parseCatalogueQuantityEvidence(evidence(quantity),"spin","sku"))
         }
@@ -1128,6 +1952,28 @@ class GroceryIntentInterpretedReviewTest {
         exercise("cheese",300,"g",variation("Cheese","150 g pack"),2)
         exercise("cheese slices",300,"g",variation("Cheese Slices","150 g pack"),2)
         exercise("toned milk",750,"ml",real,null)
+    }
+
+    @Test fun sourcedPerPackMeasureAndEnclosureDescribeAnOfferNotAnInnerCount() {
+        for ((noun, outer) in listOf("rice" to "bag", "oats" to "pack", "juice" to "bottle")) {
+            val unit = if (outer == "bottle") "ml" else "g"
+            val source = "two 500 $unit ${outer}s of $noun"
+            val prep = prepare(wireRows(source, listOf(Row(noun,2,"count","retail_units",outer,
+                quantityText="two",packValue=500,packUnit=unit,packText="500"))))
+            val raw = "500 $unit $outer"
+            val good = variation(noun,raw)
+            assertSkuReview(prep,good,2)
+            val checked = assessSwiggyIntentQuantity(prep.items.single(),SwiggyMcpClient.Recommendations(listOf(good)))
+            assertTrue(resolveSwiggyCartQuantity(checked,good) is SwiggyCartQuantityResolution.RetailProposal)
+            val review = requireNotNull(SwiggyCartReviewRequest.build(listOf(checked),mapOf(0 to good),emptySet(),prep.auditedBasket))
+            assertEquals(1,review.quantityProposals.size)
+            val q = requireNotNull(good.catalogueQuantity)
+            for (bad in listOf(variation(noun,"500 $unit ${outer}s"), variation(noun,"500 $unit tub"),
+                    variation(noun,"250 $unit $outer"), variation("$noun holder",raw), good.copy(skuId="sibling"),
+                    good.copy(catalogueQuantity=q.copy(fields=q.fields.copy(quantityDescription="2 x 250 $unit"))),
+                    good.copy(variant="1 $outer · 500 $unit"), good.copy(label="different goods · $raw")))
+                assertSkuReview(prep,bad,null)
+        }
     }
 
     @Test fun metricThenContainerNeverConfirmsConflictsOrPartialSellerLegends() {
@@ -1995,6 +2841,135 @@ class GroceryIntentInterpretedReviewTest {
     }
 
     @Test
+    fun auditedRetailGenericPackNeedsExactPerUnitMetricAndSameSkuSellerReceipt() {
+        val source = "two packs of oats 100 g each"
+        val prep = prepare(wireRows(source, listOf(Row("oats", 2, "pack", "retail_units", "pack",
+            source = source, quantityText = "two", packValue = 100, packUnit = "g", packText = "100",
+            requirements = listOf(Requirement("packs", "seller"))))))
+        val item = prep.items.single()
+        val requirement = requireNotNull(validatedSellerPropertyRequirement(item))
+        val spin = "spin-oats"
+
+        // Parse a seller receipt against the exact candidate instead of attaching a hand-built
+        // assessment object. The raw quantity and ingredient projections are SKU-scoped too.
+        fun assessed(title: String = "Oats", variant: String = "pack, 100 g", sku: String = "sku-oats"):
+            RecommendationCandidate {
+            val ingredientsJson = """{"version":1,"source":"search_variation","spinId":"$spin","skuId":"$sku","fields":{"title":${JSONObject.quote(title)},"variantName":${JSONObject.quote(variant)}}}"""
+            val ingredientEvidence = requireNotNull(CatalogueIngredientEvidence.parse(
+                JsonParser(ingredientsJson).parseStrict(), spin, sku, emptySet()))
+            val candidate = RecommendationCandidate(spinId = spin, skuId = sku,
+                label = "$title · $variant", variant = variant,
+                catalogueQuantity = CatalogueQuantityEvidence(1, "search_variation", spin, sku,
+                    CatalogueQuantityFields(variantName = variant)), catalogueIngredients = ingredientEvidence)
+            val projection = """{"spinId":"$spin","skuId":${JSONObject.quote(sku)},"label":${JSONObject.quote(candidate.label)},"variant":${JSONObject.quote(variant)},"subtitle":null,"catalogueIngredients":$ingredientsJson}"""
+            val receipt = """{"policy":"seller-assessment-v3","snapshotFingerprint":"${"a".repeat(64)}","requirement":${payloadJson(requirement)},"candidate":$projection,"properties":${requirement.properties.joinToString(prefix = "[", postfix = "]", transform = JSONObject::quote)}}"""
+            return candidate.copy(sellerAssessment = SwiggySellerAssessment.parse(
+                JsonParser(receipt).parseStrict(), JsonParser(projection).parseStrict() as JsonValue.Obj,
+                requirement, candidate))
+        }
+
+        val good = assessed()
+        val goodResolution = resolveSwiggyCartQuantity(assessSwiggyIntentQuantity(item,
+            SwiggyMcpClient.Recommendations(listOf(good))), good)
+        assertTrue("exact pack / 100 g same-SKU geometry: $goodResolution",
+            goodResolution is SwiggyCartQuantityResolution.RetailProposal)
+        assertEquals(2, (goodResolution as SwiggyCartQuantityResolution.RetailProposal).cartUnits)
+        val review = requireNotNull(SwiggyCartReviewRequest.build(
+            listOf(assessSwiggyIntentQuantity(item, SwiggyMcpClient.Recommendations(listOf(good)))),
+            mapOf(0 to good), emptySet(), prep.auditedBasket))
+        assertEquals("sku-oats", review.requestedItems.single().skuId)
+        assertEquals(2, review.requestedItems.single().quantity)
+
+        val badOffers = listOf(
+            assessed(variant = "pack, 200 g"),
+            assessed(variant = "pouch, 100 g"),
+            assessed(variant = "pack, 100 g, 200 g"),
+            good.copy(skuId = "changed-sku"),
+            assessed(title = "Barley"),
+        )
+        for (bad in badOffers) {
+            val checked = assessSwiggyIntentQuantity(item, SwiggyMcpClient.Recommendations(listOf(bad)))
+            assertTrue("must hold: ${bad.label} / ${bad.skuId}",
+                resolveSwiggyCartQuantity(checked, bad) is SwiggyCartQuantityResolution.Held)
+            assertNull("must not reach review: ${bad.label} / ${bad.skuId}",
+                SwiggyCartReviewRequest.build(listOf(checked), mapOf(0 to bad), emptySet(), prep.auditedBasket))
+        }
+    }
+
+    @Test
+    fun parsedMakerV5ReceiptConfirmsOnlyNorthwindOatsForExactPackGeometry() {
+        val source = "Northwind oats two packs 100 g each"
+        val prep = prepare(wireRows(source, listOf(Row("Northwind oats", 2, "pack", "retail_units", "pack",
+            source = source, quantityText = "two", packValue = 100, packUnit = "g", packText = "100",
+            requirements = listOf(Requirement("Northwind", "seller"))))))
+        val item = prep.items.single()
+        val requirement = requireNotNull(validatedSellerPropertyRequirement(item))
+        val spin = "spin-northwind-oats"
+        val sku = "sku-northwind-oats"
+        val brand = SwiggyMcpClient.CatalogueBrandEvidence("Northwind", spin, sku, "search_variation")
+
+        fun assessed(title: String = "Oats", variant: String = "pack, 100 g", brandName: String = "Northwind",
+                     candidateSku: String = sku): RecommendationCandidate {
+            val ingredientsJson = """{"version":1,"source":"search_variation","spinId":"$spin","skuId":${JSONObject.quote(candidateSku)},"fields":{"title":${JSONObject.quote(title)},"variantName":${JSONObject.quote(variant)}}}"""
+            val ingredientEvidence = requireNotNull(CatalogueIngredientEvidence.parse(
+                JsonParser(ingredientsJson).parseStrict(), spin, candidateSku, emptySet()))
+            val candidateBrand = SwiggyMcpClient.CatalogueBrandEvidence(
+                brandName, spin, candidateSku, "search_variation")
+            val candidate = RecommendationCandidate(spinId = spin, skuId = candidateSku,
+                label = "$title · $variant", variant = variant, catalogueBrand = candidateBrand,
+                catalogueQuantity = CatalogueQuantityEvidence(1, "search_variation", spin, candidateSku,
+                    CatalogueQuantityFields(variantName = variant)), catalogueIngredients = ingredientEvidence)
+            val brandJson = """{"name":${JSONObject.quote(brandName)},"spinId":"$spin","skuId":${JSONObject.quote(candidateSku)},"source":"search_variation"}"""
+            val projection = """{"spinId":"$spin","skuId":${JSONObject.quote(candidateSku)},"label":${JSONObject.quote(candidate.label)},"variant":${JSONObject.quote(variant)},"subtitle":null,"catalogueIngredients":$ingredientsJson,"catalogueBrand":$brandJson}"""
+            val receipt = """{"policy":"seller-assessment-v5-maker","snapshotFingerprint":"${"b".repeat(64)}","requirement":${payloadJson(requirement)},"candidate":$projection,"properties":${requirement.properties.joinToString(prefix = "[", postfix = "]", transform = JSONObject::quote)}}"""
+            val parsedReceipt = SwiggySellerAssessment.parse(JsonParser(receipt).parseStrict(),
+                JsonParser(projection).parseStrict() as JsonValue.Obj, requirement, candidate)
+            return candidate.copy(sellerAssessment = parsedReceipt)
+        }
+
+        val good = assessed()
+        val checked = assessSwiggyIntentQuantity(item, SwiggyMcpClient.Recommendations(listOf(good)))
+        assertTrue("parsed V5 same-maker receipt: ${resolveSwiggyCartQuantity(checked, good)}",
+            resolveSwiggyCartQuantity(checked, good) is SwiggyCartQuantityResolution.RetailProposal)
+        val request = requireNotNull(SwiggyCartReviewRequest.build(listOf(checked), mapOf(0 to good),
+            emptySet(), prep.auditedBasket))
+        assertEquals(sku, request.requestedItems.single().skuId)
+        assertEquals(2, request.requestedItems.single().quantity)
+
+        val wrongBrand = good.copy(catalogueBrand = brand.copy(name = "Other Foods"))
+        val sibling = good.copy(skuId = "sku-sibling", catalogueBrand = brand.copy(skuId = "sku-sibling"))
+        val badOffers = listOf(
+            assessed(title = "Barley"), // Same maker, different goods; this receipt is parsed independently.
+            wrongBrand,
+            sibling,
+            assessed(variant = "pack, 200 g"),
+            assessed(variant = "pouch, 100 g"),
+            assessed(variant = "pack, 100 g, 200 g"),
+        )
+        for (bad in badOffers) {
+            val snapshot = assessSwiggyIntentQuantity(item, SwiggyMcpClient.Recommendations(listOf(bad)))
+            assertTrue("must hold: ${bad.label} / ${bad.catalogueBrand}",
+                resolveSwiggyCartQuantity(snapshot, bad) is SwiggyCartQuantityResolution.Held)
+            assertNull("must not reach review: ${bad.label} / ${bad.catalogueBrand}",
+                SwiggyCartReviewRequest.build(listOf(snapshot), mapOf(0 to bad), emptySet(), prep.auditedBasket))
+        }
+    }
+
+    @Test
+    fun northwindOatsWithoutSugarTwoPacksRemainsAnExplicitlyHeldSourceRegression() {
+        val source = "Northwind oats without sugar two packs 100 g each"
+        val row = Row("Northwind oats", 2, "pack", "retail_units", "pack", source = source,
+            quantityText = "two", packValue = 100, packUnit = "g", packText = "100",
+            requirements = listOf(Requirement("Northwind", "seller"), Requirement("without sugar", "ingredient",
+                listOf(IngredientPredicate(IngredientPredicateOperator.ABSENT, "sugar")))))
+
+        val held = assertThrows(IntentNeedsReviewException::class.java) {
+            prepare(wireRows(source, listOf(row)))
+        }
+        assertEquals(listOf(source), held.affectedSourceText)
+    }
+
+    @Test
     fun joinedMetricCannotLaunderAChangedProductAnUnboundOrConflictingSizeOrAMultipack() {
         val source = "two packets of quinoa seeds 250 g each"
         val prep = prepare(wireRows(source, listOf(Row("quinoa seeds", 2, "pack", "retail_units", "packet",
@@ -2029,6 +3004,310 @@ class GroceryIntentInterpretedReviewTest {
                 val checked = assessSwiggyIntentQuantity(prep.items.single(), offers)
                 assertTrue("same SKU's other observation vetoes both", swiggyUsableCandidates(checked, offers).isEmpty())
                 assertNull(SwiggyCartReviewRequest.build(listOf(checked), mapOf(0 to offers.candidates.single()), emptySet(), prep.auditedBasket))
+            }
+        }
+    }
+
+    @Test
+    fun sourceCountedNamedOuterWithoutSizeShowsSameSkuOfferedSizeForAcknowledgement() {
+        data class Case(val name: String, val outer: String, val units: Int, val size: String, val other: String)
+        for ((name, outer, units, size, other) in listOf(
+            Case("peanut butter", "jar", 2, "350 g", "almond butter"),
+            Case("lime juice", "bottle", 3, "600 ml", "orange juice"),
+            Case("rolled oats", "pack", 2, "400 g", "rolled barley"),
+        )) {
+            val source = "$units ${outer}s of $name"
+            val prep = prepare(wireRows(source, listOf(Row(name, units, "count", "retail_units", outer,
+                source = source, quantityText = units.toString()))))
+            fun offer(title: String = name, variant: String = "$size $outer",
+                      fields: CatalogueQuantityFields = CatalogueQuantityFields(variantName = variant)) =
+                candidate(outer, title, variant, "selected-$outer", fields)
+            val sizeOnly = offer()
+            val good = if (outer == "pack") sizeOnly else {
+                assertSkuReview(prep, sizeOnly, null)
+                offer(fields = requireNotNull(sizeOnly.catalogueQuantity).fields.copy(quantityDescription = "1 $outer"))
+            }
+            val options = SwiggyMcpClient.Recommendations(listOf(good), suggested = good)
+            val checked = assessSwiggyIntentQuantity(prep.items.single(), options)
+            assertEquals(listOf(good), swiggyUsableCandidates(checked, options))
+            val review = requireNotNull(SwiggyCartReviewRequest.build(listOf(checked), mapOf(0 to good),
+                emptySet(), prep.auditedBasket)) { "No retail acknowledgement for $source" }
+            assertEquals(good.skuId to units, review.requestedItems.single().let { it.skuId to it.quantity })
+            val ack = review.quantityProposals.single()
+            assertEquals(good.skuId to units, ack.skuId to ack.quantity)
+            assertEquals(source, ack.source)
+            assertTrue("offered measure must remain bound to the acknowledgement", size in ack.evidence.packSize)
+            val proposal = resolveSwiggyCartQuantity(checked, good) as SwiggyCartQuantityResolution.RetailProposal
+            val display = swiggyQuantityProposalReviewRow(checked, good, proposal, "Review only")
+            assertTrue("source is displayed without claiming the shopper requested the size", source in display.title && size !in display.title)
+            assertTrue("the acknowledgement explains the offered size outside of the candidate label",
+                display.detail.orEmpty().lineSequence().drop(1).any { size in it })
+
+            val evidence = requireNotNull(good.catalogueQuantity)
+            for (bad in listOf(offer(title = other), offer(title = "$name dispenser"),
+                good.copy(skuId = "substituted-$outer"), offer(variant = "$size pouch"),
+                offer(fields = evidence.fields.copy(packSize = "900 g")),
+                offer(fields = evidence.fields.copy(quantityDescription = "2 ${outer}s")))) {
+                assertSkuReview(prep, bad, null)
+            }
+        }
+    }
+
+    @Test
+    fun omittedSourceSizeCannotBecomeAnUnrequestedSellingSize() {
+        val source = "2 jars of peanut butter 500 g each"
+        val tooSmall = variation("peanut butter", "350 g jar")
+        // Correctly interpreted explicit sizes retain their old behavior.
+        val sized = editionPacks("peanut butter", 2, 500, "g", "jar")
+        assertSkuReview(sized, variation("peanut butter", "500 g jar"), 2)
+        assertSkuReview(sized, tooSmall, null)
+        // Simulate an interpretation dropping both the explicit amount and its source atom.
+        val dropped = wireRows(source, listOf(Row("peanut butter", 2, "count", "retail_units", "jar",
+            source = source, quantityText = "2")))
+        val prepared = try { prepare(dropped) } catch (_: IllegalArgumentException) { null }
+        if (prepared != null) assertSkuReview(prepared, tooSmall, null)
+    }
+
+    @Test
+    fun sellingSizeUsesTheSameCompleteSourceNameAsProductIdentity() {
+        val phrases = listOf("two 200 g packs of craft clay", "three 100 g packs of dark chocolate")
+        val source = phrases.joinToString(" and ")
+        val rows = listOf(
+            Row("craft clay", 2, "count", "retail_units", "pack", source = phrases[0], quantityText = "two",
+                packValue = 200, packUnit = "g", packText = "200"),
+            Row("dark chocolate", 3, "count", "retail_units", "pack", source = phrases[1], quantityText = "three",
+                packValue = 100, packUnit = "g", packText = "100"))
+        val prep = prepare(wireRows(source,rows))
+        fun offer(title: String, size: String, id: String) =
+            candidate(title, title, size, id, CatalogueQuantityFields(variantName = size))
+        val good = listOf(offer("craft-clay","200 g pack","alpha"), offer("dark-chocolate","100 g pack","beta"))
+        fun review(offers: List<RecommendationCandidate>): SwiggyCartReviewRequest? {
+            val assessed = offers.mapIndexed { i,c ->
+                assessSwiggyIntentQuantity(prep.items[i], SwiggyMcpClient.Recommendations(listOf(c))) }
+            return SwiggyCartReviewRequest.build(assessed, offers.indices.associateWith { offers[it] }, emptySet(), prep.auditedBasket)
+        }
+        for (bad in listOf(offer("chocolate","100 g pack","beta"), offer("dark-chocolate biscuits","100 g pack","beta"),
+            offer("milk chocolate","100 g pack","beta"), offer("dark-chocolate","200 g pack","beta"))) {
+            assertNull("No weaker identity or other selling size", review(listOf(good[0],bad)))
+        }
+        val result = requireNotNull(review(good)) { "Same products and seller pack sizes should reach full review" }
+        assertEquals(listOf("alpha" to 2,"beta" to 3), result.requestedItems.map { it.skuId to it.quantity })
+        assertEquals(listOf("alpha" to 2,"beta" to 3), result.quantityProposals.map { it.skuId to it.quantity })
+    }
+
+    @Test
+    fun sellingSizeAllowsAnEstablishedNounTranslationButNeverDropsTheEdition() {
+        val source = "two 400 g tubs of plain dahi"
+        val row = Row("plain dahi", 2, "count", "retail_units", "tub", source = source, quantityText = "two",
+            packValue = 400, packUnit = "g", packText = "400")
+        val prep = prepare(wireRows(source, listOf(row)))
+        fun check(title: String, size: String = "400 g tub"): SwiggyCartReviewRequest? {
+            val c = candidate(title, title, size, "curd-fixture", CatalogueQuantityFields(variantName = size))
+            val x = assessSwiggyIntentQuantity(prep.items.single(), SwiggyMcpClient.Recommendations(listOf(c)))
+            return SwiggyCartReviewRequest.build(listOf(x), mapOf(0 to c), emptySet(), prep.auditedBasket)
+        }
+        for (wrong in listOf("curd", "sweetened curd", "plain curd seasoning", "plain-curd-flavour"))
+            assertNull(wrong, check(wrong))
+        assertNull(check("plain curd", "200 g tub"))
+        val full = requireNotNull(check("plain curd"))
+        assertEquals(2, full.requestedItems.single().quantity)
+        assertEquals(2, full.quantityProposals.single().quantity)
+    }
+
+    @Test
+    fun plainRegionalNounDoesNotGrantAQualifiedVarietyOrSaltClaim() {
+        val source = "one 1 kg packet of namak"
+        val row = Row("namak", 1, "count", "retail_units", "packet", source = source, quantityText = "one",
+            packValue = 1, packUnit = "kg", packText = "1")
+        val prep = prepare(wireRows(source, listOf(row)))
+        fun review(title: String): SwiggyCartReviewRequest? {
+            val size = "1 kg packet"
+            val c = candidate(title, title, size, "salt-fixture", CatalogueQuantityFields(variantName = size))
+            val x = assessSwiggyIntentQuantity(prep.items.single(), SwiggyMcpClient.Recommendations(listOf(c)))
+            return SwiggyCartReviewRequest.build(listOf(x), mapOf(0 to c), emptySet(), prep.auditedBasket)
+        }
+        for (edition in listOf("Rock Salt", "Sendha Namak", "Salt Substitute", "Low Sodium Salt")) {
+            assertNull(edition,review(edition))
+        }
+        assertEquals(1,requireNotNull(review("Salt")).quantityProposals.single().quantity)
+    }
+
+    @Test
+    fun sourceProvenProductsAndExplicitSkuPacksRemainAcknowledgementBound() {
+        val papadSource = "3 200 g packs of urad papad"
+        val saltSource = "1 1 kg pack of iodised salt"
+        val claySource = "2 250 g packs of craft clay"
+        val source = listOf(papadSource, saltSource, claySource).joinToString(" and ")
+        val rows = listOf(
+            Row("urad papad", 3, "count", "retail_units", "pack", source = papadSource,
+                quantityText = "3", packValue = 200, packUnit = "g", packText = "200"),
+            Row("iodised salt", 1, "count", "retail_units", "pack", source = saltSource,
+                quantityText = "1", packValue = 1, packUnit = "kg", packText = "1", packOccurrence = 1),
+            Row("craft clay", 2, "count", "retail_units", "pack", source = claySource,
+                quantityText = "2", packValue = 250, packUnit = "g", packText = "250"),
+        )
+        val prep = prepare(wireRows(source, rows))
+        assertEquals(listOf(papadSource, saltSource, claySource), prep.items.map { it.rawText })
+        val expected = listOf(
+            Triple("urad papad", "200 g pack", 3),
+            Triple("iodised salt", "1 kg pack", 1),
+            Triple("craft clay", "250 g pack", 2),
+        )
+        val offers = expected.mapIndexed { index, (noun, variant, _) ->
+            val quantity = CatalogueQuantityFields(variantName = variant)
+            candidate(noun, noun, variant, "named-pack-$index", quantity)
+        }
+        val checked = prep.items.indices.map { index ->
+            assessSwiggyIntentQuantity(prep.items[index], SwiggyMcpClient.Recommendations(listOf(offers[index])))
+        }
+        for (index in offers.indices) {
+            val resolution = resolveSwiggyCartQuantity(checked[index], offers[index])
+            assertTrue("source-proven SKU should be proposal for ${rows[index].source}: $resolution",
+                resolution is SwiggyCartQuantityResolution.RetailProposal)
+        }
+        val review = requireNotNull(SwiggyCartReviewRequest.build(
+            checked, offers.indices.associateWith { offers[it] }, emptySet(), prep.auditedBasket,
+        ))
+        assertEquals(listOf("named-pack-0" to 3, "named-pack-1" to 1, "named-pack-2" to 2),
+            review.requestedItems.map { it.skuId to it.quantity })
+        assertEquals("all source-counted retail offers remain proposals, not net-weight Exact quantities",
+            listOf("named-pack-0" to 3, "named-pack-1" to 1, "named-pack-2" to 2),
+            review.quantityProposals.map { it.skuId to it.quantity })
+        for (index in offers.indices) {
+            val resolution = resolveSwiggyCartQuantity(checked[index], offers[index])
+            assertTrue("${rows[index].source}: $resolution", resolution is SwiggyCartQuantityResolution.RetailProposal)
+            val size = (resolution as SwiggyCartQuantityResolution.RetailProposal).contents as
+                SwiggyRetailOfferContents.SellingSizeLabel
+            assertEquals(expected[index].second, size.variant)
+            assertEquals(expected[index].second.removeSuffix(" pack"), size.display)
+            assertEquals(offers[index].catalogueQuantity, size.catalogue)
+        }
+        val directPapad = offers[0].copy(catalogueQuantity = requireNotNull(offers[0].catalogueQuantity).copy(
+            fields = requireNotNull(offers[0].catalogueQuantity).fields.copy(quantityDescription = "1 pack"),
+        ))
+        val directPapadChecked = assessSwiggyIntentQuantity(prep.items[0], SwiggyMcpClient.Recommendations(listOf(directPapad)))
+        val directPapadResolution = resolveSwiggyCartQuantity(directPapadChecked, directPapad)
+        assertTrue("literal direct-SKU 1 pack: $directPapadResolution, field=" +
+            (directPapad.requestedSellingSize(requireNotNull(directPapadChecked.auditedIntent())) != null) +
+            ", identity=" + swiggyCatalogueContentHold(directPapadChecked, directPapad),
+            directPapadResolution is SwiggyCartQuantityResolution.RetailProposal)
+        val directPapadSize = (directPapadResolution as SwiggyCartQuantityResolution.RetailProposal).contents as
+            SwiggyRetailOfferContents.SellingSizeLabel
+        assertEquals("200 g", directPapadSize.display)
+        assertEquals(directPapad.catalogueQuantity, directPapadSize.catalogue)
+        val directPapadReview = requireNotNull(SwiggyCartReviewRequest.build(
+            listOf(directPapadChecked) + checked.drop(1),
+            offers.indices.associateWith { if (it == 0) directPapad else offers[it] }, emptySet(), prep.auditedBasket,
+        ))
+        assertEquals(review.requestedItems.first().copy(displayName = swiggyCandidateLabel(directPapad)),
+            directPapadReview.requestedItems.first())
+        assertEquals(review.requestedItems.drop(1), directPapadReview.requestedItems.drop(1))
+        assertEquals("named-pack-0" to 3, directPapadReview.quantityProposals.first().let { it.skuId to it.quantity })
+        // The request holds a snapshot of the exact sellable SKU and retail count.
+        assertEquals(offers.map { it.skuId }, review.quantityProposals.map { it.skuId })
+        assertThrows(UnsupportedOperationException::class.java) {
+            @Suppress("UNCHECKED_CAST")
+            (review.requestedItems as MutableList<Any?>).clear()
+        }
+
+        fun checkedOffer(index: Int, offer: RecommendationCandidate): SwiggyCartQuantityResolution {
+            val snapshot = assessSwiggyIntentQuantity(prep.items[index], SwiggyMcpClient.Recommendations(listOf(offer)))
+            val basketItems = checked.toMutableList().also { it[index] = snapshot }
+            val basketCandidates = offers.toMutableList().also { it[index] = offer }
+            assertNull("negative offer cannot enter review: ${offer.skuId}", SwiggyCartReviewRequest.build(
+                basketItems, basketCandidates.indices.associateWith { basketCandidates[it] }, emptySet(), prep.auditedBasket,
+            ))
+            return resolveSwiggyCartQuantity(snapshot, offer)
+        }
+        for (index in offers.indices) {
+            val good = offers[index]
+            val noun = rows[index].name
+            val fields = requireNotNull(good.catalogueQuantity).fields
+            val wrongSize = if (index == 1) "2 kg pack" else "500 g pack"
+            val bad = listOf(
+                "different title" to candidate(noun, "$noun storage box", good.variant, "bad-title-$index", fields),
+                "accessory title" to candidate(noun, "$noun holder", good.variant, "bad-accessory-$index", fields),
+                "conflicting same-SKU size" to good.copy(catalogueQuantity = good.catalogueQuantity!!.copy(
+                    fields = fields.copy(packSize = wrongSize))),
+                "size evidence from another SKU" to good.copy(catalogueQuantity = good.catalogueQuantity!!.copy(skuId = "other-size-sku")),
+                "2 packs contradiction" to candidate(noun, noun, expected[index].second, "bad-multipack-$index",
+                    CatalogueQuantityFields(variantName = expected[index].second, quantityDescription = "2 packs")),
+                "wrong size" to candidate(noun, noun, wrongSize, "bad-size-$index",
+                    CatalogueQuantityFields(variantName = wrongSize, quantityDescription = "1 pack")),
+            )
+            for ((reason, offer) in bad) {
+                val outcome = checkedOffer(index, offer)
+                assertTrue("$reason for ${rows[index].source}: $outcome", outcome is SwiggyCartQuantityResolution.Held)
+            }
+            // A measured sellable SKU can still use the existing generic unit-size
+            // proposal. It must never get a receipt for an explicitly labelled outer.
+            val metric = expected[index].second.removeSuffix(" pack")
+            val noOuter = candidate(noun, noun, metric, "generic-size-$index", CatalogueQuantityFields(variantName = metric))
+            assertNull(noOuter.requestedSellingSize(requireNotNull(prep.items[index].auditedIntent())))
+        }
+
+        val glutenFree = Requirement("gluten-free", "ingredient", listOf(
+            IngredientPredicate(IngredientPredicateOperator.ABSENT, "gluten"),
+        ))
+        val dietSource = "3 200 g packs of gluten-free urad papad"
+        val dietWire = wireRows(dietSource, listOf(rows[0].copy(source = dietSource, requirements = listOf(glutenFree))))
+        val diet = GroceryIntentInterpretedReview.parse(dietWire, dietSource)
+        if (diet.holdReasons.isNotEmpty()) {
+            assertThrows(IntentNeedsReviewException::class.java) { diet.prepareForReview() }
+        } else {
+            val dietPrep = diet.prepareForReview()
+            val dietChecked = assessSwiggyIntentQuantity(dietPrep.items.single(), SwiggyMcpClient.Recommendations(listOf(offers[0])))
+            assertTrue(resolveSwiggyCartQuantity(dietChecked, offers[0]) is SwiggyCartQuantityResolution.Held)
+            assertNull(SwiggyCartReviewRequest.build(listOf(dietChecked), mapOf(0 to offers[0]), emptySet(), dietPrep.auditedBasket))
+        }
+
+        data class PhysicalCase(val text: String, val itemName: String, val title: String,
+                                val display: String, val unit: String, val amount: String)
+        for (case in listOf(
+            PhysicalCase("250 g electric kettle", "electric kettle", "Electric kettle", "250 g", "g", "250"),
+            PhysicalCase("500 ml measuring cup", "measuring cup", "Measuring cup", "500 ml", "ml", "500"),
+        )) {
+            val physical = prepare(wireRows(case.text, listOf(Row(case.itemName, case.amount.toInt(), case.unit, "physical_total",
+                source = case.text, quantityText = case.amount))))
+            val offer = variation(case.title, case.display)
+            val snapshot = assessSwiggyIntentQuantity(physical.items.single(), SwiggyMcpClient.Recommendations(listOf(offer)))
+            val resolution = resolveSwiggyCartQuantity(snapshot, offer)
+            assertFalse("physical total / vessel capacity cannot use named-retail conversion: ${case.text} / $resolution",
+                resolution is SwiggyCartQuantityResolution.RetailProposal)
+            val request = SwiggyCartReviewRequest.build(listOf(snapshot), mapOf(0 to offer), emptySet(), physical.auditedBasket)
+            assertTrue("physical total must not create retail acknowledgement", request?.quantityProposals.isNullOrEmpty())
+            val named = variation(case.title, case.display + if (case.unit == "ml") " bottle" else " pack")
+            val namedItem = assessSwiggyIntentQuantity(physical.items.single(), SwiggyMcpClient.Recommendations(listOf(named)))
+            assertNull(named.requestedSellingSize(requireNotNull(namedItem.auditedIntent())))
+            assertTrue(resolveSwiggyCartQuantity(namedItem, named) is SwiggyCartQuantityResolution.Held)
+            assertNull(SwiggyCartReviewRequest.build(listOf(namedItem), mapOf(0 to named), emptySet(), physical.auditedBasket))
+        }
+
+        for ((sourceText, noun, outer, shortTitle) in listOf(
+            listOf("2 glass jars", "glass jars", "jar", "Jar"),
+            listOf("2 ice packs", "ice packs", "pack", "Ice"),
+        )) {
+            val row = Row(noun, 2, "count", "retail_units", outer, source = sourceText, quantityText = "2")
+            val compound = prepare(wireRows(sourceText, listOf(row)))
+            val short = candidate(noun.replace(' ', '-'), shortTitle, "1 $outer", "short-compound-${noun.replace(' ', '-')}",
+                CatalogueQuantityFields(variantName = "1 $outer", quantityDescription = "1 $outer"))
+            val snapshot = assessSwiggyIntentQuantity(compound.items.single(), SwiggyMcpClient.Recommendations(listOf(short)))
+            assertTrue("source compound target cannot be shortened: $sourceText",
+                resolveSwiggyCartQuantity(snapshot, short) is SwiggyCartQuantityResolution.Held)
+            assertNull(SwiggyCartReviewRequest.build(listOf(snapshot), mapOf(0 to short), emptySet(), compound.auditedBasket))
+        }
+    }
+
+    @Test
+    fun anAcknowledgedGenericSizeCannotProveANamedBottle() {
+        // Hold identity and volume constant: otherwise a wrong noun alone would
+        // reject every negative and never exercise the container boundary.
+        for (noun in listOf("juice", "varnish")) {
+            val prep = editionPacks(noun, 2, 250, "ml", form = "bottle")
+            val confirmed = variation(noun, "250 ml bottle")
+            assertSkuReview(prep, confirmed, 2)
+            for (other in listOf(variation(noun, "250 ml"), variation(noun, "250 ml pack"))) {
+                assertSkuReview(prep, other, null)
             }
         }
     }
@@ -2429,6 +3708,104 @@ class GroceryIntentInterpretedReviewTest {
     }
 
     @Test
+    fun aLooseProductInABagDoesNotProveTheRequestedTeaBags() {
+        val source = "two 50 g green tea bags"
+        val base = candidate("green tea", "green tea", sku = "sku", quantityFields = CatalogueQuantityFields())
+        fun offer(name: String, otherTitle: String = name): RecommendationCandidate {
+            val names = CatalogueIngredientEvidence.parse(JsonParser("""{"version":1,"source":"search_variation","spinId":"${base.spinId}","skuId":"sku","fields":{"name":"$name","title":"$otherTitle"}}""").parseStrict(),
+                base.spinId, "sku", emptySet()) ?: error("Invalid test seller evidence")
+            return base.copy(label = "$name · 1 bag · 50 g", variant = "1 bag · 50 g",
+                catalogueIngredients = names, catalogueQuantity = base.catalogueQuantity!!.copy(
+                    fields = CatalogueQuantityFields(variantName = "1 bag · 50 g")))
+        }
+        val loose = offer("Green Tea")
+        for (display in listOf("green tea bags", "green tea")) {
+            val proposed = Row(display, 2, "count", "retail_units", "bag", quantityText = "two",
+                packValue = 50, packUnit = "g", packText = "50")
+            val prepared = prepare(wireRows(source, listOf(proposed)))
+            val item = prepared.items.single()
+            assertFalse(display, isSwiggyCandidateAllowed(item, loose))
+            assertFalse(display, isSwiggyCandidateAllowed(item, offer("Green Tea Bags", "Green Tea")))
+            assertTrue(display, isSwiggyCandidateAllowed(item, offer("Green Tea Bags")))
+            val right = offer("Green Tea Bags")
+            // A primary seller title may display its own typed pack field. It remains
+            // a positive merchandise claim, not permission to strip arbitrary text.
+            val packedTitle = "Green Tea Bags · 1 bag · 50 g"
+            val decorated = offer(packedTitle).copy(label = packedTitle)
+            val plainJoined = offer("Green Tea Bags 1 bag · 50 g").copy(label = "Green Tea Bags 1 bag · 50 g")
+            for (valid in listOf(decorated, plainJoined, offer(packedTitle))) {
+                assertTrue("Affirmative same-SKU title with its owned size: ${valid.label}", isSwiggyCandidateAllowed(item, valid))
+                val choice = assessSwiggyIntentQuantity(item, SwiggyMcpClient.Recommendations(listOf(valid)))
+                assertEquals(2, requireNotNull(SwiggyCartReviewRequest.build(listOf(choice), mapOf(0 to valid),
+                    emptySet(), prepared.auditedBasket)).requestedItems.single().quantity)
+            }
+            for (wrong in listOf(offer("Green Tea · 1 bag · 50 g"), offer(packedTitle, "Loose Green Tea"),
+                offer("Green Tea Bags · 1 bag · 500 g"), offer("Green Tea Bags · loose leaves"),
+                decorated.copy(label = "Loose Green Tea · 1 bag · 50 g"))) {
+                assertFalse(wrong.label, isSwiggyCandidateAllowed(item, wrong))
+            }
+            val checked = assessSwiggyIntentQuantity(item, SwiggyMcpClient.Recommendations(listOf(right)))
+            assertNull("Wrong merchandise cannot enter a direct final review",
+                SwiggyCartReviewRequest.build(listOf(checked), mapOf(0 to loose), emptySet(), prepared.auditedBasket))
+            val review = requireNotNull(SwiggyCartReviewRequest.build(listOf(checked), mapOf(0 to right),
+                emptySet(), prepared.auditedBasket))
+            assertEquals(2, review.requestedItems.single().quantity)
+            val explicit = "two 50 g bags of green tea"
+            val ordinary = prepare(wireRows(explicit, listOf(proposed.copy(name = "green tea")))).items.single()
+            assertTrue("Explicit bag of tea", isSwiggyCandidateAllowed(ordinary, loose))
+        }
+    }
+
+    @Test
+    fun rigidCompoundReadingIsAnUnselectedSizeBoundPreviewNotAnExceptionToCartIdentity() {
+        fun original(source: String, noun: String, form: String, count: Int = 1, number: String = "one") =
+            prepare(wireRows(source, listOf(Row(noun, count, "count", "retail_units", form, source = source,
+                quantityText = number, packValue = 300, packUnit = "g", packText = "300"))))
+        fun market(title: String = "Mango pickle", raw: String = "300 g jar", sku: String = "pickle") =
+            candidate("test", title, raw, sku, CatalogueQuantityFields(variantName = raw))
+                .copy(label = "$title · $raw")
+        val basket = original("one 300 g mango pickle jar", "mango pickle jar", "jar")
+        val item = basket.items.single()
+        val regular = market()
+        fun choices(vararg offers: RecommendationCandidate) = swiggyProductReadingReviewOffers(item, Recommendations(offers.toList()))
+        for (offer in listOf(regular, market(raw = "1 jar · 300 g"),
+            regular.copy(catalogueUnitPrice = SwiggyShelfUnitPrice("wrong-spin", "pickle", 9600)))) {
+            val reading = choices(offer).single()
+            assertEquals(1, reading.units)
+            assertTrue(reading.candidate === offer)
+            assertTrue(reading.belongsTo(item, offer))
+            assertFalse(reading.belongsTo(item, offer.copy(label = "new observation")))
+            assertFalse(reading.belongsTo(original(item.rawText, "mango pickle jar", "jar").items.single(), offer))
+            assertFalse(isSwiggyCandidateAllowed(item, offer))
+            val assessed = assessSwiggyIntentQuantity(item, Recommendations(listOf(offer)))
+            assertNull(SwiggyCartReviewRequest.build(listOf(assessed), mapOf(0 to offer), emptySet(), basket.auditedBasket))
+        }
+        for (wrong in listOf(market(raw = "300 g pouch"), market(raw = "200 g jar"),
+            market("Empty Mango Pickle Storage Jar"), market("Snack with Mango Pickle"), market("Spicy Mango Pickle"),
+            regular.copy(catalogueVesselRole = "vessel"), regular.copy(catalogueIngredients = null),
+            regular.copy(catalogueQuantity = null), regular.copy(skuId = "sibling"),
+            regular.copy(subtitle = "refill pouch only"), regular.copy(label = "Coffee · 300 g jar"),
+            regular.copy(cataloguePurchaseLimitInvalid = true))) {
+            assertTrue(wrong.label, choices(wrong).isEmpty())
+        }
+        assertTrue(choices(regular, regular).isEmpty())
+        assertTrue(choices(regular, market(sku = "another-pickle")).isEmpty())
+        assertTrue(swiggyProductReadingReviewOffers(item,
+            Recommendations(listOf(regular), suggested = regular.copy(variant = "3 jars"))).isEmpty())
+        val twice = original("two 300 g mango pickle jars", "mango pickle jars", "jar", 2, "two").items.single()
+        assertTrue(swiggyProductReadingReviewOffers(twice, Recommendations(listOf(regular))).isEmpty())
+        val whole = market(raw = "1 jar · 300 g")
+        assertEquals(2, swiggyProductReadingReviewOffers(twice, Recommendations(listOf(whole))).single().units)
+        val limited = whole.copy(cataloguePurchaseLimit = SwiggyMcpClient.CataloguePurchaseLimit(regular.spinId, "pickle", 1))
+        assertTrue(swiggyProductReadingReviewOffers(twice, Recommendations(listOf(limited))).isEmpty())
+        val bags = original("one 300 g green tea bag", "green tea bag", "bag").items.single()
+        assertTrue(swiggyProductReadingReviewOffers(bags, Recommendations(listOf(market("Green tea", "300 g bag")))).isEmpty())
+        val notCompound = original("one 300 g jar of mango pickle", "mango pickle", "jar").items.single()
+        assertTrue(swiggyProductReadingReviewOffers(notCompound, Recommendations(listOf(regular))).isEmpty())
+        assertTrue(swiggyProductReadingReviewOffers(item.copy(avoidPhrases = listOf("salt")), Recommendations(listOf(regular))).isEmpty())
+    }
+
+    @Test
     fun pluralMeasuredOuterNeedsOneExactSkuFormAndTheWholeSellerTitle() {
         for ((noun, forms) in listOf("tofu" to ("blocks" to "block"), "soap" to ("bars" to "bar"))) {
             val (plural, form) = forms
@@ -2569,6 +3946,75 @@ class GroceryIntentInterpretedReviewTest {
     }
 
     @Test
+    fun localEditHoldHighlightsOnlyOneAuditedRowAndReReadKeepsItsUnchangedSibling() {
+        val original = "oats; pears"
+        val rows = listOf(
+            Row("oats", null, "unspecified", "unstated", source = "oats", auditIssues = listOf("quantity")),
+            Row("pears", null, "unspecified", "unstated", source = "pears"),
+        )
+        val parsed = GroceryIntentInterpretedReview.parse(wireRows(original, rows), original)
+
+        val wholeBasketHold = assertThrows(IntentNeedsReviewException::class.java) { parsed.prepareForReview() }
+        assertEquals(listOf(original), wholeBasketHold.affectedSourceText)
+        val local = assertThrows(GroceryLocalEditHold::class.java) { parsed.prepareOrRequestEdit() }
+        assertEquals(listOf(0 until "oats".length), local.ranges)
+
+        // Simulate an actual wording repair, then parse and prepare the complete new basket.
+        val edited = "one packet of oats; pears"
+        val repaired = prepare(wireRows(edited, listOf(
+            Row("oats", 1, "pack", "retail_units", "packet", source = "one packet of oats", quantityText = "one"),
+            Row("pears", null, "unspecified", "unstated", source = "pears"),
+        )))
+        assertEquals(2, repaired.items.size)
+        assertEquals("one packet of oats", repaired.items[0].rawText)
+        assertEquals("pears", repaired.items[1].rawText)
+        assertEquals("pears", repaired.items[1].query)
+    }
+
+    @Test
+    fun localEditHintsSupportTwoIsolatedRowsButNotUnknownOrAllAffectedBaskets() {
+        val source = "oats; pears; tea"
+        val rows = listOf("oats", "pears", "tea").mapIndexed { index, name ->
+            Row(name, null, "unspecified", "unstated", source = name,
+                auditIssues = if (index == 0 || index == 2) listOf("quantity") else emptyList())
+        }
+        val twoRows = GroceryIntentInterpretedReview.parse(wireRows(source, rows), source)
+        val twoLocal = assertThrows(GroceryLocalEditHold::class.java) { twoRows.prepareOrRequestEdit() }
+        assertEquals(listOf(0 until 4, 13 until 16), twoLocal.ranges)
+
+        val unknownRows = listOf(
+            Row("oats", null, "unspecified", "unstated", source = "oats", auditIssues = listOf("unknown")),
+            Row("pears", null, "unspecified", "unstated", source = "pears"),
+        )
+        val unknown = GroceryIntentInterpretedReview.parse(wireRows("oats; pears", unknownRows), "oats; pears")
+        assertThrows(IntentNeedsReviewException::class.java) { unknown.prepareOrRequestEdit() }
+
+        val allAffected = GroceryIntentInterpretedReview.parse(wireRows("oats; pears", listOf(
+            Row("oats", null, "unspecified", "unstated", source = "oats", auditIssues = listOf("quantity")),
+            Row("pears", null, "unspecified", "unstated", source = "pears", auditIssues = listOf("quantity")),
+        )), "oats; pears")
+        assertThrows(IntentNeedsReviewException::class.java) { allAffected.prepareOrRequestEdit() }
+    }
+
+    @Test fun localEditCannotNarrowAConjoinedDietaryRequestToTheLastRow() {
+        val text = "sugar-free biscuits and juice"
+        val rows = listOf(
+            Row("biscuits", null, "unspecified", "unstated", source = "sugar-free biscuits",
+                requirements = listOf(Requirement("sugar-free", "ingredient",
+                    listOf(IngredientPredicate(IngredientPredicateOperator.ABSENT, "sugar"))))),
+            Row("juice", null, "unspecified", "unstated", source = "juice", auditIssues = listOf("quantity")))
+        val review = GroceryIntentInterpretedReview.parse(wireRows(text, rows), text)
+        assertThrows(IntentNeedsReviewException::class.java) { review.prepareOrRequestEdit() }
+    }
+
+    @Test
+    fun duplicateOrMalformedLocalEditRangesFailClosed() {
+        val source = "oats; pears"
+        assertTrue(GroceryIntentEditHints.fromRanges(source, listOf(0 until 4, 0 until 4)).isEmpty())
+        assertTrue(GroceryIntentEditHints.fromRanges(source, listOf((-1) until 4)).isEmpty())
+    }
+
+    @Test
     fun editedQueryAndQuantityCannotUseAnAuditedProvenance() {
         val original = "one milk packet"
         val prepared = GroceryIntentInterpretedReview.parse(
@@ -2619,8 +4065,157 @@ class GroceryIntentInterpretedReviewTest {
         assertFalse(isSwiggyCandidateAllowed(original, transplantedIngredient))
     }
 
+    @Test fun measuredContentsAssessmentHandlesOrdinaryNounsWithoutAnEdibleWordList() {
+        for (noun in listOf("black tea", "basmati rice", "white sugar", "laundry liquid")) {
+            val unit = if (noun == "laundry liquid") "ml" else "g"
+            val source = "500 $unit $noun"
+            val item = prepare(wireRows(source, listOf(Row(noun, 500, unit, "physical_total", quantityText = "500")))).items.single()
+            val request = requireNotNull(SwiggyQuantityRequirement.from(item))
+            val body = quantityResponse(request, noun, "250 $unit")
+            val result = SwiggyMcpClient.parseRecommendationBatch(body, expectMerchandiseEvidence = true,
+                expectedQuantities = listOf(request)).single()
+            val candidate = result.candidates.single()
+            val checked = assessSwiggyIntentQuantity(item, result)
+            assertEquals(noun, SwiggyCartQuantityResolution.Exact(2), resolveSwiggyCartQuantity(checked, candidate))
+            val receipt = requireNotNull(candidate.quantityAssessment)
+            assertNull(receipt.physicalMeasure(item.copy(rawText = "other request"), candidate))
+            assertNull(receipt.physicalMeasure(item, candidate.copy(skuId = "other-sku")))
+            assertNull(receipt.physicalMeasure(item, candidate.copy(variant = "125 $unit")))
+        }
+    }
+
+    @Test fun measurementRoleKeepsExactDivisionCapsAndTheDefaultOffWire() {
+        val source = "500 g black tea"
+        val item = prepare(wireRows(source, listOf(Row("black tea", 500, "g", "physical_total", quantityText = "500")))).items.single()
+        val req = requireNotNull(SwiggyQuantityRequirement.from(item))
+        for (size in listOf("300 g", "1 g")) {
+            val response = SwiggyMcpClient.parseRecommendationBatch(quantityResponse(req, "black tea", size),
+                expectMerchandiseEvidence = true, expectedQuantities = listOf(req)).single()
+            assertTrue(resolveSwiggyCartQuantity(assessSwiggyIntentQuantity(item,response),response.candidates.single())
+                is SwiggyCartQuantityResolution.Held)
+        }
+        val (query, phrase) = swiggyCatalogueLookup(item)
+        fun fields(enabled: Boolean) = SwiggyMcpClient.recommendationBatchFields("synthetic-home", listOf(query),
+            listOf(phrase), listOf(item.ingredientProvenance), listOf(item), quantityRolesEnabled = enabled).body
+        assertFalse(fields(false).containsKey("quantityRequirements"))
+        assertEquals(listOf(req.toPayload()), fields(true)["quantityRequirements"])
+    }
+
+    @Test fun measurementRoleReceiptCannotLoseSourceFieldOrCandidateBinding() {
+        val source = "500 g black tea"
+        val item = prepare(wireRows(source, listOf(Row("black tea", 500, "g", "physical_total", quantityText = "500")))).items.single()
+        val req = requireNotNull(SwiggyQuantityRequirement.from(item))
+        val body = quantityResponse(req, "black tea", "250 g")
+        for (bad in listOf(body.replace("\"quantityRoleVersion\":1", "\"quantityRoleVersion\":2"),
+            body.replace("\"sourceText\":\"500 g black tea\"", "\"sourceText\":\"500 g milk\""),
+            body.replace("\"field\":\"quantityDescription\"", "\"field\":\"title\""),
+            body.replace("\"value\":\"250 g\"", "\"value\":\"125 g\""),
+            body.replace("\"policy\":\"quantity-role-v1\"", "\"policy\":\"other\""))) {
+            assertThrows(IllegalArgumentException::class.java) {
+                SwiggyMcpClient.parseRecommendationBatch(bad, expectMerchandiseEvidence = true, expectedQuantities = listOf(req))
+            }
+        }
+    }
+
+    @Test fun quantityAndPropertyReceiptsCannotComeFromDifferentSnapshots() {
+        val source = "500 g black tea"
+        val item = prepare(wireRows(source, listOf(Row("black tea", 500, "g", "physical_total", quantityText = "500")))).items.single()
+        val q = requireNotNull(SwiggyQuantityRequirement.from(item))
+        // Decoder-only conjunction fixture, not evidence that a source interpreter creates this property.
+        val prop = SellerPropertyRequirement.fromPayload(JsonParser("""{"version":2,"subject":"black tea","source":{"text":"500 g black tea","start_utf16":0,"end_utf16":15},"requirements":[{"id":"r6:11","source":{"text":"black","start_utf16":6,"end_utf16":11}}]}""").parseStrict())
+        fun read(fingerprint: String) = SwiggyMcpClient.parseRecommendationBatch(
+            quantityResponse(q, "black tea", "250 g", prop, fingerprint), expectedSellerProperties = listOf(prop),
+            expectMerchandiseEvidence = true, expectedQuantities = listOf(q))
+        assertEquals(1, read("c".repeat(64)).single().candidates.size)
+        assertThrows(IllegalArgumentException::class.java) { read("d".repeat(64)) }
+    }
+
+    @Test fun quantityRoleSeparatesSingularSellingContextFromPhysicalArithmetic() {
+        for ((noun, unit, contexts) in listOf(
+            Triple("black tea", "g", listOf("1 pack", "1 bag")),
+            Triple("white sugar", "g", listOf("1 pack", "1 pouch")),
+            Triple("laundry liquid", "ml", listOf("1 pack", "1 bottle")),
+        )) {
+            val source = "500 $unit $noun"
+            val item = prepare(wireRows(source, listOf(Row(noun, 500, unit, "physical_total", quantityText = "500")))).items.single()
+            val req = requireNotNull(SwiggyQuantityRequirement.from(item))
+            for (context in contexts) {
+                val rec = SwiggyMcpClient.parseRecommendationBatch(
+                    quantityResponse(req, noun, "250 $unit", context = context),
+                    expectMerchandiseEvidence = true, expectedQuantities = listOf(req)).single()
+                val candidate = rec.candidates.single()
+                assertEquals("$noun / $context", GroceryPackMeasure.of(250.toBigDecimal(), unit),
+                    candidate.quantityAssessment?.physicalMeasure(item, candidate))
+                val checked = assessSwiggyIntentQuantity(item, rec)
+                assertEquals("$noun / $context", SwiggyCartQuantityResolution.Exact(2), resolveSwiggyCartQuantity(checked, candidate))
+            }
+        }
+    }
+
+    @Test fun invalidRequiredQuantityReceiptCannotUseLegacyContentsAsFallback() {
+        val source = "500 g chana dal"
+        val item = prepare(wireRows(source, listOf(Row("chana dal", 500, "g", "physical_total", quantityText = "500")))).items.single()
+        val req = requireNotNull(SwiggyQuantityRequirement.from(item))
+        val rec = SwiggyMcpClient.parseRecommendationBatch(
+            quantityResponse(req, "chana dal", "250 g", context = "1 pack", citeMetric = false),
+            expectMerchandiseEvidence = true, expectedQuantities = listOf(req)).single()
+        val candidate = rec.candidates.single()
+        assertNull(candidate.quantityAssessment?.physicalMeasure(item, candidate))
+        val checked = assessSwiggyIntentQuantity(item, rec)
+        assertTrue(resolveSwiggyCartQuantity(checked, candidate) is SwiggyCartQuantityResolution.Held)
+    }
+
+    @Test fun quantityRoleRetainsUncitedSizeMultiplicityAndRoleVetoes() {
+        val source = "500 g black tea"
+        val item = prepare(wireRows(source, listOf(Row("black tea", 500, "g", "physical_total", quantityText = "500")))).items.single()
+        val req = requireNotNull(SwiggyQuantityRequirement.from(item))
+        fun denied(body: String, reason: String, mustReachReceipt: Boolean = false) {
+            fun parse() = SwiggyMcpClient.parseRecommendationBatch(body,
+                expectMerchandiseEvidence = true, expectedQuantities = listOf(req)).single()
+            val rec = if (mustReachReceipt) parse() else runCatching(::parse).getOrNull() ?: return
+            if (mustReachReceipt) {
+                assertEquals(reason, 1, rec.candidates.size)
+                assertTrue(reason, rec.candidates.single().quantityAssessment != null)
+            }
+            for (candidate in rec.candidates) {
+                assertNull(reason, candidate.quantityAssessment?.physicalMeasure(item, candidate))
+                val checked = assessSwiggyIntentQuantity(item, rec)
+                assertTrue(reason, resolveSwiggyCartQuantity(checked, candidate) is SwiggyCartQuantityResolution.Held)
+            }
+        }
+        for (context in listOf("2 packs", "1 pack of 2 pieces", "1 pack plus 1 free", "2 x 250 g", "one item"))
+            denied(quantityResponse(req, "black tea", "250 g", context = context), context)
+        denied(quantityResponse(req, "black tea", "250 g", context = "1 pack", extraField = "packSize" to "500 g"), "uncited conflicting size")
+        for (role in listOf("Prepared yield: 250 g", "Adult dose: 250 g", "Capacity: 250 g",
+            "Prepared yield after dilution", "Adult dose"))
+            denied(quantityResponse(req, "black tea", "250 g", context = "1 pack", extraField = "subTitle" to role), role, true)
+        denied(quantityResponse(req, "black tea", "250 g", context = "1 pack", citeMetric = false), "no cited physical measurement")
+    }
+
+    private fun quantityResponse(req: SwiggyQuantityRequirement, title: String, size: String,
+        seller: SellerPropertyRequirement? = null, sellerFingerprint: String = "c".repeat(64),
+        context: String? = null, citeMetric: Boolean = true, extraField: Pair<String, String>? = null): String {
+        val payload = req.toPayload().entries.joinToString(prefix="{", postfix="}") { (k,v) ->
+            JSONObject.quote(k) + ":" + if (v is String) JSONObject.quote(v) else v.toString() }
+        val metricKey = if (context == null) "quantityDescription" else "variantName"
+        val rawFields = listOfNotNull(metricKey to size, context?.let { "quantityDescription" to it }, extraField)
+        val rawJson = rawFields.joinToString(",") { (k, v) -> JSONObject.quote(k) + ":" + JSONObject.quote(v) }
+        val cited = listOfNotNull(context?.let { "quantityDescription" to it }, (metricKey to size).takeIf { citeMetric })
+        val evidence = cited.joinToString(",") { (k, v) -> """{"field":${JSONObject.quote(k)},"value":${JSONObject.quote(v)}}""" }
+        val ingredients = """{"version":1,"source":"search_variation","spinId":"synthetic-spin","skuId":"synthetic-sku","fields":{"title":"$title",$rawJson}}"""
+        val mirror = """{"spinId":"synthetic-spin","skuId":"synthetic-sku","label":"$title","variant":"$size","subtitle":null,"catalogueIngredients":$ingredients}"""
+        val quantity = """{"version":1,"source":"search_variation","spinId":"synthetic-spin","skuId":"synthetic-sku","fields":{$rawJson}}"""
+        val receipt = """{"policy":"quantity-role-v1","snapshotFingerprint":"${"c".repeat(64)}","requirement":$payload,"candidate":$mirror,"fields":[$evidence]}"""
+        val sellerExtra = seller?.let { """, "sellerAssessment":{"policy":"${SwiggySellerAssessment.policyFor(it)}","snapshotFingerprint":"$sellerFingerprint","requirement":${payloadJson(it)},"candidate":$mirror,"properties":${strings(it.properties)}}""" }.orEmpty()
+        val candidate = mirror.dropLast(1) + """, "catalogueQuantity":$quantity,"quantityAssessment":$receipt$sellerExtra}"""
+        val envelopeExtra = seller?.let { """, "sellerPropertyVersion":2,"sellerAssessmentPolicy":"${SwiggySellerAssessment.policyFor(it)}"""" }.orEmpty()
+        val rowExtra = seller?.let { """, "sellerProperties":${payloadJson(it)}""" }.orEmpty()
+        return """{"quantityRoleVersion":1,"merchandiseEvidenceVersion":1$envelopeExtra,"results":[{"query":"$title","quantityRequirement":$payload$rowExtra,"candidates":[$candidate],"suggested":$candidate}]}"""
+    }
+
     private fun offer(query: String, title: String, size: String) = RecommendationCandidate(
         spinId = "synthetic-$query", label = title, skuId = "synthetic-sku-$query",
+        merchandiseEvidenceRequested = true,
         catalogueIngredients = sellerTitleFixture("synthetic-$query", "synthetic-sku-$query", title, size),
         catalogueQuantity = CatalogueQuantityEvidence(
             1, "search_variation", "synthetic-$query", "synthetic-sku-$query",
@@ -2635,6 +4230,7 @@ class GroceryIntentInterpretedReviewTest {
         val spin = "spin-$query"
         return RecommendationCandidate(
             spinId = spin, label = title, variant = variant, skuId = sku,
+            merchandiseEvidenceRequested = true,
             catalogueQuantity = quantityFields?.let { CatalogueQuantityEvidence(1, "search_variation", spin, sku, it) },
             catalogueIngredients = sellerTitleFixture(spin, sku, title, ingredientField ?: variant),
         )

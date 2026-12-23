@@ -1,9 +1,74 @@
 package com.example.beta
 
+import com.example.beta.automation.ParsedItem
+import com.example.beta.automation.Quantity
 import org.junit.Assert.*
 import org.junit.Test
 
 class NutritionMeasureEvidenceTest {
+    private val halfKiloSugar = ParsedItem("500 g white sugar","white sugar",Quantity.Weight(500))
+
+    private fun sellerSugar(label:String="White Sugar", variant:String="250 g", packSize:String=variant,
+                            subtitle:String?=null, quantitySku:String="current", withReceipts:Boolean=true):
+        SwiggyMcpClient.RecommendationCandidate {
+        val ids=""""spinId":"sugar-family","skuId":"current""""
+        val source=""""version":1,"source":"search_variation","spinId":"sugar-family""""
+        val detail=subtitle?.let { ""","subtitle":"$it"""" }.orEmpty()
+        val receipts=if(!withReceipts) "" else ""","catalogueQuantity":{$source,"skuId":"$quantitySku",
+            "fields":{"variantName":"$variant","packSize":"$packSize"}},
+            "catalogueIngredients":{$source,"skuId":"current","fields":{"displayName":"$label","variantName":"$variant"}}"""
+        val body="""{"merchandiseEvidenceVersion":1,"results":[{"query":"white sugar","candidates":[
+            {$ids,"label":"$label","variant":"$variant"$detail$receipts}]}]}"""
+        return SwiggyMcpClient.parseRecommendationBatch(body,expectMerchandiseEvidence=true).single().candidates.single()
+    }
+
+    @Test fun agreeingSaleSizeFieldsOnTheSameSugarSkuRetainTheExactDivisor() {
+        val c=sellerSugar()
+        assertTrue(c.merchandiseEvidenceRequested)
+        assertEquals(listOf("White Sugar"),c.catalogueIngredients?.titlesFor(c.spinId,c.skuId))
+        val receipt=requireNotNull(c.catalogueQuantity)
+        assertEquals(c.spinId,receipt.spinId)
+        assertEquals(c.skuId,receipt.skuId)
+        assertEquals("250 g",c.variant)
+        assertEquals("250 g",receipt.fields.variantName)
+        assertEquals("250 g",receipt.fields.packSize)
+        assertEquals(2,swiggyMeasuredPackQuantity(halfKiloSugar,c))
+    }
+
+    @Test fun aSugarDivisorAloneCannotAuthorizeTwoCartUnits() {
+        val display=sellerSugar(withReceipts=false)
+        assertNull(display.catalogueQuantity)
+        assertEquals(2,swiggyMeasuredPackQuantity(halfKiloSugar,display))
+        assertSugarHeld(display)
+        val stale=sellerSugar(quantitySku="other")
+        assertTrue(stale.catalogueQuantityInvalid)
+        assertSugarHeld(stale)
+    }
+
+    @Test fun repeatedSizesNeverEraseSplitClaimsContradictionsOrSignedAmounts() {
+        for((case,c) in listOf(
+            "split claim" to sellerSugar(label="White Sugar 250 g",variant="sugar",packSize="250 g",subtitle="per serving"),
+            "different sale sizes" to sellerSugar(packSize="200 g"),
+            "contradictory subtitle" to sellerSugar(subtitle="100 g"),
+            "nutrient not commodity" to sellerSugar(label="Protein"),
+            "intervening basis" to sellerSugar(subtitle="per 100 g"),
+            "intervening multipack" to sellerSugar(subtitle="Pack of 4"),
+            "repeated composite" to sellerSugar(variant="250 g x 4"),
+            "not a byte-identical echo" to sellerSugar(packSize="250 G"),
+            "positive-sign syntax" to sellerSugar(variant="+250 g"),
+            "negative-sign syntax" to sellerSugar(variant="-250 g"),
+        )) {
+            assertNull(case,swiggyMeasuredPackQuantity(halfKiloSugar,c))
+            assertSugarHeld(c)
+        }
+    }
+
+    private fun assertSugarHeld(c:SwiggyMcpClient.RecommendationCandidate) {
+        assertTrue(resolveSwiggyCartQuantity(halfKiloSugar,c) is SwiggyCartQuantityResolution.Held)
+        assertThrows(IllegalArgumentException::class.java) { swiggyRequestedCartQuantity(halfKiloSugar,c) }
+        assertNull(SwiggyCartReviewRequest.build(listOf(halfKiloSugar),mapOf(0 to c),emptySet()))
+    }
+
     @Test fun explicit_claim_is_not_physical_package_mass() {
         for (basis in listOf("serving", "portion", "100 g", "100 grams", "100 ml")) {
             val result = nutritionMeasureEvidence("Protein Bar 50 g · 20.0 grams protein per $basis")

@@ -7,6 +7,7 @@ import com.example.beta.automation.IntentQuantityProvenance
 import com.example.beta.automation.IntentQuantityOrigin
 import com.example.beta.automation.IntentSourceCountRole
 import java.math.BigDecimal
+import java.util.Locale
 
 /** A strictly validated, review-only response from the optional grocery-intent endpoint. */
 data class GroceryIntentResponse(
@@ -139,7 +140,12 @@ data class GroceryIntentDraft(
             val parsed = item.toParsedItem(emptySet(), compositeReceipt = composites[index])
             if (item.sourceText in grounding.unprovenIdentityScope) {
                 parsed.copy(unprovenIdentityScope = true)
-            } else parsed.withLegacySourceEvidence(instruction)
+            } else {
+                val singleton = if (rows.size == 1 && item.quantityUnit in setOf("count","piece") &&
+                    item.required.isEmpty() && item.excluded.isEmpty() && item.packValue == null &&
+                    !item.needsClarification) parsed.bindWholeSingletonCrop(instruction,item.name) else null
+                singleton ?: parsed.withLegacySourceEvidence(instruction)
+            }
         }
         // A closed list receipt can explain only the gaps it covers. It never clears a
         // previous hold, changes an amount, or retargets an existing query-bound proof.
@@ -239,7 +245,7 @@ data class GroceryIntentItem(
         val queryRequired = required.filterNot { form ->
             // Omit only the source-owned generic tag contribution, never text
             // inside a product name or a later history/preference phrase.
-            form == purchaseUnit || form in deduplicateForms &&
+            form == purchaseUnit || !legacySourceProofs && locallyNamedProperty(form) || form in deduplicateForms &&
                 Regex("(?<![\\p{L}\\p{N}\\p{M}_])${Regex.escape(form)}(?![\\p{L}\\p{N}\\p{M}_])", RegexOption.IGNORE_CASE)
                     .containsMatchIn(name)
         }
@@ -312,6 +318,20 @@ data class GroceryIntentItem(
                 )
             } ?: sourcePieces?.provenance(parsedQuantity, query),
         ).let { parsed -> if (compositeReceipt == null) parsed else parsed.withCompositeRetailReceipt(compositeReceipt) }
+    }
+
+    /** Rendering only: V2 has already grounded the row and its distinct property obligations.
+     * If a tag is the literal modifier of the SAME complete commodity in its own source, the
+     * displayed/search noun already contains it. A word inside a maker or another clause isn't proof. */
+    private fun locallyNamedProperty(tag: String): Boolean {
+        val phrase = requiredPhrase(tag)
+        if (groceryIntentWholeProperty(phrase) == null || !name.startsWith("$phrase ",ignoreCase=true)) return false
+        val noun = name.substring(phrase.length + 1).lowercase(Locale.ROOT)
+        if (!isBareGroceryIntentCommodityHead(noun) && !isLiteralProduceNoun(noun)) return false
+        val local = sourceText.substringBefore(',').trim()
+        if (!local.endsWith(name,ignoreCase=true)) return false
+        val prefix = local.dropLast(name.length)
+        return prefix.isEmpty() || prefix.last().isWhitespace() && groceryPackMeasurePattern.matches(prefix.trim())
     }
 
     companion object {

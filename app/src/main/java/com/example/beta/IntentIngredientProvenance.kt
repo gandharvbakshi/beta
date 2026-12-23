@@ -57,14 +57,35 @@ internal fun validatedIngredientPredicates(item: ParsedItem): List<IngredientPre
 
 internal fun swiggyTypedIngredientsMatch(item: ParsedItem, candidate: SwiggyMcpClient.RecommendationCandidate): Boolean {
     val predicates = validatedIngredientPredicates(item) ?: return false
+    return candidate.provesSellerExclusions(predicates)
+}
+
+internal fun literalSellerExclusion(phrase: String): IngredientPredicate? {
+    // A referenced edition needs a comparison, not an ingredient declaration about a shorter phrase.
+    if (phrase.substringAfterLast(' ') in setOf("one","ones","type","types","variant","variants")) return null
+    return IngredientPredicate.fromProtectedExclusion(phrase.replace('_', ' ')) ?: runCatching {
+        IngredientPredicate(IngredientPredicateOperator.ABSENT, phrase)
+    }.getOrNull()
+}
+
+/** Read-only retrieval hint. Never used to discharge any restriction in the final review. */
+internal fun standardRetrievalPredicates(item: ParsedItem): List<IngredientPredicate> =
+    if (item.unprovenIdentityScope || item.quantitySignal != null || item.hasAuditedIntent() ||
+        !item.avoidPhrases.containsAll(item.sourceLiteralExclusions)) emptyList()
+    else item.sourceLiteralExclusions.mapNotNull(::literalSellerExclusion).distinct()
+
+internal fun standardRestrictionWindow(items: List<ParsedItem>): List<ParsedItem>? =
+    items.takeIf { rows -> rows.any { standardRetrievalPredicates(it).isNotEmpty() || it.alternateSellerName() != null } }
+
+internal fun SwiggyMcpClient.RecommendationCandidate.provesSellerExclusions(predicates: List<IngredientPredicate>): Boolean {
     if (predicates.isEmpty()) return true
-    if (candidate.catalogueIngredientsInvalid) return false
-    val fields = candidate.catalogueIngredients?.fieldsFor(candidate.spinId, candidate.skuId) ?: return false
-    val allFields = fields + listOfNotNull(candidate.label, candidate.variant, candidate.subtitle)
+    if (catalogueIngredientsInvalid) return false
+    val fields = catalogueIngredients?.fieldsFor(spinId, skuId) ?: return false
+    val allFields = fields + listOfNotNull(label, variant, subtitle)
     if (predicates.any { it.operator == IngredientPredicateOperator.ABSENT && it.operand == "sugar" } &&
         swiggyHasSugarContradiction(allFields.joinToString(" "))) return false
     // Positive proof comes ONLY from complete original variation fields.
-    if (!swiggyIngredientPredicatesMatchFields(fields, predicates)) return false
+    if (!ingredientClaimsBelongToProduct(fields, predicates)) return false
     // Display views may veto but cannot manufacture proof through concatenation.
     return predicates.all { swiggyHasIngredientPredicate(
         allFields.joinToString(" "), it) }

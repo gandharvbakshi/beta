@@ -130,6 +130,37 @@ class SwiggyResponseRecoveryTest {
         assertFalse(rejected422.reconnectRequired)
     }
 
+    @Test fun localEditHoldOffsetsAreScopedToSuccessfulIntentParsing() {
+        fun parsed(path: String) = SwiggyMcpClient.readSwiggyHttpResponse(
+            path, response("{}".toResponseBody()),
+        ) { throw GroceryLocalEditHold(listOf(2..4, 8..9), listOf(11..16)) } as SwiggyMcpResult.Failure
+
+        val intent = parsed("/swiggy/intent")
+        assertTrue(intent.intentNeedsReview)
+        assertEquals(listOf(2 until 5, 8 until 10), intent.intentEditRanges)
+        assertEquals(listOf(11..16), intent.intentReadBackRanges)
+
+        val batch = parsed("/swiggy/recommendations/batch")
+        assertFalse(batch.intentNeedsReview)
+        assertTrue(batch.intentEditRanges.isEmpty())
+        assertTrue(batch.intentReadBackRanges.isEmpty())
+    }
+
+    @Test fun interpreted422DoesNotTrustUnnegotiatedRemoteEditHints() {
+        val original = "oats; pears"
+        val hash = java.security.MessageDigest.getInstance("SHA-256").digest(original.toByteArray())
+            .joinToString("") { "%02x".format(it) }
+        val body = """{"detail":{"accepted":false,"reason":"intent_needs_review","editHint":{"version":1,"instructionSha256":"$hash","ranges":[{"startUtf16":0,"endUtf16":4}]}}}"""
+        assertEquals(1, GroceryIntentEditHints.fromRejection(original, body).size) // valid V1 hint, unsolicited here
+        val rejected = SwiggyMcpClient.readSwiggyHttpResponse(
+            "/swiggy/intent", response(body.toResponseBody(), 422),
+        ) { error("An error response must not be parsed as success") } as SwiggyMcpResult.Failure
+
+        assertTrue(rejected.intentNeedsReview)
+        assertTrue(rejected.intentEditRanges.isEmpty())
+        assertTrue(rejected.intentReadBackRanges.isEmpty())
+    }
+
     @Test fun gatewayErrorOnApplyIsUncertainAndNeverMarkedRetryable() {
         for (code in listOf(500, 502, 503, 504)) {
             var parses = 0

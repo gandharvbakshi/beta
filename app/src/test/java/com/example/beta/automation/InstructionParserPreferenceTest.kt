@@ -251,8 +251,11 @@ class InstructionParserPreferenceTest {
         assertParsedAvoids(
             "order apple without the sour ones",
             "apple",
-            listOf("sour")
+            listOf("sour ones")
         )
+        // A referenced edition stays attached, but is not a request for absence of an ingredient called "sour".
+        assertTrue(com.example.beta.standardRetrievalPredicates(
+            InstructionParser.parse("order apple without the sour ones").single()).isEmpty())
         assertParsedAvoids(
             "order makhana without peri peri",
             "makhana",

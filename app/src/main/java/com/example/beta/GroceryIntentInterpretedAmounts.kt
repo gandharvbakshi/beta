@@ -5,10 +5,34 @@ import com.example.beta.automation.ProductLexicon
 import java.math.BigDecimal
 import java.util.Locale
 
+private val alphabeticMerchandise = Regex("[A-Za-z]+(?:[ -][A-Za-z]+)*")
+
+/** A display name may echo its independently proved outer. Never strip a word
+ * just because it looks like packaging: the complete remaining noun must agree. */
+private fun withoutRepeatedOuter(name: String, form: String?, matches: (String) -> Boolean): String? {
+    if (form == null) return null
+    val last = retailCountContainerPattern.findAll(name).lastOrNull() ?: return null
+    if (last.range.last != name.lastIndex || last.range.first < 2 || name[last.range.first - 1] != ' ' ||
+        groceryIntentRetailContainerKey(last.value) != form) return null
+    return name.substring(0, last.range.first - 1).takeIf(matches)
+}
+
+/** The interpreted arm may compare a single lexical hyphen with a single space.
+ * Never rewrite the quoted source, translate other tokens, or normalize numbers/operators. */
+private fun sameInterpretedMerchandise(left: String, right: String): Boolean =
+    ProductLexicon.sameQualifiedNoun(left, right) ||
+        left.length == right.length && left.length <= 200 && left.count { it == '-' } + right.count { it == '-' } == 1 &&
+        alphabeticMerchandise.matches(left) && alphabeticMerchandise.matches(right) &&
+        left.replace('-', ' ').equals(right.replace('-', ' '), ignoreCase = true)
+
 /** Purchase-subject authority for this original row. There is no constructor from a model name or verdict. */
 internal class SourceMerchandise private constructor(val merchantNoun: String, private val originalRow: String,
-    private val properties: List<SourceMerchandiseProperty>) {
-    fun matchesSourceName(value: String): Boolean = ProductLexicon.sameQualifiedNoun(merchantNoun, value)
+    private val properties: List<SourceMerchandiseProperty>, val pieceContents: SourceRetailCountReceipt? = null,
+    val compoundOuterSpelling: String? = null) {
+    fun matchesSourceName(value: String): Boolean = sameInterpretedMerchandise(merchantNoun, value)
+    fun matchesCompoundTitle(title: String) = withoutRepeatedOuter(title, compoundOuterSpelling?.let(::groceryIntentRetailContainerKey), ::matchesSourceName) != null
+    fun searchName(display: String, form: String?): String = if (matchesSourceName(display)) display
+        else withoutRepeatedOuter(display, form, ::matchesSourceName) ?: display
     internal fun belongsTo(source: String, ingredients: List<IngredientPredicate>, seller: SellerPropertyRequirement?) =
         source == originalRow && properties.all { it.enforced(ingredients, seller) }
     override fun toString() = "SourceMerchandise(<redacted>)"
@@ -30,9 +54,37 @@ internal class SourceMerchandise private constructor(val merchantNoun: String, p
                     bound.copy(value = item.value) != item) return null
             }
             val body = primary.text.substring(0, bodyEnd)
+            inventory.attributedPieces?.let { shape ->
+                val noun = shape.source.substring(shape.identity)
+                if (bodyEnd != primary.text.length || !groceryIntentSourceClauseContextProven(instruction, primary.text, bodyEnd) ||
+                    role != "retail_units" || form != shape.packaging || quantity?.unit !in setOf("count", "pack") ||
+                    quantity?.copy(unit = "count") != shape.count || size != shape.size ||
+                    !ScopedInterpretedCardinal.completeNounMatches(noun, name)) return null
+                // These words stay in the source receipt AND in the seller's original obligations.
+                // Neither the matching name nor the verified pack size discharges a seller check.
+                val retained = declaredPropertySources.map { quote ->
+                    SourceMerchandiseProperty.fromAttributedSeller(primary, quote, seller, shape) ?: return null
+                }
+                return SourceMerchandise(noun, primary.text, retained, shape)
+            }
             var literal: String? = null
             val remember: (String) -> Unit = { literal = it }
-            fun bind(noun: String) = SourceMerchandise(noun, primary.text, properties.toList())
+            fun bind(noun: String): SourceMerchandise {
+                // In "<count> <size> <noun> <container>", the final container can
+                // name the merchandise itself. A shipping-unit field cannot tell
+                // the two readings apart. Preserve that obligation from the SOURCE
+                // even if both models returned only the shorter noun.
+                val tail = if (role == "retail_units" && quantity != null && size != null &&
+                    quantity.endUtf16 < size.startUtf16 && size.unit in setOf("g","kg","ml","l"))
+                    GroceryIntentPhysicalUnitMatcher.after(body, size.endUtf16, size.unit)?.let {
+                        body.substring(it.end).trim(' ', '\t', '.', '!', '?')
+                    } else null
+                val outer = tail?.let { text -> retailCountContainerPattern.findAll(text).lastOrNull()?.value }
+                val compound = outer?.takeIf { withoutRepeatedOuter(requireNotNull(tail), groceryIntentRetailContainerKey(it)) { core ->
+                    sameInterpretedMerchandise(noun, core)
+                } != null }
+                return SourceMerchandise(noun, primary.text, properties.toList(), compoundOuterSpelling = compound)
+            }
             if (size != null && ScopedInterpretedCardinal.native(size.atom)) return null
             if (quantity != null && ScopedInterpretedCardinal.native(quantity.atom))
                 return if (ScopedInterpretedCardinal.roleProven(body, name, role, form, quantity, size, remember, seller))
@@ -50,7 +102,7 @@ internal class SourceMerchandise private constructor(val merchantNoun: String, p
             if (piece != null && role == "requested_pieces" && size == null &&
                 quantity?.startUtf16 == piece.amount.startUtf16 && quantity.endUtf16 == piece.amount.endUtf16) {
                 val noun = body.substring(piece.identity)
-                if (ProductLexicon.sameQualifiedNoun(noun, name)) return bind(noun)
+                if (sameInterpretedMerchandise(noun, name)) return bind(noun)
             }
             // Remaining standard shapes: only source-bound amounts and independently enforced properties
             // may border a complete noun. An unexplained word is never a removable shopping stopword.
@@ -61,6 +113,9 @@ internal class SourceMerchandise private constructor(val merchantNoun: String, p
                 val end = if (item.unit in setOf("g", "kg", "ml", "l"))
                     GroceryIntentPhysicalUnitMatcher.after(body, item.endUtf16, item.unit)?.end ?: return null
                     else item.endUtf16
+                // A leading metric "of <noun>" gives a total, not the size of one catalogue pack.
+                if (marker == "#" && quantity == null && item.unit in setOf("g", "kg", "ml", "l") &&
+                    body.take(item.startUtf16).isBlank() && metricPartitive.matchesAt(body, end)) return null
                 edits += (item.startUtf16 until end) to marker
             }
             fun candidate(ranges: List<Pair<IntRange, String>>): SourceMerchandise? {
@@ -79,7 +134,7 @@ internal class SourceMerchandise private constructor(val merchantNoun: String, p
                         ?: genericGenitivePack.matchEntire(slots)?.groupValues?.get(1)?.takeIf { form == null || form == "pack" }
                 } else null
                 val noun = measuredRetail ?: merchandiseCore.matchEntire(slots)?.groups?.get("noun")?.value ?: return null
-                return if (ProductLexicon.sameQualifiedNoun(noun, name)) bind(noun) else null
+                return if (sameInterpretedMerchandise(noun, name)) bind(noun) else null
             }
             fun complete(extra: List<Pair<IntRange, String>>) = candidate(edits + extra) ?:
                 obligations.takeIf { it.isNotEmpty() }?.let { owned -> candidate(edits + extra + owned.map { it to " " }) }
@@ -100,6 +155,7 @@ internal class SourceMerchandise private constructor(val merchantNoun: String, p
             return null
         }
         // @ and # are positions, never free text. No general article/connector removal.
+        private val metricPartitive = Regex("""[ \t]+of[ \t]+""", RegexOption.IGNORE_CASE)
         private val merchandiseCore = Regex("""(?:(?:@(?: #)?|#) (?:of )?|@, (?:please|you know), )?(?<noun>[\p{L}\p{M}\p{N}]+(?:[ '’-][\p{L}\p{M}\p{N}]+)*?)(?: (?:@|#)| in # packs?)?""", RegexOption.IGNORE_CASE)
         private const val literalNoun = """[\p{L}\p{M}]+(?:[ '’-][\p{L}\p{M}]+)*"""
         private val packedMetric = Regex("""# (?<noun>$literalNoun) packed in @ (?<form>[a-z]+)""", RegexOption.IGNORE_CASE)
@@ -132,7 +188,7 @@ internal fun sourceCountedRetailSubject(body: String, subject: String, role: Str
     val first = forms.first()
     val last = forms.last()
     fun matchesNoun(text: String, claimed: String) = (groceryIntentRetailNominalValid(text) && !sourceNominalHasRelation(text) &&
-        ProductLexicon.sameQualifiedNoun(text, claimed)).also { if (it) onSourceNoun(text) }
+        sameInterpretedMerchandise(text, claimed)).also { if (it) onSourceNoun(text) }
     fun wholeNoun(text: String) = matchesNoun(text, subject)
     if (size != null) {
         if (size.unit !in setOf("g", "kg", "ml", "l") || count.endUtf16 >= size.startUtf16 ||
@@ -235,8 +291,8 @@ internal fun sourceDistributiveSize(source: String, subject: String, auditedOute
     val generic = form.lowercase(Locale.ROOT) in groceryIntentGenericContainerWords
     if (!generic && (outer == null || outer != auditedOuter)) return null
     if (generic && auditedOuter != null && !isHouseholdContainerOffer(auditedOuter)) return null
-    if (!ProductLexicon.sameQualifiedNoun(noun, subject) && (outer == null || !subject.endsWith(" $outer", true) ||
-            !ProductLexicon.sameQualifiedNoun(noun, subject.dropLast(outer.length + 1)))) return null
+    if (!sameInterpretedMerchandise(noun, subject) && (outer == null || !subject.endsWith(" $outer", true) ||
+            !sameInterpretedMerchandise(noun, subject.dropLast(outer.length + 1)))) return null
     return SourceDistributiveSize(marker.range, markerNumber, right.last + 1, generic, noun)
 }
 
@@ -276,7 +332,14 @@ internal fun terminalNamedRetailSizeRole(instruction: String, primary: GroceryIn
         val outer = forms.first()
         if (physical.end > outer.range.first || !horizontalGap.matches(source.substring(count.endUtf16, size.startUtf16))) return false
         val between = source.substring(physical.end, outer.range.first)
-        return if (horizontalGap.matches(between) || ScopedInterpretedCardinal.completeNounMatches(between.trim(' ', '\t'), subject)) null else false
+        val nominal = between.trim(' ', '\t')
+        if (horizontalGap.matches(between) || ScopedInterpretedCardinal.completeNounMatches(nominal, subject)) return null
+        // Same complete product and independently named final outer; only the
+        // model's display spelling differs. This is not a trailing "each" proof.
+        val terminal = forms.size == 1 && source.substring(outer.range.last + 1).trim(' ', '\t', '.', '!', '?').isEmpty()
+        return if (terminal && role == "retail_units" && count.unit != "piece" &&
+            packaging == groceryIntentRetailContainerKey(outer.value) &&
+            withoutRepeatedOuter(subject, packaging) { ScopedInterpretedCardinal.completeNounMatches(nominal, it) } != null) null else false
     }
     // Do not change singular legacy constructions like "1 bottle 1 litre milk".
     if (!plural && !headWithSeparator.endsWith(',')) return null
@@ -321,6 +384,7 @@ private val terminalContentsOf = Regex("[ \\t]+of[ \\t]+([^,]+?)[ \\t]*", RegexO
  * Legacy quantity and sourceQuotedLocalAmount callers remain unchanged.
  */
 internal class GroceryIntentInterpretedAmounts(private val source: String) {
+    internal val attributedPieces: SourceRetailCountReceipt?
     private data class Atom(val start: Int, val end: Int, val text: String, val value: BigDecimal, val unit: String)
     private val physical = setOf("g", "kg", "ml", "l")
     private val atoms: List<Atom>
@@ -352,9 +416,17 @@ internal class GroceryIntentInterpretedAmounts(private val source: String) {
         } }
         val identities = ProductLexicon.numericProductIdentities(source).map { it.amountRange }
         atoms = maximal
+        attributedPieces = if (maximal.size == 2 && '-' in source && maximal.all { it.unit == "count" }) {
+            val (outer, inner) = maximal.sortedBy { it.start }
+            fun Atom.local(unit: String) = IntentLocalAmount(source, start, end, text, value, unit)
+            sourceAttributedPieceReceipt(source, outer.local("count"), inner.local("piece"))
+        } else null
         eligible = maximal.filter { atom ->
             val preceding = maximal.singleOrNull { it.end < atom.start && source.substring(it.end, atom.start).isBlank() }
-            val separateCount = preceding?.let { wordCountBeforeMeasure(it, atom) } == true
+            val separateCount = preceding?.let { wordCountBeforeMeasure(it, atom) ||
+                attributedPieces?.let { shape -> shape.count.startUtf16 == it.start && shape.count.endUtf16 == it.end &&
+                    shape.size?.startUtf16 == atom.start && shape.size.endUtf16 == atom.end } == true
+            } == true
             // Eligibility validates this code-enumerated occurrence. Ownership
             // is the single value+dimension match in bind(), not literal-text
             // uniqueness: "1 bottle 1 litre" has two different dimensions.
@@ -409,7 +481,7 @@ internal class GroceryIntentInterpretedAmounts(private val source: String) {
             }
         }
         var full = plain.substring(nominal).trim(' ', '\t')
-        if (!ProductLexicon.sameQualifiedNoun(full, name) && obligations.isNotEmpty()) {
+        if (!sameInterpretedMerchandise(full, name) && obligations.isNotEmpty()) {
             // Only a separately enforced, exact property span is owned outside the search noun.
             val sourceWords = plain.substring(nominal).toCharArray()
             for (span in obligations) {
@@ -679,6 +751,6 @@ internal object ScopedInterpretedCardinal {
         val parts = tokens.findAll(nominal.lowercase(Locale.ROOT)).map { it.value }.toSet()
         return groceryIntentRetailNominalValid(nominal) && parts.none { it in unsafeNominal || it in GROUP_NUMERIC_WORDS || it in words } &&
             !sourceHasGenericContainer(nominal) && !retailCountContainerPattern.containsMatchIn(nominal) &&
-            ProductLexicon.sameQualifiedNoun(nominal, subject)
+            sameInterpretedMerchandise(nominal, subject)
     }
 }

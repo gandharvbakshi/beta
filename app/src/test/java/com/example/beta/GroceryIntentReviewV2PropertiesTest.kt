@@ -45,8 +45,15 @@ class GroceryIntentReviewV2PropertiesTest {
             assertTrue(item.query.contains("fresh"))
             assertEquals(listOf(clause), prepared.sharedGroupNotes)
             assertTrue(prepared.unresolvedText.isEmpty() && prepared.excludedText.isEmpty())
-            assertTrue(isSwiggyCandidateAllowed(item,
+            assertFalse(isSwiggyCandidateAllowed(item,
                 SwiggyMcpClient.RecommendationCandidate(spinId = "alias-plain", label = "Spinach")))
+            val fresh = formSeller("alias-current","Orchard Fresh Spinach",maker="Orchard")
+            assertTrue("content=${swiggyCatalogueContentHold(item,fresh)} form=${item.sellingFormContrast?.let { fresh.catalogueIngredients?.showsSellingForm(it,fresh) }}",
+                isSwiggyCandidateAllowed(item,fresh))
+            assertFalse(isSwiggyCandidateAllowed(item,fresh.copy(skuId="other-sku")))
+            assertFalse(isSwiggyCandidateAllowed(item,fresh.copy(subtitle="previously frozen")))
+            assertFalse(isSwiggyCandidateAllowed(item,fresh.copy(merchandiseEvidenceRequested=false)))
+            assertFalse(fresh.provesBareProduce(ProduceLiteral("spinach",setOf("fresh","organic")),edition=item.sellingFormContrast))
             assertFalse(isSwiggyCandidateAllowed(item,
                 SwiggyMcpClient.RecommendationCandidate(spinId = "alias-frozen", label = "Frozen Spinach")))
         }
@@ -138,8 +145,9 @@ class GroceryIntentReviewV2PropertiesTest {
         assertEquals("$clause.", draft.readyRows.single().evidence.supporting.single().quote.text)
         assertEquals(listOf(clause), prepared.sharedGroupNotes)
         assertTrue(prepared.unresolvedText.isEmpty() && prepared.excludedText.isEmpty())
-        assertTrue(isSwiggyCandidateAllowed(item,
+        assertFalse(isSwiggyCandidateAllowed(item,
             SwiggyMcpClient.RecommendationCandidate(spinId = "frozen-reverse", label = "Frozen Spinach")))
+        assertTrue(isSwiggyCandidateAllowed(item,formSeller("reverse-current","Spinach","Frozen")))
         assertFalse(isSwiggyCandidateAllowed(item,
             SwiggyMcpClient.RecommendationCandidate(spinId = "fresh-reverse", label = "Fresh Spinach")))
     }
@@ -207,8 +215,11 @@ class GroceryIntentReviewV2PropertiesTest {
                 assertEquals(listOf(clause), prepared.sharedGroupNotes)
                 assertTrue(prepared.unresolvedText.isEmpty() && prepared.excludedText.isEmpty())
                 assertEquals(support, draft.readyRows.single().evidence.supporting.single().quote.text)
-                assertTrue(isSwiggyCandidateAllowed(item,
+                assertFalse(isSwiggyCandidateAllowed(item,
                     SwiggyMcpClient.RecommendationCandidate(spinId = "plain", label = "Spinach")))
+                val fresh = formSeller("current","Spinach","Fresh")
+                assertTrue("content=${swiggyCatalogueContentHold(item,fresh)} form=${item.sellingFormContrast?.let { fresh.catalogueIngredients?.showsSellingForm(it,fresh) }}",
+                    isSwiggyCandidateAllowed(item,fresh))
                 assertFalse(isSwiggyCandidateAllowed(item,
                     SwiggyMcpClient.RecommendationCandidate(spinId = "frozen", label = "Frozen Spinach")))
             }

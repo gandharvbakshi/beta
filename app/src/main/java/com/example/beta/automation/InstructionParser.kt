@@ -5,17 +5,26 @@ import com.example.beta.sourceHasUnresolvedContentsBoundary
 import com.example.beta.withDeterministicSourceEvidence
 import com.example.beta.sourcePacketCountSyntax
 import com.example.beta.sourceNamedRetailCountReceipt
+import com.example.beta.standardRetailSlots
+import com.example.beta.hasRepresentableSize
 import com.example.beta.sourceCompositeRetailReceipt
 import com.example.beta.sourceArticleMeasure
+import com.example.beta.standardSingletonProduce
 import com.example.beta.literalQuery
 import com.example.beta.groceryIntentParserClauseScopeProven
 import com.example.beta.groceryIntentSourceClauseContextProven
 import com.example.beta.GROCERY_FIRST_PERSON_REQUEST
+import com.example.beta.groceryLeadingShoppingCommand
 import com.example.beta.groceryIntentMeasuredMetadata
 import com.example.beta.groceryPackMeasures
+import com.example.beta.groceryAmountWithoutProduct
+import com.example.beta.hasNonCartSpatialMeasure
 import com.example.beta.sourceRetailIdentityConstraint
 import com.example.beta.sourceLocalAmount
 import com.example.beta.standardGroceryRequestBody
+import com.example.beta.standardIngredientStatement
+import com.example.beta.bareRetailNameAlternative
+import com.example.beta.bareNameRequestEdge
 
 sealed class Quantity {
     data object Default : Quantity()
@@ -25,6 +34,9 @@ sealed class Quantity {
 }
 
 enum class IntentCartQuantityMode { TARGET, INCREMENT }
+/** An ordinary list separator/normalization is less certain than verbatim text,
+ * but is distinct from expanding a clause or failing to bind an amount. */
+internal const val NORMALIZED_LIST_CONFIDENCE = 0.85f
 
 data class ParsedItem(
     val rawText: String,
@@ -48,6 +60,9 @@ data class ParsedItem(
     val unprovenIdentityScope: Boolean = false,
     // Local category bound to a complete measured source. Adds a seller-offer restriction only.
     val measuredProduceSubject: String? = null,
+    // Retrieval only: a restriction attached by the ordinary parser, not a seller fact or cart permission.
+    val sourceLiteralExclusions: List<String> = emptyList(),
+    val sellingFormContrast: com.example.beta.SellingFormContrast? = null,
 )
 
 fun Quantity.requestedCount(): Int = when (this) {
@@ -68,12 +83,8 @@ object InstructionParser {
     const val PARSER_VERSION = "2026.09.16.1"
 
     private const val courtesyWord = "(?:please|kindly)"
-    private val leadingCommandRegex = Regex(
-        "^(?:\\s*(?:$courtesyWord\\s+)?(?:get\\s+me|pick\\s+up|order|buy|add|get|fetch|bring)\\b[\\s,]*)+",
-        RegexOption.IGNORE_CASE
-    )
     private val leadingConversationWrapperRegex = Regex(
-        "^(?:\\s*(?:$GROCERY_FIRST_PERSON_REQUEST|can\\s+you\\s+please|could\\s+you\\s+please)\\b\\s*)+",
+        "^(?:\\s*(?:$GROCERY_FIRST_PERSON_REQUEST)\\b\\s*)+",
         RegexOption.IGNORE_CASE,
     )
     private val primarySplitterRegex = Regex("\\s*(?:[,;\\r\\n]+)\\s*")
@@ -103,20 +114,23 @@ object InstructionParser {
         RegexOption.IGNORE_CASE
     )
     private val negativePreferenceClauseRegex = Regex(
-        "^(.*?)\\s+(?:without|no|not|bina)\\s+(.+)$",
+        "^(?:(.*?)\\s+)?(without|no|not|bina)\\s+(.+)$",
         RegexOption.IGNORE_CASE
     )
-    private val leadingBinaPreferenceRegex = Regex(
-        "^bina\\s+(.+?)\\s+(chai|tea|coffee|doodh|milk)$",
-        RegexOption.IGNORE_CASE,
-    )
+    private val ingredientPrefix = Regex("""^bina(?:[ \t]+|$)""", RegexOption.IGNORE_CASE)
+    private val ingredientCue = Regex("""\bbina\b""", RegexOption.IGNORE_CASE)
+    // A spoken linker separates the excluded ingredient from the complete merchandise noun.
+    // Only operands already enforced at the seller boundary may use this construction.
+    private val linkedExclusion = Regex("""([\p{L}]+(?:[ \t]+[\p{L}]+)?)[ \t]+wa?al[aei][ \t]+(.+)""", RegexOption.IGNORE_CASE)
     private val positiveAddedSugarPhraseRegex = Regex(
         "(?:\\bwith\\s+)?\\b(?:without|no)\\s+added\\s+sugar\\b",
         RegexOption.IGNORE_CASE,
     )
     private const val positiveAddedSugarMarker = "__positive_added_sugar__"
+    private const val referenceNoun = "(?:ones?|types?|variants?|flavou?rs?)"
+    private val trailingReference = Regex("\\b$referenceNoun$", RegexOption.IGNORE_CASE)
     private val avoidPhraseNoiseRegex = Regex(
-        "^(?:(?:the|a|an)\\b\\s*)+|(?:\\s*\\b(?:one|ones|type|types|variant|variants|flavor|flavors|flavour|flavours)\\b)+$",
+        "^(?:(?:the|a|an)\\b\\s*)+|\\s+(?:please|kindly)$",
         RegexOption.IGNORE_CASE
     )
     private val fractionalMeasureRegexes = listOf(
@@ -167,6 +181,7 @@ object InstructionParser {
     // A question, dash, combining mark, amount or unit alone cannot name a product
     // and must not silently disappear from an otherwise valid shopping list.
     private val neutralDetached = Regex("(?:$courtesyWord[ \\t]*)?[.!।]|$courtesyWord", RegexOption.IGNORE_CASE)
+    internal fun isNeutralDetachedFragment(text: String): Boolean = neutralDetached.matches(text.trim())
     private val fragmentCourtesy = Regex("^$courtesyWord(?:[ \\t]+|$)", RegexOption.IGNORE_CASE)
     private fun lacksProductSubject(fragment: String): Boolean {
         val value = fragment.trim().trimEnd('.', '!', '?', '।', ':').trimEnd()
@@ -238,6 +253,9 @@ object InstructionParser {
     private val spokenCountConjunctionWords = setOf("and", "aur", "plus", "&", "और", "ಮತ್ತು", "ಹಾಗೂ")
 
     fun parse(input: String): List<ParsedItem> = parse(input, null)
+    /** Only a new seller-bound search can ask the backend to check a competing
+     * compound name. A legacy source witness is a literal reconstruction. */
+    internal fun parseShoppingList(input: String): List<ParsedItem> = parse(input, null, true)
 
     /** Denial-analysis only, for an already projected row. OFF lookup never receives
      * this exception: it otherwise omits a detached size from its product query. */
@@ -257,9 +275,15 @@ object InstructionParser {
         return parse(input, suffix)
     }
 
-    private fun parse(input: String, ownedRetailSizeSuffix: String?): List<ParsedItem> {
+    private fun parse(input: String, ownedRetailSizeSuffix: String?, shoppingList: Boolean = false): List<ParsedItem> {
         val normalized = standardGroceryRequestBody(input.trim()
-            .replace(Regex("^mujhe\\s+", RegexOption.IGNORE_CASE), ""))
+            .replace(Regex("^mujhe\\s+", RegexOption.IGNORE_CASE), "")) { request ->
+            // A literal last product can end in the very same word as a list-wide
+            // request verb. Preserve both readings for the seller-name check.
+            shoppingList && primarySplitterRegex.split(request).lastOrNull()?.let {
+                splitOriginalClauses(it, secondarySplitterRegex).lastOrNull()?.let(::bareNameRequestEdge)
+            } != null
+        }
         if (normalized.isEmpty()) return emptyList()
 
         val withoutPrefix = stripLeadingCommands(normalized)
@@ -270,16 +294,40 @@ object InstructionParser {
         val hasNoisySplitters = noisySplitterRegex.containsMatchIn(withoutPrefix)
         val parsedItems = mutableListOf<ParsedItem>()
 
-        val (neutral, literal) = primarySplitterRegex.split(withoutPrefix).partition { neutralDetached.matches(it.trim()) }
-        val (subjectless, sourceClauses) = literal
-            .flatMap { splitOriginalClauses(it, secondarySplitterRegex) }
-            .partition(::lacksProductSubject)
+        val terminal = com.example.beta.groceryIntentTerminalExcludedPropertyMatch(withoutPrefix)
+        val scopedEdition = terminal != null && com.example.beta.isSellingForm(terminal.groupValues[1]) &&
+            com.example.beta.groceryIntentTerminalPropertyScopeProven(input, withoutPrefix)
+        // A comma can introduce the preceding product's quantity. Do not shop its
+        // default count and offer the detached size as a second product. A hard
+        // row break or a following clause with its own noun is not this relation.
+        val neutral = mutableListOf<String>()
+        val fragments = mutableListOf<String>()
+        var orphanedRequirement = false
+        fun collect(clause: String, afterComma: Boolean) {
+            if (isNeutralDetachedFragment(clause)) { neutral += clause; return }
+            splitOriginalClauses(clause, secondarySplitterRegex).forEachIndexed { index, part ->
+                if (shoppingList && afterComma && index == 0 && groceryPackMeasures(part).isNotEmpty() &&
+                    groceryAmountWithoutProduct(part)) orphanedRequirement = true else fragments += part
+            }
+        }
+        var start = 0
+        var afterComma = false
+        if (!scopedEdition) for (delimiter in primarySplitterRegex.findAll(withoutPrefix)) {
+            collect(withoutPrefix.substring(start, delimiter.range.first), afterComma)
+            afterComma = delimiter.value.all { it == ',' || it == ' ' || it == '\t' }
+            start = delimiter.range.last + 1
+        }
+        collect(withoutPrefix.substring(start), afterComma)
+        val (subjectless, sourceClauses) = fragments.partition {
+            lacksProductSubject(it) || fragments.size > 1 && detachedExclusion(it)
+        }
         // A uniquely bound, explicitly separated courtesy owns only its own words.
         // Preserve original scope accounting without inventing a corresponding SKU.
         val courtesies = neutral.map(String::trim).filter { it.codePoints().anyMatch(Character::isLetter) }
         val originalClauses = sourceClauses.map(::stripLeadingCommands).filter(String::isNotBlank) + courtesies
         val representedClauses = courtesies.toMutableList()
-        var orphanedExclusion = false
+        val affirmativeRetailBody = if (shoppingList) com.example.beta.standardAffirmativeRetailList(input, originalClauses) else null
+        val receiptInstruction = affirmativeRetailBody ?: input
         var hasMeasuredRetailSource = false
         val retailClauseScopeProven by lazy {
             groceryIntentParserClauseScopeProven(input, originalClauses)
@@ -290,11 +338,29 @@ object InstructionParser {
             // retains the full clause, including command-like product names.
             val originalSource = stripLeadingCommands(sourceClause)
             val rowStart = parsedItems.size
+            // Do not send a spatial specification through the generic integer
+            // purchase-count fallback. Keep the row intact for review (including
+            // any separate outer count); other explicitly delimited rows still parse.
+            if (hasNonCartSpatialMeasure(sourceClause)) {
+                parsedItems += ParsedItem(sourceClause, sourceClause, quantitySignal = "unresolved product dimension",
+                    requiresIntentQuantityProof = true, unprovenIdentityScope = true)
+                representedClauses += originalSource
+                return@forEach
+            }
             val compositeSource = sourceCompositeRetailReceipt(originalSource)
+            val singletonProduce = if (shoppingList) standardSingletonProduce(originalSource) else null
             // Unsized named phrases retain their existing descriptor/ambiguity
             // handling. Only a proven count-plus-size needs this projection.
-            val measuredRetailSource = sourceNamedRetailCountReceipt(originalSource)?.takeIf { it.size != null }
-            hasMeasuredRetailSource = hasMeasuredRetailSource || compositeSource != null || measuredRetailSource != null
+            val retailSlots = standardRetailSlots(originalSource, shoppingList)
+            val measuredRetailSource = retailSlots?.takeIf { it.size != null }
+            hasMeasuredRetailSource = hasMeasuredRetailSource || compositeSource != null || measuredRetailSource != null || singletonProduce != null
+            if (measuredRetailSource != null && !measuredRetailSource.hasRepresentableSize()) {
+                // Preserve the original size, even on an unbindable repeated clause.
+                parsedItems += ParsedItem(originalSource, originalSource, quantitySignal = "pack size needs review",
+                    requiresIntentQuantityProof = true, unprovenIdentityScope = true)
+                representedClauses += originalSource
+                return@forEach
+            }
             if ((compositeSource != null || measuredRetailSource != null) && (!retailClauseScopeProven ||
                     !groceryIntentSourceClauseContextProven(input, originalSource, originalSource.length))) {
                 // Preserve the whole failed clause. Falling through to implicit
@@ -320,11 +386,15 @@ object InstructionParser {
             // ephemeral parser view; sourceText and amount spans stay original.
             val packetSource = sourcePacketCountSyntax(originalSource)?.takeIf {
                 !spoken.ambiguousPackQuantities && spoken.quantitySignal == null &&
-                    groceryIntentSourceClauseContextProven(input, originalSource, originalSource.length)
+                    groceryIntentSourceClauseContextProven(receiptInstruction, originalSource, originalSource.length)
             }
-            val namedRetailSource = measuredRetailSource?.takeIf {
-                !spoken.ambiguousPackQuantities && spoken.quantitySignal == null &&
-                    groceryIntentSourceClauseContextProven(input, originalSource, originalSource.length)
+            val namedRetailSource = retailSlots?.takeIf {
+                // The closed noun can precede a separately owned speech act.
+                // Do not reclassify ordinary unsized descriptor requests.
+                (it.size != null || it.terminalDiscourse != null || it.leadingFormContrast != null || it.identity.last < it.count.startUtf16) &&
+                    retailClauseScopeProven &&
+                    !spoken.ambiguousPackQuantities && spoken.quantitySignal == null &&
+                    groceryIntentSourceClauseContextProven(receiptInstruction, originalSource, originalSource.length)
             }
             val articleMeasure = sourceArticleMeasure(originalSource)?.takeIf {
                 groceryIntentSourceClauseContextProven(input, originalSource, originalSource.length)
@@ -366,16 +436,28 @@ object InstructionParser {
                     retailPackCount = if (mixedRetailPackSource) false else normalizedRetailPackCount,
                 )
                 val segment = spokenNormalized.text
-                val quantitySignal = if (spokenNormalized.ambiguousPackQuantities) {
-                    "conflicting pack quantities"
-                } else spokenNormalized.quantitySignal
                 val normalizedSegment = normalizeTrailingMeasure(normalizeTrailingPackCount(segment))
+                val beforeCount = leadingIngredientScope(normalizedSegment)
+                val scopedSpoken = beforeCount?.let { normalizeSpokenQuantitySegment(it.first) }
+                val quantityBody = scopedSpoken?.text ?: normalizedSegment
                 val (withoutQuantity, quantity) = if (ambiguousPackQuantities) {
-                    normalizedSegment to Quantity.Default
+                    quantityBody to Quantity.Default
                 } else {
-                    extractQuantityPrefix(normalizedSegment)
+                    extractQuantityPrefix(quantityBody)
                 }
-                val (withoutModifiers, avoidPhrases) = extractPreferenceModifiers(withoutQuantity)
+                val afterCount = if (beforeCount == null) leadingIngredientScope(withoutQuantity) else null
+                val scope = beforeCount ?: afterCount
+                val unboundRestriction = scope == null && ingredientPrefix.containsMatchIn(withoutQuantity)
+                // A detached ingredient can govern the next explicitly separated
+                // row. Skipping the fragment must not bypass the unresolved scope.
+                if (unboundRestriction) orphanedRequirement = true
+                val quantitySignal = when {
+                    spokenNormalized.ambiguousPackQuantities -> "conflicting pack quantities"
+                    unboundRestriction -> "ingredient scope needs review"
+                    else -> spokenNormalized.quantitySignal ?: scopedSpoken?.quantitySignal
+                }
+                val (withoutModifiers, trailingAvoid, literalTail) = extractPreferenceModifiers(afterCount?.first ?: withoutQuantity, shoppingList)
+                val avoidPhrases = listOfNotNull(scope?.second) + trailingAvoid
                 val cleaned = if (ambiguousPackQuantities) {
                     withoutModifiers.trim()
                 } else {
@@ -390,7 +472,12 @@ object InstructionParser {
                     Regex("^(?:\\d+\\s+)?(?:packs?|packets?|units?)$", RegexOption.IGNORE_CASE).matches(cleaned) ||
                     noOpRegex.matches(cleaned.lowercase(Locale.US))
                 ) {
-                    if (avoidPhrases.isNotEmpty()) orphanedExclusion = true
+                    // Removing a productless fragment must not erase what it
+                    // required. The number was already consumed as a prefix;
+                    // looking at cleaned alone would turn a sized pack into
+                    // an unsized default on a neighbouring product.
+                    if (avoidPhrases.isNotEmpty() || quantity != Quantity.Default ||
+                        groceryPackMeasures(segment).isNotEmpty()) orphanedRequirement = true
                     return@implicitPartLoop
                 }
 
@@ -404,7 +491,7 @@ object InstructionParser {
                 val confidence = when {
                     rowQuantitySignal != null -> 0.60f
                     expanded.size > 1 -> 0.70f
-                    hasNoisySplitters || !cleaned.equals(segment.trim(), ignoreCase = false) -> 0.85f
+                    hasNoisySplitters || !cleaned.equals(segment.trim(), ignoreCase = false) -> NORMALIZED_LIST_CONFIDENCE
                     else -> 1.0f
                 }
 
@@ -425,8 +512,10 @@ object InstructionParser {
                         quantity = itemQuantity,
                         quantitySignal = rowQuantitySignal,
                         retailPackCount = spokenNormalized.retailPackCount,
-                        parserConfidence = if (!query.equals(item, ignoreCase = true)) minOf(confidence, 0.85f) else confidence,
+                        parserConfidence = if (!query.equals(item, ignoreCase = true)) minOf(confidence, NORMALIZED_LIST_CONFIDENCE) else confidence,
                         avoidPhrases = if (holdExpandedQuantity || expanded.size == 1) avoidPhrases else emptyList(),
+                        sourceLiteralExclusions = if (expanded.size == 1 && rowQuantitySignal == null)
+                            listOfNotNull(scope?.second) + literalTail else emptyList(),
                         strictMatchPhrase = strictMatchPhrase,
                     )
                     val sourceText = if (rowQuantitySignal != null) sourceClause else spokenNormalized.sourceText
@@ -437,20 +526,28 @@ object InstructionParser {
                         )
                     } else {
                         candidate.withDeterministicSourceEvidence(
-                            sourceText, input,
+                            sourceText, receiptInstruction,
                             ownsClause = outputProducts.size == 1 && implicitParts.size == 1 &&
                                 !holdExpandedQuantity && !mixedRetailPackSource && !ambiguousPackQuantities,
                             receiptSource = stripLeadingCommands(sourceText),
                             compositeScopeProven = compositeSource != null && retailClauseScopeProven,
-                        )
+                            allowLeadingContrast = shoppingList,
+                            singletonProduce = singletonProduce,
+                        ).let { row ->
+                            if (outputProducts.size != 1 || implicitParts.size != 1 || row.avoidPhrases.isEmpty()) row
+                            else com.example.beta.SellingFormContrast.fromSource(row, stripLeadingCommands(sourceText))?.let {
+                                row.copy(sellingFormContrast = it, intentQuantityProvenance = row.intentQuantityProvenance?.copy(sellingFormContrast = it))
+                            } ?: row
+                        }
                     })
                 }
             }
             if (parsedItems.size > rowStart) representedClauses += originalSource
         }
 
-        if (orphanedExclusion || subjectless.any { it != ownedRetailSizeSuffix } ||
-            hasMeasuredRetailSource && !groceryIntentParserClauseScopeProven(input, originalClauses, representedClauses)) {
+        if (orphanedRequirement || subjectless.any { it != ownedRetailSizeSuffix } ||
+            (hasMeasuredRetailSource || affirmativeRetailBody != null) &&
+                !groceryIntentParserClauseScopeProven(input, originalClauses, representedClauses)) {
             return parsedItems.map { it.copy(quantitySignal = it.quantitySignal ?: "instruction context needs review",
                 requiresIntentQuantityProof = true, unprovenIdentityScope = true, intentQuantityCatalogueCheck = null) }
         }
@@ -507,6 +604,13 @@ object InstructionParser {
             // Existing numeric product identities are not contents amounts.
             if (isNumericBrandPrefix(rest)) continue
             val prefixText = text.substring(start, boundary.range.first)
+            // An exclusion cannot be its own shopping row. Keep an immediately
+            // governed count on its original row; an additional implicit boundary
+            // of uncertain scope must not create a selectable unrestricted sibling.
+            if (ingredientCue.containsMatchIn(prefixText)) {
+                if (start == 0 && leadingIngredientScope(text)?.first == rest) continue
+                return listOf(spoken.copy(text = text, quantitySignal = "ingredient scope needs review"))
+            }
             if (Regex("\\bof[ \\t]*$", RegexOption.IGNORE_CASE).containsMatchIn(prefixText) ||
                 !isMeasuredDescriptorPrefix(rest) && sourceHasUnresolvedContentsBoundary(prefixText)) {
                 // A boundary through a possible contents relation is not an
@@ -732,8 +836,7 @@ object InstructionParser {
             // independently and must not rewrite the source-owned request.
             val preference = lookup(item.query)?.takeIf { it.source == PreferenceSource.USER_OVERRIDE }
             if (preference != null) {
-                val avoided = (item.avoidPhrases + preference.avoidPhrases)
-                    .map(::cleanAvoidPhrase)
+                val avoided = (item.avoidPhrases + preference.avoidPhrases.map(::cleanAvoidPhrase))
                     .filter { it.isNotBlank() }
                     .distinct()
                 // Source-owned identities remain authoritative. History can
@@ -743,7 +846,7 @@ object InstructionParser {
                 val sourceLabels = com.example.beta.groceryIntentOpaqueNumericLabels(item.query)
                 // A saved refinement cannot replace a source-owned product/model
                 // identifier. Keep the original search, not a permanently held rewrite.
-                if (item.intentQuantityProvenance?.sourceCountRole != null ||
+                if (item.intentQuantityProvenance?.sourceCountRole != null || item.bareRetailNameAlternative() != null ||
                     (sourceLabels.isNotEmpty() && sourceLabels != com.example.beta.groceryIntentOpaqueNumericLabels(preferred))) {
                     return@map item.copy(avoidPhrases = avoided, intentQuantityCatalogueCheck = null)
                 }
@@ -773,7 +876,7 @@ object InstructionParser {
             val before = text
             text = text
                 .replace(leadingConversationWrapperRegex, "")
-                .replace(leadingCommandRegex, "")
+                .replace(groceryLeadingShoppingCommand, "")
                 .trim()
                 .trimStart(',', ';')
                 .trim()
@@ -796,10 +899,74 @@ object InstructionParser {
         }
     }
 
-    private fun extractPreferenceModifiers(segment: String): Pair<String, List<String>> {
-        var text = segment.trim().trim(',', ';', '&').trim()
+    /** Never identify the product by searching backwards for a known last word:
+     * that turns "almond milk" into "milk", and "sugar almond" is not a protected claim. */
+    private fun leadingIngredientScope(text: String): Pair<String,String>? {
+        val prefix = ingredientPrefix.find(text) ?: return null
+        val body = text.substring(prefix.range.last + 1)
+        val linked = linkedExclusion.matchEntire(body)
+        val operand = linked?.groupValues?.get(1) ?: body.substringBefore(' ')
+        val noun = linked?.groupValues?.get(2) ?: body.substringAfter(' ', "")
+        if (linked == null && !com.example.beta.isBareGroceryIntentCommodityHead(ProductLexicon.canonicalizeProductText(noun))) return null
+        val claim = ProductLexicon.canonicalizeProductText(operand)
+        if (!knownExclusion(claim)) return null
+        return noun to claim
+    }
+
+    private fun knownExclusion(claim: String) = claim in setOf("sugar","gluten","lactose") ||
+        com.example.beta.IngredientPredicate.fromProtectedExclusion(claim) != null
+
+    /** Use exactly the parser's existing signed clause, not a second search over model text. */
+    internal fun originalNotComparison(source: String, excluded: String): String? {
+        val part = negativePreferenceClauseRegex.matchEntire(source.trim()) ?: return null
+        if (!part.groupValues[2].equals("not", true) || cleanAvoidPhrase(part.groupValues[3]) != excluded) return null
+        return part.groupValues[1].trimEnd(' ', ',').takeIf { it.isNotEmpty() }
+    }
+
+    private fun detachedExclusion(fragment: String): Boolean {
+        val text = ProductLexicon.canonicalizeProductText(fragment).removePrefix("both ").removePrefix("all ")
+        // There is no named positive product in "without X". Never make it an
+        // independently skippable SKU. An attached "no added sugar tea" is not this form.
+        return text.startsWith("without ") && !text.startsWith("without added sugar ") ||
+            text.startsWith("not ") && !positiveFocusName(text) || text.startsWith("never ") ||
+            text.startsWith("no ") && knownExclusion(text.removePrefix("no ").removePrefix("any ")) ||
+            text.endsWith(" ke bina") && text.removeSuffix(" ke bina").isNotBlank()
+    }
+
+    // "Not just <merchandise>" includes its noun; "not <merchandise>" excludes it.
+    // Keep the entire name for matching, never turn the remainder into a query.
+    private fun positiveFocusName(text: String): Boolean {
+        if (!text.startsWith("not just ")) return false
+        return text.removePrefix("not just ").split(' ').all { com.example.beta.isBareGroceryIntentCommodityHead(it) }
+    }
+
+    private data class PreferenceParts(val subject: String, val avoid: List<String> = emptyList(),
+        val literal: List<String> = emptyList())
+
+    /** Boundary only, never permission to discard the attached condition. */
+    internal fun attachedWithoutSubject(source: String): String? = negativePreferenceClauseRegex.matchEntire(source)
+        ?.takeIf { it.groupValues[2].equals("without", true) }?.groups?.get(1)?.value
+
+    private fun extractPreferenceModifiers(segment: String, shoppingList: Boolean): PreferenceParts {
+        var text = standardIngredientStatement(segment.trim().trim(',', ';', '&').trim())
         text = text.replace(trailingPreferenceNoiseRegex, "").trim()
 
+        // A product followed by a signed no-addition condition is different from a
+        // stand-alone edition name. Keep the exact operator; do not infer absence.
+        if (shoppingList && !com.example.beta.groceryIntentHasLiteralContext(text)) {
+            val signed = text.trimEnd(' ', '\t', '.', '!')
+            val subject = attachedWithoutSubject(signed)
+            if (subject != null) {
+                val relation = com.example.beta.ingredientPredicateClause(signed)
+                val predicate = relation?.predicates?.singleOrNull()
+                if (relation?.selector == subject && relation.issueCode == null && predicate != null &&
+                    predicate.operator == com.example.beta.IngredientPredicateOperator.NO_ADDITION &&
+                    com.example.beta.literalSellerExclusion(predicate.literalExclusion()) == predicate) {
+                    val claim = listOf(predicate.literalExclusion())
+                    return PreferenceParts(subject, claim, claim)
+                }
+            }
+        }
         // Protect the positive phrase before generic negative extraction. The
         // connector ("with"/"without") is not a catalogue token here; the
         // marker is restored as human-readable "no added sugar" on return.
@@ -807,18 +974,29 @@ object InstructionParser {
         fun restorePositiveAddedSugar(value: String): String =
             value.replace(positiveAddedSugarMarker, "no added sugar")
 
-        leadingBinaPreferenceRegex.matchEntire(text)?.let { match ->
-            val core = match.groupValues[2].trim()
-            val avoid = cleanAvoidPhrase(match.groupValues[1])
-            return restorePositiveAddedSugar(core) to listOf(avoid).filter { it.isNotBlank() }
-        }
-        val match = negativePreferenceClauseRegex.find(text) ?: return restorePositiveAddedSugar(text) to emptyList()
+        val match = negativePreferenceClauseRegex.find(text) ?: return PreferenceParts(restorePositiveAddedSugar(text))
         val core = match.groupValues[1].trim().trim(',', ';', '&').trim()
-        val avoid = cleanAvoidPhrase(match.groupValues[2])
-        return restorePositiveAddedSugar(core) to listOf(avoid).filter { it.isNotBlank() }
+        val objectText = match.groupValues[3]
+        // With no merchandise head, "not the scented one" refers to a different
+        // clause. Never shop that reference or silently assign it to a neighbour.
+        // Names like "Not Just Chocolate" remain ordinary positive merchandise.
+        if (core.isEmpty() && !trailingReference.containsMatchIn(objectText.trimEnd('.', '!', '?', '।', ':').trimEnd()))
+            return PreferenceParts(restorePositiveAddedSugar(text))
+        val marker = match.groupValues[2].lowercase(Locale.US)
+        val literal = cleanAvoidPhrase(objectText, preserveSuffix = core.isNotEmpty() && marker == "without")
+        // Drop grammatical framing, never a semantic head (e.g. "vanilla flavour" is not "vanilla").
+        val avoid = if (marker == "without") literal.removePrefix("any ")
+            else if (marker == "bina")
+                literal.substringBeforeLast(' ', literal).takeIf { knownExclusion(it) &&
+                    literal.substringAfterLast(' ') in setOf("ke","wala","wali","wale","waala","waali","waale") } ?: literal
+            else literal
+        if (core.isEmpty() && avoid.isEmpty()) return PreferenceParts("", listOf(objectText))
+        val avoided = listOf(avoid).filter { it.isNotBlank() }
+        val attachedAbsence = core.isNotEmpty() && marker in setOf("without", "bina")
+        return PreferenceParts(restorePositiveAddedSugar(core), avoided, if (attachedAbsence) avoided else emptyList())
     }
 
-    private fun cleanAvoidPhrase(value: String): String {
+    private fun cleanAvoidPhrase(value: String, preserveSuffix: Boolean = false): String {
         var text = ProductLexicon.canonicalizeProductText(value)
             .trim()
             .trim(',', ';', '&')
@@ -826,7 +1004,7 @@ object InstructionParser {
         while (true) {
             val before = text
             text = text
-                .replace(avoidPhraseNoiseRegex, "")
+                .replace(avoidPhraseNoiseRegex) { match -> if (preserveSuffix && match.range.first > 0) match.value else "" }
                 .trim()
                 .trim(',', ';', '&')
                 .trim()

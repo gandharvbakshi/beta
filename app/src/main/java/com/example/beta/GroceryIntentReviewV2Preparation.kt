@@ -873,13 +873,21 @@ private fun GroceryIntentReviewV2.prepareWithPropertyObligations(
                     instruction, row.rowIndex, converted.copy(rawText = rawText), properties,
                 ))
             }
-            parsedByRowIndex[row.rowIndex] = converted.copy(
+            val finalized = converted.copy(
                 rawText = rawText,
                 intentQuantityProvenance = converted.intentQuantityProvenance?.copy(
                     rawText = rawText, ingredientProvenance = ingredientProof,
                 ),
                 ingredientProvenance = ingredientProof,
             )
+            val singleton = if (sourceItemCount == 1 && readyRows.size == 1 && blockedRows.isEmpty() && groups.isEmpty() &&
+                row.evidence.supporting.isEmpty() && row.corrections.isEmpty() && row.item.quantityUnit == "piece" &&
+                row.item.required.isEmpty() && row.item.excluded.isEmpty() && row.item.packaging == null &&
+                row.item.packValue == null && !row.item.needsClarification)
+                finalized.bindWholeSingletonCrop(instruction,row.item.name) else null
+            val contrast = SellingFormContrast.fromSource(finalized, row.evidence.primary.text, properties.filter { row.rowIndex in it.memberIndices })
+            parsedByRowIndex[row.rowIndex] = singleton ?: if (contrast == null) finalized else finalized.copy(
+                sellingFormContrast = contrast, intentQuantityProvenance = finalized.intentQuantityProvenance?.copy(sellingFormContrast = contrast))
             coveredSpans += row.evidence.supporting.map { it.quote.coverageSpan() }
             coveredSpans += row.corrections.map { it.source.coverageSpan() }
         }
@@ -968,8 +976,6 @@ private fun GroceryIntentReviewV2.fragmentSourceScopeRows(
     val affected = mutableSetOf<Int>()
     val numericDependents = mutableSetOf<Int>()
     val backwardCounts = mutableSetOf<Int>()
-    fun amountOnly(text: String): Boolean =
-        groceryIntentContainsNumericAtom(text) && groceryIntentFragmentIdentityTokens(text).isEmpty()
     fun hasProductIdentity(text: String): Boolean =
         groceryIntentFragmentIdentityTokens(property.replace(negativeAttribute.replace(text, " "), " ")).isNotEmpty()
     fun ownedPropertySuffixes(row: GroceryIntentReviewV2ReadyRow): List<IntRange> {
@@ -1057,7 +1063,7 @@ private fun GroceryIntentReviewV2.fragmentSourceScopeRows(
         }
         // 'low fat milk, eggs' retains its complete first product. A bare
         // property prefix or later unquantified fragment has no proven owner.
-        if (propertyOnly(first.text) || amountOnly(first.text)) {
+        if (propertyOnly(first.text) || groceryAmountWithoutProduct(first.text)) {
             affected += component.map { it.first }
             return
         }
@@ -1088,7 +1094,7 @@ private fun GroceryIntentReviewV2.fragmentSourceScopeRows(
                     groceryIntentFragmentIdentityTokens(quote.text).containsAll(groceryIntentFragmentIdentityTokens(entry.second.text))
             }
             if (contentsTail) numericDependents += entry.first
-            if (!hardBoundary && amountOnly(entry.second.text) && component.last().first !in quantified) {
+            if (!hardBoundary && groceryAmountWithoutProduct(entry.second.text) && component.last().first !in quantified) {
                 affected += component.last().first
                 affected += entry.first
                 if (gap.isBlank()) backwardCounts += entry.first
@@ -1098,8 +1104,8 @@ private fun GroceryIntentReviewV2.fragmentSourceScopeRows(
                 // Disjoint nouns do not prove a rejected numeric fragment is
                 // another purchase. Only a validated local amount can do so.
                 (!contentsTail && ((entry.first in quantified && hasProductIdentity(entry.second.text)) ||
-                    amountOnly(entry.second.text)) &&
-                    !propertyOnly(component.first().second.text) && !amountOnly(component.first().second.text)) ||
+                    groceryAmountWithoutProduct(entry.second.text)) &&
+                    !propertyOnly(component.first().second.text) && !groceryAmountWithoutProduct(component.first().second.text)) ||
                 protectedSources.any { quote -> prior.endUtf16 <= quote.startUtf16 &&
                     quote.startUtf16 <= entry.second.startUtf16 && entry.second.endUtf16 <= quote.endUtf16 } ||
                 protectedSources.any { quote -> quote.startUtf16 <= component.first().second.startUtf16 &&
@@ -1630,11 +1636,13 @@ private fun sourceIdentityRequestRanges(original: String): List<IntRange> {
 
 /** Closed positive request/additive ending on the ORIGINAL complete clause.
  * Never discard arbitrary words or infer a quantity from conversational grammar. */
+internal const val POSITIVE_NOMINAL_END = "(?:bhi[ \\t]+)?(?:chahiye|chahie|chaiye)(?:[ \\t]+(?:ji|please))?|bhi"
+
 private fun terminalPositiveRequestRanges(primary: GroceryIntentReviewV2Quote, instruction: String?): List<IntRange> {
     val source = primary.text
     if (instruction == null || source.any { it.code > 127 || it.code < 32 && it != '\t' } ||
         intentV2HasCorrectionCue(source)) return emptyList()
-    val suffix = Regex("[ \\t]+((?:bhi[ \\t]+)?(?:chahiye|chahie|chaiye)(?:[ \\t]+(?:ji|please))?|bhi)" +
+    val suffix = Regex("[ \\t]+($POSITIVE_NOMINAL_END)" +
         "[ \\t]*[.!?]?[ \\t]*\\z", RegexOption.IGNORE_CASE).find(source) ?: return emptyList()
     val start = instruction.indexOf(source)
     if (start < 0 || start != instruction.lastIndexOf(source) || start != primary.startUtf16 ||

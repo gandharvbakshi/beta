@@ -21,12 +21,23 @@ class GroceryIntentCatalogueQuantityTest {
         val scoped = ordinary.copy(intentQuantityProvenance = ordinary.intentQuantityProvenance!!.copy(
             produceCategory = IntentProduceCategory.FRUITS,
         ))
-        val whole = candidate("Fresh Orange", "whole", subtitle = "1 pc")
-        val juice = candidate("Orange Juice", "juice", subtitle = "1 L")
+        // The released protocol distinguishes a label-only mock from an owned seller description.
+        val fields = SwiggyMcpClient.recommendationBatchFields("synthetic", listOf("orange"), listOf(null),
+            listOf(null), standardPhysicalEvidence = true)
+        fun fromShelf(name: String, id: String, size: String): RecommendationCandidate {
+            val wire = """{"merchandiseEvidenceVersion":1,"results":[{"query":"orange","candidates":[{
+                "spinId":"$id","skuId":"$id","label":"$name","subtitle":"$size",
+                "catalogueIngredients":{"version":1,"source":"search_variation","spinId":"$id","skuId":"$id",
+                "fields":{"title":"$name","subTitle":"$size"}}}]}]}"""
+            return fields.parse(wire).single().candidates.single()
+        }
+        val whole = fromShelf("Fresh Orange", "whole", "1 pc")
+        val juice = fromShelf("Orange Juice", "juice", "1 L")
         val raw = Recommendations(candidates = listOf(juice, whole), suggested = juice)
         val assessed = assessSwiggyIntentQuantity(scoped, raw)
         assertNull(swiggyIntentQuantityIssue(scoped, raw)) // Mixed results do not quarantine the safe alternative.
         assertTrue(isSwiggyCandidateAllowed(assessed, whole))
+        assertTrue(!isSwiggyCandidateAllowed(assessed, candidate("Fresh Orange", "whole", subtitle = "1 pc")))
         assertTrue(!isSwiggyCandidateAllowed(assessed, juice))
         assertUnqualifiedCountNeedsReview(assessed, whole, 1)
         assertThrows(IllegalArgumentException::class.java) { swiggyRequestedCartQuantity(assessed, juice) }

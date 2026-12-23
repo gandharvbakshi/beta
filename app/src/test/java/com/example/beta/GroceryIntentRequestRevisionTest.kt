@@ -179,6 +179,9 @@ class GroceryIntentRequestRevisionTest {
             "✈️", // variation selector
             "\r\n", // CRLF grapheme
             "क्ष", // Indic consonant + virama + consonant
+            "\u0915\u094d\u200d\u0937", // Indic linker + ZWJ + consonant
+            "\u0930\u094d\u200d\u092f", // Alternate consonant + linker + ZWJ
+            "\u0915\u094d\u200c\u0937", // Conservatively keep linker + ZWNJ together
         )
 
         clusters.forEachIndexed { clusterIndex, cluster ->

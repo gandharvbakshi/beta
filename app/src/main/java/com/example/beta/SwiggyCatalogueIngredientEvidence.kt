@@ -4,12 +4,38 @@ package com.example.beta
 class CatalogueIngredientEvidence private constructor(
     private val spinId: String, private val skuId: String, private val fields: List<Pair<String, String>>,
 ) {
-    internal fun fieldsFor(spin: String, sku: String?): List<String>? =
-        fields.map { it.second }.takeIf { spin == spinId && sku == skuId }
+    internal fun fieldsFor(spin: String, sku: String?, except: Pair<String,String>? = null): List<String>? =
+        if (spin != spinId || sku != skuId) null else fields.mapNotNull { if (it == except) null else it.second }
     internal fun titlesFor(spin: String, sku: String?): List<String>? =
         if (spin != spinId || sku != skuId) null else fields.filter { it.first in titleKeys }.map { it.second }
     internal fun variantsFor(spin: String, sku: String?): List<String>? =
         if (spin != spinId || sku != skuId) null else fields.filter { it.first in variantKeys }.map { it.second }
+
+    /** Current marketed form, not a promise that the product was never processed/frozen. */
+    internal fun showsSellingForm(form: SellingFormContrast, c: SwiggyMcpClient.RecommendationCandidate): Boolean {
+        if (c.catalogueIngredientsInvalid || c.catalogueBrandUncertain || c.catalogueQuantityInvalid ||
+            c.spinId != spinId || c.skuId != skuId) return false
+        fun fold(s: String) = s.trim().lowercase(java.util.Locale.ROOT)
+        val base = form.subject
+        val label = form.wanted
+        val brand = c.catalogueBrand
+        if (brand != null && (brand.spinId != spinId || brand.skuId != skuId || brand.source != "search_variation" ||
+                (setOf(label,form.avoided) intersect fold(brand.name).split(Regex("[^\\p{L}]+")).toSet()).isNotEmpty())) return false
+        val bare = setOfNotNull(base, brand?.let { fold(it.name) + " " + base })
+        val specific = setOfNotNull("$label $base", brand?.let { fold(it.name) + " $label $base" })
+        val titles = titlesFor(spinId, skuId).orEmpty().map(::fold)
+        val variants = variantsFor(spinId, skuId).orEmpty().map(::fold)
+        val display = c.variant?.let { c.label.removeSuffix(" · $it") } ?: c.label
+        val observations = fields.map { it.second } + c.catalogueQuantityFields().orEmpty().map { it.second } +
+            listOfNotNull(display, c.subtitle, c.variant)
+        return titles.isNotEmpty() && titles.all { it in bare || it in specific } &&
+            (label in variants || brand != null && titles.any { it in specific }) &&
+            observations.map(::fold).all { it in bare || it in specific || it == label || groceryPackMeasurePattern.matches(it) }
+    }
+
+    /** Independent views of the same seller field may omit it, but cannot disagree about its value. */
+    internal fun agreesOnSharedFields(spin: String, sku: String?, quantity: List<Pair<String, String>>) =
+        spin == spinId && sku == skuId && fields.none { (key, value) -> quantity.any { it.first == key && it.second != value } }
 
     /** The provider projects the first present key in this order. A display echo, even from
      * this SKU, is not evidence from a different source field. */

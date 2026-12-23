@@ -17,7 +17,9 @@ class GroceryIntentEditorialContextTest {
         }
         for (prefix in listOf("Could I have ", "May we please buy ", "Can I\tget ",
             "Weekly list please: ", "Monthly grocery list: ", "Shopping list please: ",
-            "For dinner, ", "For afternoon coffee: ", "For morning tea, ")) {
+            "For dinner, ", "For afternoon coffee: ", "For morning tea, ",
+            "For breakfast, please get ", "For evening tea: kindly bring ",
+            "My grocery list: could you please buy ", "Monthly shopping list: pick up ", " \tFor coffee: please bring ")) {
             val source = prefix + ITEMS
             val primaries = primarySpans(source)
             assertTrue(prefix, consumed(source, prefix, primaries.reversed()))
@@ -27,7 +29,11 @@ class GroceryIntentEditorialContextTest {
         }
         for (prefix in listOf("Could I have only organic ", "Could I have under 2 ", "Could I have if available ",
             "Could I\nhave ", "Weekly list please ", "By dinner, ", "For diabetics, ", "For dinner before seven, ",
-            "For dinner only if: ", "Monday forecast: ", "For evening tea ", "Could I have ".padStart(181))) {
+            "For dinner only if: ", "Monday forecast: ", "For evening tea ", "Could I have ".padStart(181),
+            "For breakfast after insulin, please get ", "For breakfast, if available get ",
+            "For dinner, without salt please get ", "For 4 people, please get ", "For lunch, add ghee and get ",
+            "For tea, please do not buy ", "My shopping list: get only sugar-free ",
+            "For tea, please get me ", "For breakfast tomorrow, please get ", "For tea, please get coffee, then get ")) {
             assertFalse(prefix, consumed(prefix + ITEMS, prefix, primarySpans(prefix + ITEMS)))
         }
         val frame = "Could I have "

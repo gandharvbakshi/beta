@@ -1,5 +1,6 @@
 package com.example.beta
 
+import com.example.beta.automation.ParsedItem
 import com.example.beta.automation.ProductLexicon
 import java.util.Locale
 
@@ -87,7 +88,13 @@ internal fun groceryIntentRetainedTerminalPropertyView(source: String, positive:
     val property = key(match.groupValues[1])
     val positiveTokens = intentEvidenceTokens(positive)
     val propertyTokens = intentEvidenceTokens(match.groupValues[1])
-    if (excluded.map(::key).toSet() != setOf(property) ||
+    // Standard keeps the reference in "not the dried one"; the matched original
+    // suffix, not a generic word stripper, proves which whole property it names.
+    val projected = excluded.map { key(it) }.map { tag ->
+        if (property in sellingForms && tag in setOf("$property one","$property ones") &&
+            key(match.value).trimEnd('.', '!', '?').endsWith(tag)) property else tag
+    }.toSet()
+    if (projected != setOf(property) ||
         positiveTokens.containsAll(propertyTokens)) return null
     return source.replaceRange(match.range, " ".repeat(match.value.length))
 }
@@ -169,6 +176,56 @@ private val groceryIntentPropertyOpposites = mapOf(
     "frozen" to setOf("fresh"), "dried" to setOf("fresh"),
 )
 
+/** A request for one retail edition over another; NOT an ingredient, process history or dietary guarantee. */
+private val sellingForms = setOf("fresh","frozen","dried")
+internal fun isSellingForm(text: String) = text.lowercase(Locale.ROOT) in sellingForms
+
+class SellingFormContrast private constructor(
+    internal val wanted: String, internal val avoided: String, internal val subject: String,
+    private val raw: String, private val query: String, private val exclusions: List<String>,
+) {
+    internal val excludedPhrase get() = exclusions.single()
+    internal fun owns(row: com.example.beta.automation.ParsedItem) = row.rawText == raw && row.query == query &&
+        row.avoidPhrases == exclusions && !row.unprovenIdentityScope && row.quantitySignal == null &&
+        row.sourceLiteralExclusions.isEmpty() && row.strictMatchPhrase.let { it == null || it == query } && !row.hasAuditedIntent()
+    override fun equals(other: Any?) = other is SellingFormContrast && wanted == other.wanted && avoided == other.avoided &&
+        subject == other.subject && raw == other.raw && query == other.query && exclusions == other.exclusions
+    override fun hashCode() = listOf(wanted,avoided,subject,raw,query,exclusions).hashCode()
+    override fun toString() = "SellingFormContrast(<redacted>)"
+
+    companion object {
+        internal fun fromSource(row: com.example.beta.automation.ParsedItem, primary: String,
+            scoped: List<GroceryIntentPropertyObligation> = emptyList()): SellingFormContrast? {
+            val q = row.query.lowercase(Locale.ROOT)
+            val excluded = row.avoidPhrases.singleOrNull() ?: return null
+            val avoided = excluded.removePrefix("the ").removeSuffix(" one").removeSuffix(" ones")
+            val scopedForm = scoped.filter { it.excluded == listOf(avoided) }.flatMap { it.required }.distinct().singleOrNull()
+            val wanted = (scopedForm ?: q.substringBefore(' ')).takeIf { it in sellingForms } ?: return null
+            val noun = when {
+                q.startsWith("$wanted ") -> q.removePrefix("$wanted ")
+                scopedForm == wanted && q.endsWith(" $wanted") -> q.removeSuffix(" $wanted")
+                else -> return null
+            }
+            if (noun.isBlank() || noun.split(' ').any { it in sellingForms }) return null
+            if (avoided !in groceryIntentPropertyOpposites[wanted].orEmpty() || row.sourceLiteralExclusions.isNotEmpty()) return null
+            if (scopedForm == null) {
+                val positive = com.example.beta.automation.InstructionParser.originalNotComparison(primary, excluded)
+                    ?.lowercase(Locale.ROOT) ?: groceryIntentTerminalExcludedPropertyMatch(primary)?.let { tail ->
+                        if (!tail.groupValues[1].equals(avoided, true)) return null
+                        primary.substring(0,tail.range.first).lowercase(Locale.ROOT).trimEnd(' ', ',')
+                    } ?: return null
+                // A terminal comparison is not an assertion about ingredients. Never crop
+                // another product, condition, process guarantee, or free-text prefix to obtain it.
+                val head = positive.removeSuffix(q)
+                if (!positive.endsWith(q) || head.isNotEmpty() && (!head.last().isWhitespace() ||
+                        head.trim().split(Regex("\\s+")).any { it.toBigDecimalOrNull() == null &&
+                            it !in GROUP_NUMERIC_WORDS && !groceryPackMeasurePattern.matches("1 $it") })) return null
+            }
+            return SellingFormContrast(wanted, avoided, noun, row.rawText, row.query, row.avoidPhrases.toList())
+        }
+    }
+}
+
 /** Validate only: produces scoped source obligations, never product targets or readiness. */
 internal fun hasGroceryIntentPropertyObligationClause(
     instruction: String,
@@ -179,6 +236,40 @@ internal fun hasGroceryIntentPropertyObligationClause(
         groceryIntentPropertyClauseRegex.matches(it.text) || groceryIntentPropertyHindiClauseRegex.matches(it.text) ||
             (allowIngredientPredicates && ingredientPredicateClause(it.text, allowTypedIngredientPredicates) != null)
     }
+
+// A modal asserts a requirement; it doesn't identify either a product or its owner.
+// This guard can only withhold a Standard list. It cannot infer a seller property.
+private val requirementModal = Regex(
+    """(?i)(?<![\p{L}\p{M}\p{N}_-])(?:(?:should|must)(?:n['’]t)?|(?:needs?|has|have|ought)\s+to|(?:hona|honi|hone|होना|होनी|होने)\s+(?:(?:hi|ही)\s+)?(?:chaa?h?i(?:y?e)|चाहिए|चाहिये))(?![\p{L}\p{M}\p{N}_-])""",
+)
+
+internal fun isPartOfRequirementModal(text: String, position: Int) =
+    requirementModal.findAll(text).any { position in it.range }
+
+internal fun standardListHasUnownedRequirement(rows: List<ParsedItem>, original: String? = null): Boolean {
+    fun detached(text: String) = requirementModal.containsMatchIn(text) || hasGroceryIntentPropertyObligationClause(text)
+    // Standard cannot assign a standalone subordinate clause to merchandise. Preserve the
+    // complete request for review, even when legacy cleanup shortened the would-be row.
+    // Preparation already stops every row on an explicit quantity error. Retain that
+    // more specific diagnostic. Final review (original == null) always checks, even skipped rows.
+    val checkCondition = original == null || rows.none { it.quantitySignal != null }
+    fun conditional(text: String) = checkCondition && beginsWithOrderScope(text)
+    if (original != null && (detached(original) ||
+            propertySegments(original, itemEnd = true).any { conditional(it.text) })) return true
+    return rows.any { row ->
+        conditional(row.rawText) || detached(row.rawText) || propertySegments(row.rawText, itemEnd = false).any relationCheck@{ span ->
+            val relation = ingredientPredicateClause(standardIngredientStatement(span.text)) ?: return@relationCheck false
+            // "Rice without salt" is merchandise plus its own restriction, unlike a
+            // separate obligation. The unchanged final seller checks enforce these
+            // exact predicates; a row already held for ambiguous identity stays held.
+            val directlyAttached = span.text.startsWith(relation.selector, ignoreCase = true) &&
+                span.text.substring(relation.selector.length).trimStart().startsWith("without ", ignoreCase = true)
+            !(directlyAttached && (rows.size == 1 && (row.unprovenIdentityScope || row.quantitySignal != null) ||
+                relation.predicates.isNotEmpty() && ingredientExclusionPredicates(row.avoidPhrases, true)
+                    .containsAll(relation.predicates)))
+        }
+    }
+}
 
 /** Derive target membership from original spans, not proposed names. */
 internal fun compileGroceryIntentPropertyObligations(

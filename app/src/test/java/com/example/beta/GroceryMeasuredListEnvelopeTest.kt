@@ -11,6 +11,14 @@ internal fun nativeMeasuredListEnvelope(instruction: String, items: List<Grocery
     compileMeasuredProduceList(instruction, items)?.map { it.category }
 
 class GroceryMeasuredListEnvelopeTest {
+    private fun measuredStock(spin:String, sku:String, title:String, size:String):SwiggyMcpClient.RecommendationCandidate {
+        val receipt = JsonValue.Obj(mapOf("version" to JsonValue.Num("1"), "source" to JsonValue.Str("search_variation"),
+            "spinId" to JsonValue.Str(spin), "skuId" to JsonValue.Str(sku),
+            "fields" to JsonValue.Obj(mapOf("title" to JsonValue.Str(title), "packSize" to JsonValue.Str(size)))))
+        return SwiggyMcpClient.RecommendationCandidate(spin, "$title · $size", variant=size, skuId=sku,
+            merchandiseEvidenceRequested=true, catalogueIngredients=requireNotNull(CatalogueIngredientEvidence.parse(receipt,spin,sku,emptySet())),
+            catalogueQuantity=CatalogueQuantityEvidence(1,"search_variation",spin,sku,CatalogueQuantityFields(packSize=size)))
+    }
     @Test fun attestedFreshCategoriesBuildMixedOriginalListWithoutConfusingSweetAndOrdinaryPotato() {
         val native = listOf("आलू", "शकरकंद", "भिंडी", "गाजर", "पालक", "चुकंदर")
         val english = listOf("potato", "sweet potato", "okra", "carrot", "spinach", "beetroot")
@@ -26,10 +34,8 @@ class GroceryMeasuredListEnvelopeTest {
         assertEquals(sources, prepared.items.map { it.rawText })
         assertEquals(grams.map { Quantity.Weight(it) }, prepared.items.map { it.quantity })
         val packGrams = listOf(250, 500, 250, 200, 100, 150)
-        fun offer(i: Int, title: String = english[i], pack: Int = packGrams[i]) = SwiggyMcpClient.RecommendationCandidate(
-            "attested-$i", "$title · $pack g", variant = "$pack g", skuId = "attested-sku-$i",
-            catalogueQuantity = CatalogueQuantityEvidence(1, "search_variation", "attested-$i", "attested-sku-$i",
-                CatalogueQuantityFields(packSize = "$pack g")))
+        fun offer(i: Int, title: String = english[i], pack: Int = packGrams[i]) =
+            measuredStock("attested-$i","attested-sku-$i",title,"$pack g")
         val offers = native.indices.map { offer(it) }
         offers.forEachIndexed { i, candidate ->
             val result = SwiggyMcpClient.Recommendations(listOf(candidate))
@@ -206,16 +212,23 @@ class GroceryMeasuredListEnvelopeTest {
                 row("250 ग्राम टमाटर", "टमाटर", "250", "g")), false)
         val prepared = draft.prepareForReview().items
         assertEquals(listOf("potato", "green chilli", "tomato"), prepared.map { it.query })
-        fun offer(index: Int, head: String, pack: String) = SwiggyMcpClient.RecommendationCandidate(
-            "apposition-$index", "$head · $pack", variant = pack, skuId = "apposition-sku-$index",
-            catalogueQuantity = CatalogueQuantityEvidence(1, "search_variation", "apposition-$index", "apposition-sku-$index",
-                CatalogueQuantityFields(packSize = pack)))
+        fun offer(index: Int, head: String, pack: String) = measuredStock("apposition-$index","apposition-sku-$index",head,pack)
         val offers = listOf(offer(0, "Potato (Aloo Gadde)", "1 kg"),
             offer(1, "Green Chilli (Hasiru Menasinakaayi)", "100 g"), offer(2, "Tomatoes (Tamatar)", "250 g"))
+        prepared.zip(offers).forEach { (item,candidate) ->
+            assertTrue("measured subject: ${item.query}", swiggyMeasuredProduceSubjectMatches(item.query,candidate))
+            assertEquals("seller merchandise: ${item.query}",null,swiggyCatalogueContentHold(item,candidate))
+            assertEquals("unit: ${item.query}",SwiggyCartQuantityResolution.Exact(1),resolveSwiggyCartQuantity(item,candidate))
+        }
         val built = requireNotNull(SwiggyCartReviewRequest.build(prepared, offers.mapIndexed { i, c -> i to c }.toMap(), emptySet()))
         assertEquals(listOf(1, 1, 1), built.requestedItems.map { it.quantity })
         assertEquals(offers.map { it.skuId }, built.requestedItems.map { it.skuId })
         val valid = offers.first()
+        val source = prepared.first()
+        for (stale in listOf(source.copy(rawText="एक किलो टमाटर"),source.copy(rawText="एक किलो आलू कल"),
+                source.copy(quantity=Quantity.Weight(500)),source.copy(measuredProduceSubject=null))) {
+            assertEquals(SwiggyContentHold.UNVERIFIED_PRODUCE_KIND,swiggyCatalogueContentHold(stale,valid))
+        }
         val badHeads = listOf("Potato (Tamatar)", "Potato (Aloo Gadde Tomato)", "Potato (Gadde)", "Potato (Aloo Gadd)",
             "Potato ((Aloo Gadde))", "Potato (Aloo Gadde) (Aloo Gadde)", "Organic Potato (Aloo Gadde)",
             "Baby Potato (Aloo Gadde)", "BrandX Potato (Aloo Gadde)", "Buy Potato (Aloo Gadde)",
@@ -223,6 +236,8 @@ class GroceryMeasuredListEnvelopeTest {
             "Potato (Aloo Gadde) please", "Aloo Gadde (आलू)", "Potato (1 kg)", "Potato (Aloo Gadde 1)", "BrandX")
         val badOffers = badHeads.map { offer(0, it, "1 kg") } + listOf(
             valid.copy(catalogueQuantity = null), valid.copy(skuId = "unbound-sku"),
+            valid.copy(catalogueIngredients=offer(0,"Tomato (Tamatar)","1 kg").catalogueIngredients),
+            valid.copy(catalogueIngredients=null),valid.copy(merchandiseEvidenceRequested=false),
             valid.copy(variant = "500 g"), valid.copy(subtitle = "Tomato Puree"),
             valid.copy(catalogueQuantity = valid.catalogueQuantity!!.copy(fields = CatalogueQuantityFields(packSize = "500 g"))),
             valid.copy(catalogueQuantity = valid.catalogueQuantity!!.copy(fields = CatalogueQuantityFields(packSize = "2 x 500 g"))),
@@ -245,10 +260,7 @@ class GroceryMeasuredListEnvelopeTest {
             listOf(row("एक किलो आलू", "आलू", "1", "kg"), row("100 ग्राम हरी मिर्च", "हरी मिर्च", "100", "g")),
             modelNeedsClarification = false)
         val (potato, chilli) = draft.prepareForReview().items
-        fun offer(label: String, pack: String) = SwiggyMcpClient.RecommendationCandidate(
-            "demo-spin", "$label · $pack", variant = pack, skuId = "demo-sku",
-            catalogueQuantity = CatalogueQuantityEvidence(1, "search_variation", "demo-spin", "demo-sku",
-                CatalogueQuantityFields(packSize = pack)))
+        fun offer(label: String, pack: String) = measuredStock("demo-spin","demo-sku",label,pack)
         val plain = offer("Fresh Potatoes", "500 g")
         assertEquals(2, swiggyPreviewItemFromParsedItem(plain, potato).quantity)
         assertEquals(2, SwiggyCartReviewRequest.build(listOf(potato), mapOf(0 to plain), emptySet())
@@ -256,6 +268,7 @@ class GroceryMeasuredListEnvelopeTest {
         assertEquals(1, swiggyPreviewItemFromParsedItem(offer("Green Chillies", "100 g"), chilli).quantity)
         for (bad in listOf(offer("Sweet Potato", "500 g"), offer("Potato Starch", "500 g"),
             offer("Potato", "600 g"), plain.copy(catalogueQuantity = null), plain.copy(skuId = "changed-sku"),
+            plain.copy(catalogueIngredients = null), plain.copy(merchandiseEvidenceRequested = false),
             plain.copy(subtitle = "Tomato Puree"), plain.copy(variant = "600 g"),
             offer("Potato 500 g 1 kg", "500 g"))) {
             assertTrue("Unproved seller offer entered a preview", runCatching { swiggyPreviewItemFromParsedItem(bad, potato) }.isFailure)

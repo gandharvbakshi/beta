@@ -16,8 +16,9 @@ class GroceryIntentDemonstrativeCountTest {
             readyRow(source, item("ginger", source, 3, "three", required = listOf("organic"))),
         )).prepareForReview().items.single()
         assertEquals(Quantity.Count(3), parsed.quantity)
-        assertTrue(isSwiggyCandidateAllowed(parsed,
-            RecommendationCandidate(spinId = "synthetic-organic", label = "Organic Ginger")))
+        val titleOnly = RecommendationCandidate(spinId = "synthetic-organic", label = "Organic Ginger")
+        assertFalse(isSwiggyCandidateAllowed(parsed,titleOnly))
+        assertTrue(isSwiggyCandidateAllowed(parsed, formSeller("synthetic-organic","Organic Ginger")))
         for (label in listOf("Ginger", "Non-organic Ginger", "Ginger powder")) {
             assertFalse(label, isSwiggyCandidateAllowed(parsed,
                 RecommendationCandidate(spinId = "synthetic-wrong", label = label)))

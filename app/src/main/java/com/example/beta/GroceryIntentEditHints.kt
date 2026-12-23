@@ -56,4 +56,5 @@ internal object GroceryIntentEditHints {
 }
 
 /** Carries only offsets from an actual locally rejected draft; no customer text in exception/log/callback data. */
-internal class GroceryLocalEditHold(val ranges: List<IntRange>) : IllegalArgumentException("Grocery wording needs review")
+internal class GroceryLocalEditHold(val ranges: List<IntRange>, val readBackRanges: List<IntRange> = emptyList()) :
+    IllegalArgumentException("Grocery wording needs review")

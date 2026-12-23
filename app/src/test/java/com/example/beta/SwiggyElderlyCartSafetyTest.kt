@@ -17,6 +17,57 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class SwiggyElderlyCartSafetyTest {
+    @Test
+    fun weightAndPiecesWithoutIndependentTotalCannotAuthorizeTheBasket() {
+        val parsed = prepareSwiggyMcpItems("500 g bhindi\n1 kg potatoes") { null }
+        assertEquals("Baseline parsed item count", 2, parsed.size)
+
+        fun offer(id: String, title: String, variant: String) =
+            formSeller(id, title, variant)
+
+        fun checkOffer(
+            index: Int,
+            offer: SwiggyMcpClient.RecommendationCandidate,
+            admissible: Boolean,
+            exact: Boolean?
+        ) = SwiggyMcpClient.Recommendations(listOf(offer), suggested = offer).let { rec ->
+            val checked = assessSwiggyIntentQuantity(parsed[index], rec)
+            val usable = offer in swiggyUsableCandidates(checked, rec)
+            val hold = swiggyCatalogueContentHold(checked, offer)
+            val quantity = resolveSwiggyCartQuantity(checked, offer)
+            val context = "Item ${index + 1}: ${offer.label}"
+            assertEquals("$context admissibility (content hold=$hold; quantity=$quantity)", admissible, usable)
+            when (exact) {
+                true -> assertEquals(
+                    "$context quantity", SwiggyCartQuantityResolution.Exact(1), quantity
+                )
+                false -> assertFalse(
+                    "$context must not resolve exactly: $quantity",
+                    quantity is SwiggyCartQuantityResolution.Exact
+                )
+                null -> Unit
+            }
+            checked
+        }
+
+        val okra = offer("s1", "Fresh Bhindi", "500 g 6 pieces")
+        val potatoes = offer("s2", "Fresh Potatoes", "1 kg")
+        checkOffer(0, offer("s6", "Fresh Bhindi", "500 g 25–35 pcs"), false, false)
+        checkOffer(0, RecommendationCandidate("unbound", "Fresh Bhindi · 500 g", "500 g"), false, false)
+        val checked = listOf(checkOffer(0, okra, false, false), checkOffer(1, potatoes, true, true))
+        assertNull(SwiggyCartReviewRequest.build(checked, mapOf(0 to okra, 1 to potatoes), emptySet()))
+
+        checkOffer(0, offer("s3", "Fresh Bhindi", "500 g"), true, true)
+        checkOffer(0, offer("s4", "Fresh Bhindi", "30 pieces"), false, false)
+        checkOffer(0, offer("s5", "Bhindi Chips", "500 g"), false, null)
+        for (variant in listOf("30 x 500 g", "500 g x 30 pcs", "500 g each, 30 pcs",
+                "500 g 30 tablets", "500 g 30.5 pcs", "500 g 30 pcs 200 g", "approx 500 g 30 pcs")) {
+            checkOffer(0, offer("ambiguous", "Fresh Bhindi", variant), false, false)
+        }
+        checkOffer(0, okra.copy(skuId = "stale"), false, false)
+        checkOffer(0, offer("contradiction", "Fresh Bhindi 1 kg", "500 g 30 pcs"), false, false)
+    }
+
     @Test fun nutrition_claim_never_supplies_cart_weight_or_volume() {
         val weight = ParsedItem(rawText = "100g protein bar", query = "protein bar", quantity = Quantity.Weight(100))
         assertEquals(2, swiggyMeasuredPackQuantity(weight, candidate("Protein Bar 50g · 20g protein per serving")))
@@ -81,10 +132,16 @@ class SwiggyElderlyCartSafetyTest {
         val rice = ParsedItem(rawText = "1kg rice", query = "rice", quantity = Quantity.Weight(1000))
         val milk = ParsedItem(rawText = "1l milk", query = "milk", quantity = Quantity.Volume(1000))
 
-        assertEquals(2, swiggyMeasuredPackQuantity(rice, candidate("Rice · 500 g")))
-        assertEquals(2, swiggyMeasuredPackQuantity(milk, candidate("Milk · 500 ml")))
-        assertEquals(2, swiggyRequestedCartQuantity(rice, candidate("Rice · 500 g")))
-        assertEquals(2, swiggyRequestedCartQuantity(milk, candidate("Milk · 500 ml")))
+        for ((item,title,size) in listOf(Triple(rice,"Rice","500 g"),Triple(milk,"Milk","500 ml"))) {
+            val display=candidate("$title · $size")
+            assertEquals(2, swiggyMeasuredPackQuantity(item, display))
+            assertThrows(IllegalArgumentException::class.java) { swiggyRequestedCartQuantity(item, display) }
+            val identified=display.copy(skuId="current-${item.query}")
+            assertTrue(resolveSwiggyCartQuantity(item, identified) is SwiggyCartQuantityResolution.Held)
+            val proven=identified.withTestSaleReceipts(title,size)
+            assertEquals(2, swiggyRequestedCartQuantity(item, proven))
+            assertTrue(resolveSwiggyCartQuantity(item, proven.copy(skuId="other-sku")) is SwiggyCartQuantityResolution.Held)
+        }
     }
 
     @Test
@@ -329,7 +386,7 @@ class SwiggyElderlyCartSafetyTest {
     }
 
     @Test
-    fun negative_preferences_force_review_and_filter_vanilla_only() {
+    fun negative_preferences_force_review_and_require_matching_seller_evidence() {
         val items = prepareSwiggyMcpItems("ice cream without vanilla", lookup = { null })
         val item = items.single()
         val recommendation = Recommendations(candidates = listOf(candidate("Vanilla Ice Cream"), candidate("Chocolate Ice Cream")))
@@ -337,7 +394,14 @@ class SwiggyElderlyCartSafetyTest {
         assertTrue(item.avoidPhrases.contains("vanilla"))
         assertTrue(swiggySuggestionNeedsReview(item, recommendation, hasPreferred = true))
         assertFalse(isSwiggyCandidateAllowed(item, candidate("Vanilla Ice Cream")))
-        assertTrue(isSwiggyCandidateAllowed(item, candidate("Chocolate Ice Cream")))
+        fun seller(title: String, detail: String? = null) = RecommendationCandidate(
+            spinId = "ice", skuId = "tub", label = title,
+            catalogueIngredients = sellerTitleFixture("ice", "tub", title, detail = detail),
+        )
+        assertFalse(isSwiggyCandidateAllowed(item, seller("Chocolate Ice Cream")))
+        assertFalse(isSwiggyCandidateAllowed(item, candidate("Chocolate Ice Cream no vanilla")))
+        assertTrue(isSwiggyCandidateAllowed(item, seller("Chocolate Ice Cream no vanilla")))
+        assertFalse(isSwiggyCandidateAllowed(item, seller("Chocolate Ice Cream no vanilla", "Contains vanilla")))
     }
 
     @Test
@@ -375,20 +439,52 @@ class SwiggyElderlyCartSafetyTest {
             val item = prepareSwiggyMcpItems("1000 $unit $product") { null }.single()
             val query = swiggyRecommendationQuery(item)
             val spin = "$product-family"
-            fun offer(size: Int) =
+            fun legacy(size: Int) =
                 """{"spinId":"$spin","skuId":"$product-$size","label":"$product","variant":"$size $unit"}"""
+            fun bound(size: Int, quantitySku: String? = "$product-$size", titleSku: String = "$product-$size"): String {
+                val measure = "$size $unit"
+                val receipt = """"version":1,"source":"search_variation","spinId":"$spin""""
+                val title = ""","catalogueIngredients":{$receipt,"skuId":"$titleSku","fields":{"displayName":"$product","variantName":"$measure"}}"""
+                val quantity = quantitySku?.let {
+                    ""","catalogueQuantity":{$receipt,"skuId":"$it","fields":{"variantName":"$measure","packSize":"$measure"}}"""
+                }.orEmpty()
+                return legacy(size).dropLast(1) + title + quantity + "}"
+            }
             for (sizes in listOf(listOf(250, 500), listOf(500, 250))) {
                 for (preferred in sizes) {
-                    val body = """{"ingredientPredicateVersion":1,"sellerPropertyVersion":2,
+                    fun decode(negotiated: Boolean, offer: (Int) -> String): Recommendations {
+                        val merchandiseVersion = if (negotiated) """"merchandiseEvidenceVersion":1,""" else ""
+                        val body = """{$merchandiseVersion"ingredientPredicateVersion":1,"sellerPropertyVersion":2,
                         "sellerAssessmentPolicy":"${SwiggySellerAssessment.POLICY}","results":[{
                         "query":"$query","ingredientPredicates":[],"sellerProperties":null,
                         "candidates":[${sizes.joinToString(",") { offer(it) }}],"suggested":${offer(preferred)}}]}"""
-                    val recommendation = SwiggyMcpClient.parseRecommendationBatch(
-                        body, expectedIngredientPredicates = listOf(emptyList()), expectedSellerProperties = listOf(null),
-                    ).single()
+                        return SwiggyMcpClient.parseRecommendationBatch(body, expectedIngredientPredicates = listOf(emptyList()),
+                            expectedSellerProperties = listOf(null), expectMerchandiseEvidence = negotiated).single()
+                    }
+                    fun rejected(r: Recommendations) {
+                        val checked = assessSwiggyIntentQuantity(item,r)
+                        assertEquals(sizes.map { "$product-$it" }, r.candidates.map { it.skuId })
+                        assertTrue(swiggyUsableCandidates(checked,r).isEmpty())
+                        for (c in r.candidates + requireNotNull(r.suggested)) {
+                            assertTrue(resolveSwiggyCartQuantity(checked,c) is SwiggyCartQuantityResolution.Held)
+                            assertNull(SwiggyCartReviewRequest.build(listOf(checked),mapOf(0 to c),emptySet()))
+                        }
+                    }
+                    // An ID, a display size and a rank do not prove what is sold, even on the old wire.
+                    rejected(decode(false,::legacy))
+                    rejected(decode(true) { bound(it, quantitySku=null) })
+                    rejected(decode(true) { bound(it, quantitySku="$product-${750-it}") })
+                    rejected(decode(true) { bound(it, titleSku="$product-${750-it}") })
+                    val recommendation = decode(true) { bound(it) }
                     val checked = assessSwiggyIntentQuantity(item, recommendation)
                     val usable = swiggyUsableCandidates(checked, recommendation)
                     assertEquals("Both packs must be eligible", sizes.map { "$product-$it" }, usable.map { it.skuId })
+                    for ((index,c) in usable.withIndex()) {
+                        assertTrue(c.merchandiseEvidenceRequested)
+                        assertEquals(listOf(product), c.catalogueIngredients?.titlesFor(c.spinId,c.skuId))
+                        assertEquals("${sizes[index]} $unit", c.catalogueQuantity?.fields?.packSize)
+                        assertEquals(SwiggyCartQuantityResolution.Exact(1000 / sizes[index]),resolveSwiggyCartQuantity(checked,c))
+                    }
                     assertEquals("$product-$preferred", recommendation.suggested?.skuId)
                     val selected = swiggyDefaultSuggestion(checked, usable, recommendation.suggested)
                     val preview = requireNotNull(SwiggyCartReviewRequest.build(

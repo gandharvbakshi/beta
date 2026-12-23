@@ -76,7 +76,8 @@ class SwiggySourceMerchandiseSellerTest {
         for ((prep, offer, expected) in listOf(
             Triple(preparation("dark chocolate",null),offer("Dark Chocolate",variant="1 pack",size="1 pack"),1),
             Triple(preparation("dark chocolate","two","bar"),offer("Dark Chocolate",variant="1 bar · 100 g",size="100 g"),2),
-            Triple(preparation("dark chocolate","two","bar"),offer("Dark Chocolate",variant="1 bar",size="1 bar"),null),
+            Triple(preparation("dark chocolate","two","bar"),offer("Dark Chocolate",variant="1 bar",size="1 bar"),2),
+            Triple(preparation("dark chocolate","two","bar"),offer("Dark Chocolate",variant="1 bar",size="3 bars per pack"),null),
             Triple(preparation("green apples",null),offer("Green Apples",variant="1 bar",size="1 bar"),null),
             Triple(preparation("dark chocolate",null),offer("Dark Chocolate",variant="1 bar",size="1 bar"),null),
         )) {
@@ -85,6 +86,8 @@ class SwiggySourceMerchandiseSellerTest {
             assertEquals(offer.label,expected != null,swiggyUsableCandidates(item,rec).isNotEmpty())
             val review = SwiggyCartReviewRequest.build(listOf(item),mapOf(0 to offer),emptySet(),prep.auditedBasket)
             assertEquals(offer.label,expected,review?.requestedItems?.single()?.quantity)
+            if (expected == 2 && offer.variant == "1 bar")
+                assertEquals("named-unit proposal still needs acknowledgement", listOf(offer.skuId), review!!.quantityProposals.map { it.skuId })
         }
     }
 }

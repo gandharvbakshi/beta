@@ -2,18 +2,16 @@ package com.example.beta
 
 import java.util.Locale
 
-// Exact food names, not SKU identities or synonyms. Source: MoHFW, Indicative
-// Nutritional Family Food Basket (2026), printed p. 33, regional food table.
-// See docs/NOV09_CATALOGUE_FIRST.md. Never use this table to change a query,
-// equate varieties, infer a diet, or determine a pack size or a cart count.
-private val weighedStapleNames = setOf(
-    "toor dal", "arhar dal", "chana dal", "moong dal", "masoor dal", "urad dal", "udad dal",
-    "horse gram", "bengal gram", "black gram", "green gram", "moth bean",
-    "raw rice", "boiled rice", "parboiled rice", "joha rice", "red sticky rice",
-    "soya chunks", "roasted peanuts", "roasted chana", "roasted green gram",
-)
-
+// Frozen compile-time view of the backend's food-role data. Never use it for
+// identity, dietary suitability, measured size, or number of sale units.
 internal fun isDocumentedWeighedStaple(wholeName: String): Boolean =
-    wholeName.lowercase(Locale.ROOT) in weighedStapleNames
+    wholeName.lowercase(Locale.ROOT) in documentedSolidFoodNames
+
+// FSSAI cereal products, ch. 2.4, sections 1, 5, 17, 18 and 34. A category
+// witness ONLY for an explicitly labelled net weight. Not a synonym list.
+private val cerealFlourNames = setOf("wheat flour", "barley flour", "bajra flour", "pearl millet flour",
+    "jowar flour", "sorghum flour", "ragi flour")
+
+internal fun isDocumentedCerealFlour(name: String) = name.lowercase(Locale.ROOT) in cerealFlourNames
 
 internal val groceryCutForms = setOf("slices", "flakes", "pieces")

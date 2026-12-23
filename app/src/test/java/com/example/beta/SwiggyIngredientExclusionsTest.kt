@@ -137,11 +137,16 @@ class SwiggyIngredientExclusionsTest {
     }
 
     @Test
-    fun every_protected_exclusion_needs_its_own_claim_and_generic_dislikes_stay_generic() {
+    fun every_protected_exclusion_needs_its_own_explicit_seller_claim() {
         val all = listOf("maida", "palm oil", "salt", "added salt", "added sugar")
         assertTrue(allowed(all, "Biscuits zero maida, palm-oil-free, no salt, no added salt, no added sugar"))
         assertFalse(allowed(all, "Biscuits zero maida, palm-oil-free, no salt, no added sugar"))
-        assertTrue(allowed("vanilla", "Chocolate biscuits"))
+    }
+
+    @Test
+    fun a_generic_vanilla_exclusion_cannot_be_proven_by_silence() {
+        assertTrue(allowed("vanilla", "Chocolate biscuits no vanilla"))
+        assertFalse(allowed("vanilla", "Chocolate biscuits"))
         assertFalse(allowed("vanilla", "Vanilla chocolate biscuits"))
     }
 
@@ -223,6 +228,7 @@ class SwiggyIngredientExclusionsTest {
         strictMatchPhrase: String? = null,
     ): Boolean = isSwiggyCandidateAllowed(
         item = ParsedItem(rawText = query, query = query, strictMatchPhrase = strictMatchPhrase, avoidPhrases = exclusions),
-        candidate = RecommendationCandidate(spinId = "biscuits", label = label),
+        candidate = RecommendationCandidate(spinId = "biscuits", skuId = "biscuit-sku", label = label,
+            catalogueIngredients = sellerTitleFixture("biscuits","biscuit-sku",label)),
     )
 }

@@ -334,19 +334,19 @@ class GroceryIntentRetailUnitProjectionTest {
             SwiggyMcpClient.RequestedItem("milk-half-litre", 6, "Milk 500 ml", "sku-milk-500", IntentCartQuantityMode.TARGET),
         )
         assertEquals(expectedVector, request.requestedItems)
-        assertEquals(rows.map { it.source }, request.sourceItems.map { it.rawText })
+        assertEquals(rows.map { it.source }, (request.origin as SwiggyCartReviewOrigin.Parsed).items.map { it.rawText })
         assertEquals("only the egg pack amount requires a quantity proposal acknowledgement", listOf(1),
             request.quantityProposals.map { it.rowIndex })
         val eggProposal = request.quantityProposals.single()
         assertEquals("sku-eggs-6", eggProposal.skuId)
         assertEquals(2, eggProposal.quantity)
-        assertEquals("retail-offer-v2", eggProposal.evidence.resolverVersion)
+        assertEquals("retail-offer-v2", (eggProposal.evidence as SwiggyQuantityProposalEvidence.Parsed).resolverVersion)
         assertEquals("2 packets of 6 pieces eggs", eggProposal.source)
-        assertEquals("2 packets of 6 pieces eggs", eggProposal.evidence.sourceItem.rawText)
-        assertEquals(eggsOffer, eggProposal.evidence.candidate)
-        assertTrue(eggProposal.evidence.contents is SwiggyRetailOfferContents.Proven)
+        assertEquals("2 packets of 6 pieces eggs", (eggProposal.evidence as SwiggyQuantityProposalEvidence.Parsed).sourceItem.rawText)
+        assertEquals(eggsOffer, (eggProposal.evidence as SwiggyQuantityProposalEvidence.Parsed).candidate)
+        assertTrue((eggProposal.evidence as SwiggyQuantityProposalEvidence.Parsed).contents is SwiggyRetailOfferContents.Proven)
         assertEquals(GroceryPackMeasure.of(BigDecimal("6"), "pieces"),
-            (eggProposal.evidence.contents as SwiggyRetailOfferContents.Proven).measure)
+            ((eggProposal.evidence as SwiggyQuantityProposalEvidence.Parsed).contents as SwiggyRetailOfferContents.Proven).measure)
 
         val countRows = rows.mapIndexed { index, row ->
             if (index < 2) row.copy(sourceQuantityUnit = "count") else row
@@ -373,15 +373,15 @@ class GroceryIntentRetailUnitProjectionTest {
         val countRequest = requireNotNull(SwiggyCartReviewRequest.buildContext(countBasket, selected, emptySet()))
         assertEquals("count projection preserves the exact selected SKU/cart-unit/mode vector",
             expectedVector, countRequest.requestedItems)
-        assertEquals(rows.map { it.source }, countRequest.sourceItems.map { it.rawText })
+        assertEquals(rows.map { it.source }, (countRequest.origin as SwiggyCartReviewOrigin.Parsed).items.map { it.rawText })
         assertEquals("count projection preserves the review-proposal row and quantity",
             request.quantityProposals.map { Triple(it.rowIndex, it.skuId, it.quantity) },
             countRequest.quantityProposals.map { Triple(it.rowIndex, it.skuId, it.quantity) })
         val countProposal = countRequest.quantityProposals.single()
         assertEquals("2 packets of 6 pieces eggs", countProposal.source)
-        assertEquals("2 packets of 6 pieces eggs", countProposal.evidence.sourceItem.rawText)
-        assertEquals(eggsOffer, countProposal.evidence.candidate)
-        assertEquals(eggProposal.evidence.contents, countProposal.evidence.contents)
+        assertEquals("2 packets of 6 pieces eggs", (countProposal.evidence as SwiggyQuantityProposalEvidence.Parsed).sourceItem.rawText)
+        assertEquals(eggsOffer, (countProposal.evidence as SwiggyQuantityProposalEvidence.Parsed).candidate)
+        assertEquals((eggProposal.evidence as SwiggyQuantityProposalEvidence.Parsed).contents, (countProposal.evidence as SwiggyQuantityProposalEvidence.Parsed).contents)
 
         val wrongEggOffer = withCataloguePackSize(
             RecommendationCandidate("eggs-three-pack", "Eggs Packet of 3 Pieces", skuId = "sku-eggs-3"),

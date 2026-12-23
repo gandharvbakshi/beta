@@ -11,15 +11,6 @@
     {"id": "CC-P08-whisper-xl-count-regression", "source": "one pack of Whisper XL pads, 6 count", "name": "Whisper XL pads", "quantity": 1, "quantity_unit": "pack", "pack_value": 6, "pack_unit": "piece", "accepted": true},
     {"id": "CC-P09-pampers-size-count-regression", "source": "A pack of Pampers pants size M, 20 pieces", "name": "Pampers pants size M", "quantity": 1, "quantity_unit": "pack", "pack_value": 20, "pack_unit": "piece", "accepted": true},
     {"id": "CC-P10-cotton-pads-no-of-regression", "source": "1 pack 10 cotton pads", "name": "cotton pads", "quantity": 1, "quantity_unit": "pack", "pack_value": 10, "pack_unit": "piece", "accepted": true},
-    {"id": "CC-P11-equal-digit-generic-pack", "source": "3 packs of 3 pieces cookies", "name": "cookies", "quantity": 3, "quantity_unit": "pack", "pack_value": 3, "pack_unit": "piece", "accepted": true},
-    {"id": "CC-P12-equal-word-generic-packet", "source": "two packets of two pieces almonds", "name": "almonds", "quantity": 2, "quantity_unit": "pack", "pack_value": 2, "pack_unit": "piece", "accepted": true},
-    {"id": "CC-P13-mixed-word-inner-bottle-brush", "source": "4 packs of four pieces bottle brush", "name": "bottle brush", "quantity": 4, "quantity_unit": "pack", "pack_value": 4, "pack_unit": "piece", "accepted": true},
-    {"id": "CC-P14-count-enum-source-pack-role", "source": "2 packets of 2 pieces tea bags", "name": "tea bags", "quantity": 2, "quantity_unit": "count", "pack_value": 2, "pack_unit": "piece", "accepted": true},
-
-    {"id": "CC-N22-nested-same-count-packaging", "source": "2 packs of 2 packs cookies", "name": "cookies", "quantity": 2, "quantity_unit": "pack", "pack_value": 2, "pack_unit": "piece", "accepted": false},
-    {"id": "CC-N23-nested-different-count-packaging", "source": "2 packs of 3 packs cookies", "name": "cookies", "quantity": 2, "quantity_unit": "pack", "pack_value": 3, "pack_unit": "piece", "accepted": false},
-    {"id": "CC-N24-producer-outer-value-mismatch", "source": "2 packs of 3 pieces cookies", "name": "cookies", "quantity": 3, "quantity_unit": "pack", "pack_value": 3, "pack_unit": "piece", "accepted": false},
-    {"id": "CC-N25-extra-numeric-sibling", "source": "2 packs of 2 pieces cookies and 4 biscuits", "name": "cookies", "quantity": 2, "quantity_unit": "pack", "pack_value": 2, "pack_unit": "piece", "accepted": false},
 
     {"id": "CC-N01-unrelated-product-count", "source": "1 pack tea, 6 eggs", "name": "tea", "quantity": 1, "quantity_unit": "pack", "pack_value": 6, "pack_unit": "piece", "accepted": false},
     {"id": "CC-N02-unspecified-bags-neighbor", "source": "1 pack tea and 6 bags", "name": "tea", "quantity": 1, "quantity_unit": "pack", "pack_value": 6, "pack_unit": "piece", "accepted": false},

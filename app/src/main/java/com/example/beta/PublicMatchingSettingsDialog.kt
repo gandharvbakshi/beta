@@ -18,6 +18,13 @@ import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.widget.AppCompatRadioButton
 import kotlin.math.roundToInt
 
+internal fun matchingDisclosureResource(publicOpenAi: Boolean, shopperPreview: Boolean,
+                                        shopperPick: Boolean = false): Int = when {
+    publicOpenAi || !shopperPreview -> R.string.matching_openai_disclosure
+    shopperPick -> R.string.matching_shopper_pick_disclosure
+    else -> R.string.matching_shopper_text_disclosure
+}
+
 /** Local settings only; showing or cancelling the dialog cannot start a matching request. */
 internal class PublicMatchingSettingsDialog(
     private val activity: Activity,
@@ -26,6 +33,7 @@ internal class PublicMatchingSettingsDialog(
     private val useStandard: () -> Boolean,
     private val ui: Context = activity,
     private val internalAllow: ((GroceryIntentPreferences.Mode) -> Boolean)? = null,
+    private val standardOnly: Boolean = false,
 ) {
     private val body = LinearLayout(ui).apply {
         id = android.R.id.list
@@ -77,6 +85,18 @@ internal class PublicMatchingSettingsDialog(
     private fun choices(choice: GroceryIntentSelection, choosingAgain: Boolean = false, notice: Int? = null,
                         noticeText: CharSequence? = null) {
         page(R.string.matching_settings_title)
+        if (standardOnly) {
+            if (choice == GroceryIntentSelection.Disabled) {
+                message(R.string.matching_standard_detail)
+                action(android.R.string.ok, true) { dialog.dismiss() }
+            } else {
+                message(R.string.matching_earlier_unavailable)
+                message(R.string.matching_standard_detail)
+                action(R.string.matching_use_standard, true) { save(openAi = false) }
+                action(R.string.common_not_now, false) { dialog.dismiss() }
+            }
+            return
+        }
         if (internalAllow != null) {
             internalChoices(choice, choosingAgain, notice, noticeText)
             return
@@ -166,7 +186,8 @@ internal class PublicMatchingSettingsDialog(
         val name = providerName(mode)
         val title = if (publicOpenAi) R.string.matching_openai_consent else R.string.matching_provider_consent
         page(title, if (publicOpenAi) activity.getString(title) else activity.getString(title, name))
-        messageText(activity.getString(R.string.matching_openai_disclosure, name))
+        messageText(activity.getString(matchingDisclosureResource(publicOpenAi, BuildConfig.BETA_SHOPPER_PREVIEW_ENABLED,
+            BuildConfig.BETA_SHOPPER_PICK_V3_ENABLED), name))
         if (publicOpenAi) action(R.string.matching_allow_openai, true) { saveProvider(mode, publicOpenAi = true) }
         else actionText(activity.getString(R.string.matching_provider_allow, name), true) {
             saveProvider(mode, publicOpenAi = false)
@@ -178,7 +199,8 @@ internal class PublicMatchingSettingsDialog(
     private fun saveProvider(mode: GroceryIntentPreferences.Mode, publicOpenAi: Boolean) {
         val written = if (publicOpenAi) allow() else internalAllow?.invoke(mode) == true
         val current = if (written) read() else null
-        if (isExactProviderSelection(current, mode)) {
+        if (isExactProviderSelection(current, mode) && (publicOpenAi || !BuildConfig.BETA_SHOPPER_PICK_V3_ENABLED ||
+                (current as? GroceryIntentSelection.Enabled)?.shopperConsentVersion == ShopperPreviewSession.PICK_CONSENT)) {
             choices(requireNotNull(current))
             return
         }
@@ -220,6 +242,7 @@ internal class PublicMatchingSettingsDialog(
         val current = if (written) read() else null
         if (current != null && (if (openAi) isExactProviderSelection(current, GroceryIntentPreferences.Mode.OPENAI)
             else current == GroceryIntentSelection.Disabled)) {
+            if (standardOnly) return dialog.dismiss()
             val internalOffNotice = if (internalAllow != null && wasOn && !openAi && previousMode != null)
                 activity.getString(R.string.matching_provider_off, providerName(previousMode)) else null
             choices(current,

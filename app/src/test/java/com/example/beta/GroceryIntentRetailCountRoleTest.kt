@@ -2,6 +2,7 @@ package com.example.beta
 
 import com.example.beta.SwiggyMcpClient.RecommendationCandidate
 import com.example.beta.SwiggyMcpClient.Recommendations
+import com.example.beta.automation.ParsedItem
 import com.example.beta.automation.Quantity
 import com.example.beta.automation.IntentLocalAmount
 import com.example.beta.automation.IntentQuantityOrigin
@@ -17,6 +18,260 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class GroceryIntentRetailCountRoleTest {
+    @Test fun aDetachedConditionIsNeitherMerchandiseNorPermissionToDropWords() {
+        val first = "one jar of black pepper"
+        val last = "two cartons of coconut water without sugar"
+        for (middle in listOf(", please, and ", ", and ")) {
+            val source = first + middle + last
+            val items = prepareSwiggyMcpItems(source) { null }
+            assertEquals(source, 2, items.size)
+            assertTrue(source, items.first().query.contains("black pepper") && items.last().query.contains("coconut water"))
+            assertEquals(source, Quantity.Count(2), items.last().quantity)
+            assertTrue(source, items.last().avoidPhrases.any { it.contains("sugar", true) })
+        }
+        for (food in listOf("agar powder", "agar agar powder")) {
+            val items = prepareSwiggyMcpItems("$food, coconut water") { null }
+            assertEquals(food, listOf(food, "coconut water"), items.map { it.query })
+        }
+        for (aside in listOf("if you please", "(if you please)", "unless the price has changed",
+                "if you can get sugar-free", "(if you can get sugar-free)", "agar mil jaye")) {
+            val source = "$first, $aside, and $last"
+            var preferencesRead = false
+            assertTrue(source, prepareSwiggyMcpItems(source) { preferencesRead = true; null }.isEmpty())
+            assertFalse("nothing should enter discovery: $source", preferencesRead)
+            val raw = com.example.beta.automation.InstructionParser.parseShoppingList(source)
+            assertTrue("final gate has rows but not the entire instruction: $source",
+                standardListHasUnownedRequirement(raw))
+            assertTrue("skipping a row must not waive its condition: $source",
+                standardListHasUnownedRequirement(raw, source))
+        }
+    }
+
+    @Test fun spokenListFrameMustBindToTheSameTwoOriginalRowsAsTheParser() {
+        val rows = listOf("do packet peanuts", "ek bottle coconut water")
+        val src = "Bhai, " + rows.joinToString(" aur ") + " chahiye."
+        val items = prepareSwiggyMcpItems(src) { null }
+        val diag = items.joinToString { "${it.rawText} => ${it.query}, ${it.quantity}, ${it.quantitySignal}" }
+        assertEquals(diag, rows, items.map { it.rawText })
+        assertNull(diag, swiggyMcpItemValidationMessage(src,items))
+        assertTrue("whole-list coverage", groceryIntentParserClauseScopeProven(src, rows))
+        assertFalse(groceryIntentParserClauseScopeProven(src, rows, rows.take(1)))
+        for (unscoped in listOf("Bhai, do packet peanuts aur ek bottle coconut water",
+                "Bhai, strawberry jam ka ek jar aur do carton toned milk")) {
+            assertTrue("Do not shop an emitted greeting: $unscoped", prepareSwiggyMcpItems(unscoped) { null }.isEmpty())
+        }
+        assertFalse(possibleGreetingWasEmitted("one jar of Hello, and one tin of beans", "Hello"))
+        for (tail in listOf(" nahi chahiye", " agar sasta hai chahiye", " aur sugar chahiye", " 3 chahiye")) {
+            assertFalse(tail, groceryIntentParserClauseScopeProven("Bhai, " + rows.joinToString(" aur ") + tail, rows))
+        }
+    }
+    @Test fun packetAgreementCannotPromoteAContentsProposalToExact() {
+        for (source in listOf("three packets of tea", "three packet of tea", "teen packet of tea",
+                "teen packet peanuts", "do packet peanuts", "two packets peanuts")) {
+            val syntax = requireNotNull(sourcePacketOfferSyntax(source)) { source }
+            val item = prepareSwiggyMcpItems(source) { null }.single()
+            assertNull(source, item.validNamedRetailReceipt())
+            assertTrue(source, item.packetOfferProofMatches(syntax))
+            val title = source.substring(syntax.identity)
+            val offer = RecommendationCandidate(spinId = "s", skuId = "k", label = title, variant = "200 g",
+                catalogueQuantity = CatalogueQuantityEvidence(1, "search_variation", "s", "k", CatalogueQuantityFields(variantName = "200 g")),
+                catalogueIngredients = sellerTitleFixture("s", "k", title, "200 g"))
+            val checked = assessSwiggyIntentQuantity(item, Recommendations(listOf(offer)))
+            val result = resolveSwiggyCartQuantity(checked, offer)
+            assertTrue("$source: $result", result is SwiggyCartQuantityResolution.RetailProposal)
+        }
+        for (label in listOf("6 pack juice", "6 pack of cola", "1 packs of oats", "a 6-pack carrier", "two small pack clips",
+            "two packet clip", "some packets of tea", "3 packets of tea or sugar"))
+            assertNull(label, sourcePacketOfferSyntax(label))
+    }
+    @Test fun connectorlessNamedFormsNeedBothAContentsNounAndSellerNameClearance() {
+        for ((source, noun, literal) in listOf(
+            Triple("do carton toned milk", "toned milk", "carton toned milk"),
+            Triple("ek bottle coconut water", "coconut water", "bottle coconut water"),
+            Triple("two pouches rolled oats", "rolled oats", "pouches rolled oats"),
+        )) {
+            val item = prepareSwiggyMcpItems(source) { null }.single()
+            val slots = requireNotNull(item.validNamedRetailReceipt()) { source }
+            assertEquals(noun, source.substring(slots.identity))
+            assertEquals(literal, slots.alternateLiteral())
+            assertEquals(noun to noun, swiggyCatalogueLookup(item))
+            for (clear in listOf(null, noun, literal + " extra")) {
+                assertNotNull(source, swiggyIntentQuantityIssue(item, Recommendations(emptyList(), query = noun, clearedLiteralName = clear)))
+            }
+            assertNull(source, swiggyIntentQuantityIssue(item, Recommendations(emptyList(), query = noun, clearedLiteralName = literal)))
+            val rival = RecommendationCandidate(spinId = "other", skuId = "other", label = literal)
+            assertNotNull(source, swiggyIntentQuantityIssue(item, Recommendations(listOf(rival), query = noun, clearedLiteralName = literal)))
+            val otherSpelling = if (slots.packaging == "pouch") "pouch" else slots.packaging + "s"
+            val inflected = rival.copy(label = "Supplier $otherSpelling $noun")
+            assertNotNull(source, swiggyIntentQuantityIssue(item, Recommendations(emptyList(), suggested = inflected, query = noun, clearedLiteralName = literal)))
+        }
+        for (literal in listOf("one bottle brush", "do can opener", "one bottle gourd", "two pack abs",
+                "do carton toned milk without sugar", "two small jars coconut water", "two tubes oat dispenser",
+                "if cheap do carton toned milk", "two tins 500 g rolled oats", "two jars rolled oats or sugar"))
+            assertNull(literal, standardRetailSlots(literal)?.alternateLiteral())
+        val upper = "ek bag BHINDI"
+        val mixed = prepareSwiggyMcpItems("$upper aur do carton toned milk") { null }
+        assertEquals(2, mixed.size)
+        val looks = mixed.map(::swiggyCatalogueLookup)
+        assertEquals(listOf("BHINDI", "toned milk"), looks.map { it.first })
+        val wire = SwiggyMcpClient.recommendationBatchFields("test", looks.map { it.first }, looks.map { it.second },
+            mixed.map { it.ingredientProvenance }, standardRestrictionWindow(mixed), standardPhysicalEvidence = true)
+        assertEquals(listOf("bag BHINDI", "carton toned milk"), wire.body["catalogueNameAlternatives"])
+    }
+    @Test fun standardProductFirstCountBindsTheOriginalNounNumberAndSaleForm() {
+        for ((source, noun, form) in listOf(
+            Triple("apricot jam ke do jar", "apricot jam", "jar"),
+            Triple("dish soap ki 2 bottle", "dish soap", "bottle"),
+            Triple("coconut water ka do carton", "coconut water", "carton"),
+        )) {
+            val item = prepareSwiggyMcpItems(source) { null }.single()
+            val slots = requireNotNull(item.validNamedRetailReceipt()) { source }
+            assertEquals(noun, source.substring(slots.identity))
+            assertEquals(form, source.substring(slots.container))
+            assertEquals(source.substring(slots.count.startUtf16, slots.count.endUtf16), slots.count.atom)
+            assertEquals(Quantity.Count(2), item.quantity)
+            assertNull(slots.size)
+            assertNull(item.copy(quantity = Quantity.Count(1)).validNamedRetailReceipt())
+            assertNull(item.copy(rawText = source.replace(noun, "other")).validNamedRetailReceipt())
+        }
+        val source = "strawberry jam ka ek jar aur do carton toned milk"
+        val clauses = source.split(" aur ")
+        assertNotNull("first original slots", standardRetailSlots(clauses.first()))
+        assertTrue("first original boundaries", groceryIntentSourceClauseContextProven(source, clauses.first(), clauses.first().length))
+        assertTrue("whole original scope", groceryIntentParserClauseScopeProven(source, clauses))
+        assertFalse(groceryIntentParserClauseScopeProven(source, clauses, listOf(clauses.first())))
+        for (bad in listOf(" aur do aur ", " aur nahi ", " ya ", " aur aur ")) {
+            assertFalse(bad, groceryIntentParserClauseScopeProven(clauses.joinToString(bad), clauses))
+        }
+        assertFalse(groceryIntentParserClauseScopeProven("$source aur", clauses))
+        val rows = prepareSwiggyMcpItems(source) { null }
+        assertEquals(2, rows.size)
+        assertNull(rows.joinToString { "${it.query}:${it.quantity}:${it.quantitySignal}:${it.validNamedRetailReceipt() != null}" },
+            swiggyMcpItemValidationMessage(source, rows))
+        assertEquals(listOf(Quantity.Count(1), Quantity.Count(2)), rows.map { it.quantity })
+    }
+
+    @Test fun productFirstCountCannotAbsorbAConditionSecondQuantityOrQuotedName() {
+        for (source in listOf("if cheap jam ka ek jar", "jam ka ek jar if cheap", "jam ka ek jar do",
+            "jam ke ke do jar", "not strawberry jam ka ek jar", "milk without sugar ka ek jar",
+            "jam ka 0 jar", "jam ka 21 jar", "jam ka ek jar lid", "1 apple ka ek jar",
+            "\"jam ka ek jar\"", "jam ka one free jar", "jar opener ka ek jar")) {
+            assertNull(source, standardRetailSlots(source))
+        }
+    }
+
+    @Test
+    fun standardDictionaryEntityUsesOriginalSlotsThroughSellerReview() {
+        for ((source, noun, form) in listOf(
+            Triple("two cartons of milk please.", "milk", "carton"),
+            Triple("two bottles of coconut water please.", "coconut water", "bottle"),
+            Triple("two pouches of black pepper kindly!", "black pepper", "pouch"),
+        )) {
+            val item = prepareSwiggyMcpItems(source) { null }.single()
+            val receipt = requireNotNull(item.validNamedRetailReceipt()) { source }
+            assertEquals(source, receipt.source)
+            assertEquals(noun, source.substring(receipt.identity))
+            assertEquals(form, receipt.packaging)
+            assertTrue(requireNotNull(receipt.terminalDiscourse).first > receipt.identity.last)
+            assertEquals("two", receipt.count.atom)
+            assertEquals(Quantity.Count(2), item.quantity)
+            assertEquals(noun to noun, swiggyCatalogueLookup(item))
+            assertNull(item.copy(quantity = Quantity.Count(1)).validNamedRetailReceipt())
+            assertNull(item.copy(rawText = source.replace("two", "three")).validNamedRetailReceipt())
+            val stripped = item.copy(intentQuantityProvenance = null, requiresIntentQuantityProof = false)
+            assertNotNull(swiggyIntentQuantityIssue(stripped, Recommendations(emptyList())))
+            fun seller(container: String) = RecommendationCandidate(
+                spinId = "seller-$container", label = "$noun $container", skuId = "sku-$container",
+                catalogueQuantity = CatalogueQuantityEvidence(1, "search_variation", "seller-$container",
+                    "sku-$container", CatalogueQuantityFields(variantName = "1 $container")))
+            val right = seller(form)
+            val wrong = seller("tub")
+            val offers = Recommendations(listOf(wrong, right))
+            val checked = assessSwiggyIntentQuantity(item, offers)
+            assertEquals(listOf(right.spinId to 2), swiggyEligibleDisplayOffers(checked, offers, 2)
+                .map { it.offer.spinId to it.units })
+            assertFalse(swiggyIntentQuantityCandidateChecked(stripped, right))
+        }
+    }
+
+    @Test
+    fun discourseCannotEraseUnrecognisedNamesQuantitiesOrRequirements() {
+        for (source in listOf(
+            "one jar of tea called Yes Please.", "one jar of \"Yes Please\".", "one jar of yes please.",
+            "one bottle of milk without sugar please.", "one bottle of milk please if cheap.",
+            "one bottle of milk and two please.", "one bottle of milk please not two.",
+            "2 bars of 20 g protein please",
+        )) assertNull(source, standardRetailSlots(source))
+        assertNull(sourceRetailCountReceipt("two cartons of milk please.")) // V1/V2 grammar unchanged
+    }
+
+    @Test
+    fun unfamiliarRetailNounNeedsCurrentUnanimousSellerTitlesOnTheChosenSku() {
+        val source = "two jars of apricot preserve please."
+        val item = prepareSwiggyMcpItems(source) { null }.single()
+        assertTrue(requireNotNull(item.validNamedRetailReceipt()).needsSellerNoun)
+        assertEquals("apricot preserve" to "apricot preserve", swiggyCatalogueLookup(item))
+        fun offer(form: String, title: String = "Apricot Preserve", other: String = title): RecommendationCandidate {
+            val spin = "spin-$form"
+            val sku = "sku-$form"
+            val raw = """{"version":1,"source":"search_variation","spinId":"$spin","skuId":"$sku","fields":{"displayName":"$title","title":"$other","variantName":"1 $form"}}"""
+            return RecommendationCandidate(spinId = spin, skuId = sku, label = title, variant = "1 $form",
+                catalogueIngredients = requireNotNull(CatalogueIngredientEvidence.parse(JsonParser(raw).parseStrict(), spin, sku, emptySet())),
+                catalogueQuantity = CatalogueQuantityEvidence(1,"search_variation",spin,sku,CatalogueQuantityFields(variantName = "1 $form")),
+                merchandiseEvidenceRequested = true)
+        }
+        val jar = offer("jar")
+        val pouch = offer("pouch")
+        val term = swiggyCatalogueLookup(item).first
+        val originalName = requireNotNull(item.validNamedRetailReceipt()?.alternateLiteral())
+        fun eligible(vararg candidates: RecommendationCandidate, suggestion: RecommendationCandidate? = null): List<String> {
+            val rec = Recommendations(candidates.toList(), suggested = suggestion, query = term, clearedLiteralName = originalName)
+            val checked = assessSwiggyIntentQuantity(item, rec)
+            return swiggyEligibleDisplayOffers(checked, rec, 5).map { it.offer.spinId }
+        }
+        assertEquals(listOf(jar.spinId), eligible(pouch, jar))
+        for (bad in listOf(pouch, jar.copy(catalogueIngredients = null), jar.copy(skuId = "another"),
+            jar.copy(label = "Other"), jar.copy(merchandiseEvidenceRequested = false),
+            offer("jar","Apricot Preserve","Apricot Sauce"), offer("jar","Apricot Preserve With Sugar"))) {
+            assertTrue(eligible(bad, suggestion = bad).isEmpty())
+        }
+        val rival = offer("tin", "Apricot Preserve Please")
+        assertTrue(eligible(jar, rival).isEmpty())
+        assertTrue(eligible(jar, suggestion = rival).isEmpty())
+        val receipt = Recommendations(listOf(jar), query = term, clearedLiteralName = originalName)
+        val rows = listOf(item)
+        val actualWire = SwiggyMcpClient.recommendationBatchFields("synthetic", listOf(term), listOf(term),
+            rows.map { it.ingredientProvenance }, standardRestrictionWindow(rows),
+            standardPhysicalEvidence = standardMerchandiseEvidenceNeeded(rows))
+        assertEquals(listOf(originalName), actualWire.body["catalogueNameAlternatives"])
+        val padding = List(SWIGGY_RECOMMENDATION_BATCH_SIZE) { Recommendations(emptyList()) }
+        assertNull(SwiggyMcpClient.reconcileCatalogueVetoes(padding + receipt).last().clearedLiteralName)
+        for (wrong in listOf(receipt.copy(clearedLiteralName = null), receipt.copy(clearedLiteralName = "apricot preserve kindly"),
+            receipt.copy(query = "apricot"))) assertNotNull(swiggyIntentQuantityIssue(item, wrong))
+        val checked = assessSwiggyIntentQuantity(item, receipt)
+        assertFalse(swiggyIntentQuantityCandidateChecked(checked, jar.copy(skuId = "replaced")))
+        assertNull(SwiggyCartReviewRequest.build(listOf(checked), mapOf(0 to pouch), emptySet(), null))
+        val forged = item.copy(requiresIntentQuantityProof = false, intentQuantityProvenance = null)
+        assertFalse(swiggyIntentQuantityCandidateChecked(forged, jar))
+    }
+
+    @Test
+    fun sellerWindowDecoderCannotTreatUnknownMalformedOrUnboundResponsesAsClear() {
+        val good = """{"version":1,"query":"apricot preserve","literal":"apricot preserve please","status":"clear"}"""
+        fun read(check: String?, negotiate: Boolean = true): String? {
+            val extra = check?.let { ""","catalogueNameCheck":$it""" }.orEmpty()
+            val body = """{"merchandiseEvidenceVersion":1,"results":[{"query":"apricot preserve","candidates":[]$extra}]}"""
+            return runCatching { SwiggyMcpClient.parseRecommendationBatch(body,
+                expectMerchandiseEvidence = negotiate).single().clearedLiteralName }.getOrNull()
+        }
+        assertEquals("apricot preserve please", read(good))
+        assertNull(read(good, false))
+        for (bad in listOf(null, "null", good.replace("clear","rival"), good.replace("clear","unknown"),
+            good.replace("\"query\":\"apricot preserve\"", "\"query\":\"other\""),
+            good.replace("1,", "2,"), good.replace("\"status\":", "\"status\":\"rival\",\"status\":")))
+            assertNull(read(bad))
+    }
+
     @Test
     fun afterContainerNutrientClaimsDoNotBecomePackSizes() {
         for (source in listOf("2 bars of 20 g protein", "3 packs of 5 g fibre", "2 bottles of 30 g protein",
@@ -1083,5 +1338,117 @@ class GroceryIntentRetailCountRoleTest {
             )),
             blockedRows = emptyList(),
         )
+    }
+
+    @Test fun sentenceEndKeepsBothBareProductReadingsAndDoesNotEraseQualifiers() {
+        for ((noun, ending) in listOf("instant coffee" to "please.", "leaf tea" to "kindly!", "Juniper" to "Please.")) {
+            val raw = "$noun $ending"
+            val item = prepareSwiggyMcpItems("Raw peanuts and $raw") { null }.last()
+            assertEquals(raw, item.rawText)
+            assertEquals(noun.lowercase(java.util.Locale.ROOT), swiggyCatalogueLookup(item).first)
+            assertEquals(raw.dropLast(1), item.alternateSellerName())
+            val window = SwiggyMcpClient.Recommendations(emptyList(), query = item.query)
+            assertEquals("seller_name_window_unverified", swiggyIntentQuantityIssue(item, window))
+        }
+        for (raw in listOf("instant coffee without sugar please.", "two jars of coffee please.",
+                           "coffee if available please.", "tea 250 g please.")) {
+            val forged = ParsedItem(rawText = raw, query = raw.dropLast(1))
+            assertEquals(raw, forged.projectBareRetailReadings().rawText)
+            assertEquals(raw.dropLast(1), forged.projectBareRetailReadings().query)
+        }
+    }
+
+    @Test fun multilineHindiShoppingWordsKeepTheirOwnLiteralSellerNameWindows() {
+        val nouns = listOf("Couscous", "Flaxseed", "Cocoa nibs")
+        val literals = listOf("Couscous lena", "Flaxseed bhi", "Cocoa nibs chahiye")
+        val source = literals.joinToString("\n")
+        val rows = prepareSwiggyMcpItems(source) { null }
+        assertEquals(literals, rows.map { it.rawText })
+        assertNull(swiggyMcpItemValidationMessage(source, rows))
+        assertTrue(rows.all { it.quantity == Quantity.Default })
+        val looks = rows.map(::swiggyCatalogueLookup)
+        assertEquals(nouns.map { it.lowercase(java.util.Locale.ROOT) }, looks.map { it.first.lowercase(java.util.Locale.ROOT) })
+        val wire = SwiggyMcpClient.recommendationBatchFields("synthetic", looks.map { it.first }, looks.map { it.second },
+            rows.map { it.ingredientProvenance }, standardRestrictionWindow(rows),
+            standardPhysicalEvidence = standardMerchandiseEvidenceNeeded(rows))
+        assertEquals(literals, wire.body["catalogueNameAlternatives"])
+
+        for (i in rows.indices) {
+            val plain = formSeller("short-$i", nouns[i], "100 g").copy(merchandiseEvidenceRequested = true)
+            val rival = formSeller("literal-$i", literals[i], "100 g").copy(merchandiseEvidenceRequested = true)
+            val clear = Recommendations(listOf(plain), query = looks[i].first, clearedLiteralName = literals[i])
+            fun visible(window: Recommendations) = swiggyEligibleDisplayOffers(
+                assessSwiggyIntentQuantity(rows[i], window), window, 5).any { it.offer.skuId == plain.skuId }
+            assertTrue("Owned clearance should allow the short candidate: ${literals[i]}", visible(clear))
+            for (unclear in listOf(clear.copy(clearedLiteralName = null),
+                    clear.copy(clearedLiteralName = literals[(i + 1) % rows.size]),
+                    clear.copy(candidates = listOf(plain, rival)), clear.copy(suggested = rival))) {
+                assertFalse("Never hide the competing reading: ${literals[i]}", visible(unclear))
+            }
+        }
+    }
+
+    @Test fun terminalHindiShoppingWordsCannotTurnNegationTimingOrRestrictionsIntoBareNames() {
+        for (literal in listOf("Couscous nahi chahiye", "Flaxseed kal lena",
+                "Cocoa nibs if cheap bhi", "Sesame without sugar lena")) {
+            val raw = ParsedItem(rawText = literal, query = literal)
+            val projected = raw.projectBareRetailReadings()
+            assertEquals(literal, projected.query)
+            assertNull(literal, projected.bareRetailNameAlternative())
+
+            val source = "Raw almonds\n$literal"
+            val rows = prepareSwiggyMcpItems(source) { null }
+            assertFalse("No unrestricted bare-name window from unsafe wording: $literal",
+                rows.any { it.bareRetailNameAlternative() != null })
+        }
+    }
+
+    @Test fun bareCourtesyLikeNamesNeedTheOriginalNameWindowAndTheChosenSellersTitle() {
+        // Standard strips "please"/"kindly" at a word edge; either could also belong to the name.
+        val names = listOf("Juniper" to "Please", "Marula" to "Kindly")
+        for (order in listOf(names, names.reversed())) {
+            val literals = order.map { (name, word) -> "$name $word" }
+            val rows = prepareSwiggyMcpItems(literals.joinToString(", ")) { null }
+            assertEquals(literals, rows.map { it.rawText })
+            assertTrue(rows.all { it.quantity == Quantity.Default })
+            val looks = rows.map(::swiggyCatalogueLookup)
+            assertEquals(order.map { it.first.lowercase(java.util.Locale.ROOT) },
+                looks.map { it.first.lowercase(java.util.Locale.ROOT) })
+            val wire = SwiggyMcpClient.recommendationBatchFields("synthetic", looks.map { it.first },
+                looks.map { it.second }, rows.map { it.ingredientProvenance }, standardRestrictionWindow(rows),
+                standardPhysicalEvidence = standardMerchandiseEvidenceNeeded(rows))
+            assertEquals(literals, wire.body["catalogueNameAlternatives"])
+
+            val short = order.map { (name, _) -> formSeller("short-$name", name, "100 g").copy(merchandiseEvidenceRequested = true) }
+            val windows = rows.indices.map { i ->
+                Recommendations(listOf(short[i]), query = looks[i].first, clearedLiteralName = literals[i])
+            }
+            fun build(recs: List<Recommendations>, picks: List<RecommendationCandidate> = short): SwiggyCartReviewRequest? {
+                val checked = rows.mapIndexed { i, row -> assessSwiggyIntentQuantity(row, recs[i]) }
+                return SwiggyCartReviewRequest.build(checked, picks.indices.associateWith { picks[it] }, emptySet())
+            }
+            assertEquals("Shorter reading requires a complete clear, per-SKU seller proof: $literals",
+                short.map { it.skuId to 1 }, build(windows)?.requestedItems?.map { it.skuId to it.quantity })
+            for (i in rows.indices) {
+                val base = windows[i]
+                val rival = formSeller("long-$i", literals[i], "100 g").copy(merchandiseEvidenceRequested = true)
+                // An older service, an unavailable longer spelling (omitted from shortlist), and
+                // a clearance copied from the other row all leave the shorter reading unproved.
+                for (changed in listOf(base.copy(clearedLiteralName = null),
+                        base.copy(clearedLiteralName = literals[1 - i]), base.copy(query = looks[1 - i].first),
+                        base.copy(candidates = listOf(short[i], rival)), base.copy(suggested = rival))) {
+                    val altered = windows.toMutableList().also { it[i] = changed }
+                    assertTrue(literals[i], swiggyEligibleDisplayOffers(assessSwiggyIntentQuantity(rows[i], changed),
+                        changed, 5).none { it.offer.skuId == short[i].skuId })
+                    assertNull(literals[i], build(altered))
+                }
+                for (unowned in listOf(short[i].copy(catalogueIngredients = null),
+                        short[i].copy(catalogueIngredients = rival.catalogueIngredients))) {
+                    val altered = windows.toMutableList().also { it[i] = base.copy(candidates = listOf(unowned)) }
+                    assertNull("A display-only or borrowed title cannot spend the clearance: ${literals[i]}",
+                        build(altered, short.toMutableList().also { it[i] = unowned }))
+                }
+            }
+        }
     }
 }

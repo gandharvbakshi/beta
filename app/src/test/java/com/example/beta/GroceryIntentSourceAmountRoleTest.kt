@@ -9,6 +9,7 @@ import java.security.MessageDigest
 import java.math.BigDecimal
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -51,6 +52,17 @@ class GroceryIntentSourceAmountRoleTest {
         assertFalse(isSourcePhysicalTotal(IntentLocalAmount(source, 0, 3, "750", BigDecimal("500"), "ml")))
         assertFalse(isSourcePhysicalTotal(IntentLocalAmount(source, 0, 3, "750", value, "kg")))
         assertFalse(isSourcePhysicalTotal(IntentLocalAmount(source, 0, 3, "750", value, "count")))
+    }
+
+    @Test fun aPartitiveAndAnAgreeingTotalDescribeTheSamePurchase() {
+        fun total(text: String): Boolean = isSourcePhysicalTotal(
+            IntentLocalAmount(text, 0, 3, "450", BigDecimal("450"), "g"))
+        assertTrue(total("450 g of pearl barley in total"))
+        assertTrue(total("450 g of rolled oats in total"))
+        assertFalse(total("450 g of Cocoa Total"))
+        assertFalse(total("450 g of each pearl barley in total"))
+        assertFalse(total("450 g of pearl barley and 250 g of oats in total"))
+        assertFalse(total("450 g pocket scale"))
     }
 
     @Test fun ambiguousAndPackConstrainedMeasuresAreNotTotals() {
@@ -101,9 +113,29 @@ class GroceryIntentSourceAmountRoleTest {
         assertEquals(Quantity.Volume(750), item.quantity)
         for ((index, pair) in listOf("250 ml" to 3, "750 ml" to 1).withIndex()) {
             val (measure, count) = pair
-            val candidate = RecommendationCandidate("juice", "total-$index", subtitle = measure, skuId = "total-$index")
+            val candidate = RecommendationCandidate("juice", "Juice", variant = measure, skuId = "total-$index",
+                merchandiseEvidenceRequested = true,
+                catalogueQuantity = CatalogueQuantityEvidence(1, "search_variation", "juice", "total-$index",
+                    CatalogueQuantityFields(variantName = measure)),
+                catalogueIngredients = sellerTitleFixture("juice", "total-$index", "Juice", variant = measure))
             val assessed = assessSwiggyIntentQuantity(item, Recommendations(listOf(candidate), candidate))
             assertEquals(count, swiggyRequestedCartQuantity(assessed, candidate))
+            for (incomplete in listOf(candidate.copy(catalogueQuantity = null),
+                candidate.copy(catalogueIngredients = null),
+                candidate.copy(catalogueQuantity = null, catalogueIngredients = null))) {
+                val incompleteAssessed = assessSwiggyIntentQuantity(item, Recommendations(listOf(incomplete)))
+                assertNull(SwiggyCartReviewRequest.build(listOf(incompleteAssessed), mapOf(0 to incomplete), emptySet()))
+            }
+            val anonymous = candidate.copy(label="total-$index")
+            val held = assessSwiggyIntentQuantity(item, Recommendations(listOf(anonymous)))
+            assertNull(SwiggyCartReviewRequest.build(listOf(held), mapOf(0 to anonymous), emptySet()))
+            val secondaryOnly = candidate.copy(variant = null, subtitle = measure,
+                catalogueQuantity = null, catalogueIngredients = null)
+            val withoutSaleSize = assessSwiggyIntentQuantity(item, Recommendations(listOf(secondaryOnly)))
+            assertNull(SwiggyCartReviewRequest.build(listOf(withoutSaleSize), mapOf(0 to secondaryOnly), emptySet()))
+            val detached = candidate.copy(skuId = "detached-$index")
+            val detachedHeld = assessSwiggyIntentQuantity(item, Recommendations(listOf(detached)))
+            assertNull(SwiggyCartReviewRequest.build(listOf(detachedHeld), mapOf(0 to detached), emptySet()))
         }
         for ((index, subtitle) in listOf("300 ml", "1 L", "juice", "250 ml x 2").withIndex()) {
             val candidate = RecommendationCandidate("juice", "bad-total-$index", subtitle = subtitle, skuId = "bad-total-$index")

@@ -754,7 +754,22 @@ class GroceryIntentSourceFormRetentionTest {
                 failures += "valid-exclusion=$index preparation=${prepared.exceptionOrNull()?.javaClass?.simpleName}"
             } else {
                 val item = prepared.getOrThrow()
-                val candidate = typedSku(case.title, "valid-exclusion-$index", case.size)
+                val silent = typedSku(case.title, "valid-exclusion-$index", case.size)
+                val missing = assessSwiggyIntentQuantity(item, Recommendations(listOf(silent)))
+                assertTrue(resolveSwiggyCartQuantity(missing, silent) is SwiggyCartQuantityResolution.Held)
+                val title = case.title.removeSuffix(" ${case.size}")
+                // "Sugar-Free" in a title is itself a seller statement. Isolate the detail on a neutral title.
+                val unstated = formSeller("valid-exclusion-$index", "Milk", case.size)
+                val unproved = assessSwiggyIntentQuantity(item, Recommendations(listOf(unstated)))
+                assertTrue(resolveSwiggyCartQuantity(unproved, unstated) is SwiggyCartQuantityResolution.Held)
+                assertNull(SwiggyCartReviewRequest.build(listOf(unproved), mapOf(0 to unstated), emptySet()))
+                val stated = formSeller("valid-exclusion-$index", "Milk", case.size,
+                    detail = "No ${case.excluded.single()}")
+                val supported = assessSwiggyIntentQuantity(item, Recommendations(listOf(stated)))
+                assertEquals(case.quantity, SwiggyCartReviewRequest.build(listOf(supported),
+                    mapOf(0 to stated), emptySet())?.requestedItems?.single()?.quantity)
+                val candidate = formSeller("valid-exclusion-$index", title, case.size,
+                    detail = "No ${case.excluded.single()}")
                 val checked = assessSwiggyIntentQuantity(item, Recommendations(listOf(candidate)))
                 val resolution = resolveSwiggyCartQuantity(checked, candidate)
                 val proposal = resolution as? SwiggyCartQuantityResolution.RetailProposal
@@ -822,13 +837,48 @@ class GroceryIntentSourceFormRetentionTest {
         assertTrue("Excluded/shared identity evidence escaped its source row: $failures", failures.isEmpty())
     }
 
+    @Test fun sellerDenialStaysBoundThroughContainerReview() {
+        val failures = mutableListOf<String>()
+        for ((noun, pack, size) in listOf(Triple("milk", "carton", "500 ml"),
+                Triple("juice", "bottle", "1 l"))) {
+            val item = prepare("one $pack $noun, not frozen", noun, quantity = 1, quantityUnit = "count",
+                excluded = listOf("frozen"))
+            val title = "$noun $pack"
+            val whole = formSeller("whole-$noun", title, size, detail = "Never frozen")
+            val other = formSeller("other-$noun", title, size, detail = "Never frozen")
+            val silent = formSeller("whole-$noun", title, size)
+            for (offer in listOf(whole, silent, whole.copy(catalogueIngredients = other.catalogueIngredients),
+                    formSeller("rival-$noun", "Frozen $title", size, detail = "Never frozen"),
+                    formSeller("wrong-$noun", title, size, detail = "Not $size"),
+                    formSeller("long-$noun", title, size, detail = "Never frozen, not $size"),
+                    whole.copy(catalogueQuantity = whole.catalogueQuantity!!.copy(
+                        fields = CatalogueQuantityFields(variantName = size, subTitle = "Not $size"))))) {
+                val checked = assessSwiggyIntentQuantity(item, Recommendations(listOf(offer)))
+                val result = resolveSwiggyCartQuantity(checked, offer)
+                val request = SwiggyCartReviewRequest.build(listOf(checked), mapOf(0 to offer), emptySet())
+                if (offer === whole) {
+                    if ((result as? SwiggyCartQuantityResolution.RetailProposal)?.cartUnits != 1 ||
+                        request?.requestedItems?.singleOrNull()?.quantity != 1)
+                        failures += "$noun: $result / ${swiggyCatalogueContentHold(item, offer)}"
+                } else {
+                    assertTrue(result is SwiggyCartQuantityResolution.Held)
+                    assertNull(request)
+                }
+            }
+        }
+        assertTrue(failures.toString(), failures.isEmpty())
+    }
+
     @Test
     fun v1ContainerRequestWithExplicitPreservationExclusionRemainsUsable() {
         // A terminal exclusion is a signed property, not a correction to the
         // requested container. Keep original source and exact pack review.
         val source = "one carton milk, not frozen"
         val item = prepare(source, "milk", excluded = listOf("frozen"))
-        val candidate = typedSku("Milk Carton 500 ml", "not-frozen-carton", "500 ml")
+        val silent = typedSku("Milk Carton 500 ml", "not-frozen-carton", "500 ml")
+        val missing = assessSwiggyIntentQuantity(item, Recommendations(listOf(silent)))
+        assertTrue(resolveSwiggyCartQuantity(missing, silent) is SwiggyCartQuantityResolution.Held)
+        val candidate = formSeller("not-frozen-carton", "Milk Carton", "500 ml", detail = "Never frozen")
         val checked = assessSwiggyIntentQuantity(item, Recommendations(listOf(candidate)))
         assertFalse(item.unprovenIdentityScope)
         assertProposalCanBeAcknowledgedOnce(checked, candidate, 1)
@@ -865,10 +915,12 @@ class GroceryIntentSourceFormRetentionTest {
             }
             val item = prepared.getOrThrow()
             val expectedRaw = case.source
-            val positive = candidate(
-                "${case.name.replaceFirstChar { it.uppercase() }} ${case.container} ${case.size}",
-                "source-exclusion-positive-$index", case.size,
-            )
+            val title = "${case.name.replaceFirstChar { it.uppercase() }} ${case.container}"
+            val id = "source-exclusion-positive-$index"
+            val silent = candidate("$title ${case.size}", id, case.size)
+            val missing = assessSwiggyIntentQuantity(item, Recommendations(listOf(silent)))
+            assertTrue(resolveSwiggyCartQuantity(missing, silent) is SwiggyCartQuantityResolution.Held)
+            val positive = formSeller(id, title, case.size, detail = "Never ${case.excluded}")
             val checked = assessSwiggyIntentQuantity(item, Recommendations(listOf(positive)))
             val resolution = resolveSwiggyCartQuantity(checked, positive)
             val proposal = resolution as? SwiggyCartQuantityResolution.RetailProposal

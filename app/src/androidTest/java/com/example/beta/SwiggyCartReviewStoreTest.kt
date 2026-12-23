@@ -15,6 +15,15 @@ import java.io.File
 
 @RunWith(AndroidJUnit4::class)
 class SwiggyCartReviewStoreTest {
+    @Test fun longNativeCartReceiptCanBeRecoveredWithoutStoringPlaintext() {
+        val context=InstrumentationRegistry.getInstrumentation().targetContext
+        val token="p".repeat(CartReceiptWire.MAX_COMPLETE-44)+"."+"s".repeat(43)
+        val store=newStore(context,"long")
+        assertTrue(store.save(token))
+        assertEquals(token,newStore(context,"long").load())
+        assertFalse(rawFile(context,"long").readBytes().containsSequence("p".repeat(80).toByteArray()))
+        assertTrue(store.clear())
+    }
     @Test
     fun roundTrip_isEncrypted_and_clear_removes_token() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
@@ -53,7 +62,7 @@ class SwiggyCartReviewStoreTest {
     @After
     fun cleanUpSyntheticArtifacts() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
-        listOf("roundtrip", "guard")
+        listOf("roundtrip", "guard", "long")
             .map { rawFile(context, it) }
             .forEach { file ->
                 if (file.isDirectory) {

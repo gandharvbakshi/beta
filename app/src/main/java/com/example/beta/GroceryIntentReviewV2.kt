@@ -1532,8 +1532,10 @@ private fun namedPiecePrimaryNoun(primary: String, oldText: String, oldUnit: Str
     return namedPieceNoun(match.groupValues[1].ifEmpty { match.groupValues[2] })
 }
 
+internal const val HINDI_PURCHASE_VERB = "(?:lena|le[ \\t]+lo|chahiye)"
+
 private fun trimHindiCorrectionAction(after: String): String {
-    val action = "(?:kar[ \\t]+(?:do|dena)|karna|rakh[ \\t]+do|rakhna|rakho|lena|le[ \\t]+lo|chahiye)"
+    val action = "(?:kar[ \\t]+(?:do|dena)|karna|rakh[ \\t]+do|rakhna|rakho|$HINDI_PURCHASE_VERB)"
     var suffix = after.trim(' ', '\t')
     Regex("(?:^|[ \\t])$action$", RegexOption.IGNORE_CASE).find(suffix)?.let {
         suffix = suffix.substring(0, it.range.first).trimEnd(' ', '\t')
@@ -1628,7 +1630,7 @@ private fun hindiNumericCorrectionTarget(
         "Ambiguous quantity and pack-size correction"
     }
     var suffix = after.trim(' ', '\t')
-    Regex("(?:^|[ \\t])(?:$HINDI_NUMERIC_CHANGE|lena|le[ \\t]+lo|chahiye)$", RegexOption.IGNORE_CASE).find(suffix)?.let {
+    Regex("(?:^|[ \\t])(?:$HINDI_NUMERIC_CHANGE|$HINDI_PURCHASE_VERB)$", RegexOption.IGNORE_CASE).find(suffix)?.let {
         suffix = suffix.substring(0, it.range.first).trimEnd(' ', '\t')
     }
     suffix = suffix.replace(Regex("(?:^|[ \\t])hi$", RegexOption.IGNORE_CASE), "").trimEnd(' ', '\t')

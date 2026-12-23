@@ -131,7 +131,7 @@ internal data class GroceryIntentInputRepair(
                 require(target.startUtf16 > oldAmount.endUtf16 && target.endUtf16 == primary.endUtf16)
                 require(instruction.substring(oldAmount.endUtf16, target.startUtf16).isNotEmpty())
                 require(instruction.substring(oldAmount.endUtf16, target.startUtf16).all { it == ' ' || it == '\t' })
-                validateTarget(target.text)
+                require(isLiteralMerchandiseTarget(target.text))
                 require(targetIsUnique(target.text, rowIndex, draft))
                 Option(rowIndex, primary, oldAmount, target)
             }
@@ -193,13 +193,13 @@ internal data class GroceryIntentInputRepair(
                 .matches(String(remaining, clauseStart, correction.startUtf16 - clauseStart))
         }
 
-        private fun validateTarget(text: String) {
-            require(text.length in 1..100 && text.all { it.code < 128 })
-            require(targetPattern.matches(text))
+        /** Admissible literal target text, not a validated product, price or quantity. */
+        internal fun isLiteralMerchandiseTarget(text: String): Boolean {
+            if (text.length !in 1..100 || text.any { it.code >= 128 } || !targetPattern.matches(text)) return false
             val words = text.lowercase().split(Regex("[ \\t'-]+"))
-            require(words.none { word ->
+            return words.none { word ->
                 word in servingAndMeasure || word in unsafeTargetWords || word.any(Char::isDigit)
-            })
+            }
         }
 
         private fun countValue(text: String): Int? = if (decimalCountPattern.matches(text)) text.toIntOrNull()

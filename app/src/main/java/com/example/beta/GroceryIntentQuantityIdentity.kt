@@ -60,7 +60,10 @@ private fun intentQuantityProofIssue(item: ParsedItem): String? {
     if (item.hasAuditedIntent()) return if (item.auditedIntent() != null) null else "interpreted_provenance_changed"
     if (item.requiresCompositeRetailOffer() && item.validCompositeRetailReceipt() == null)
         return "composite_retail_provenance_invalid"
-    val sourceRetail = sourceNamedRetailCountReceipt(item.rawText)
+    // An existing literal-source receipt is revalidated below against the
+    // original, complete request. It is never a new seller-name hypothesis.
+    val sourceRetail = standardRetailSlots(item.rawText, allowLeadingContrast =
+        item.intentQuantityProvenance?.origin != IntentQuantityOrigin.SOURCE_NUMERIC) ?: standardRestrictedRetailSlots(item.rawText)
     if (sourceRetail != null && !sourceRetail.hasRepresentableSize()) return "named_retail_size_not_representable"
     if (item.intentQuantityProvenance?.sourceCountRole == com.example.beta.automation.IntentSourceCountRole.NAMED_RETAIL) {
         if (item.validNamedRetailReceipt() == null) return "named_retail_provenance_invalid"
@@ -151,12 +154,32 @@ private fun RecommendationCandidate.quantityIdentity() = IntentQuantityCandidate
     catalogueQuantityInvalid = catalogueQuantityIssue() != null,
     catalogueIngredientKey = catalogueIngredients?.identityKey(),
     catalogueIngredientInvalid = catalogueIngredientsInvalid,
+    merchandiseEvidenceRequested = merchandiseEvidenceRequested,
+    explicitUnitRatePaise = explicitUnitRate?.takeIf { it == catalogueUnitPrice && it.belongsTo(this) }?.amountPaise,
 )
 
 /** Inspect all returned titles before shortlist filtering, including a separate suggestion. */
 internal fun swiggyIntentQuantityIssue(item: ParsedItem, recommendations: Recommendations): String? {
     intentQuantityProofIssue(item)?.let { return it }
-    if (!item.requiresIntentQuantityProof) return null
+    val slots = item.validNamedRetailReceipt()?.takeIf { it.needsSellerNoun }
+    val bare = item.bareRetailNameAlternative()
+    if (!item.requiresIntentQuantityProof && bare == null) return null
+    (slots?.alternateLiteral() ?: bare)?.let { literal ->
+        // Two plausible catalogue names are not an instruction to choose the shorter.
+        if (recommendations.query != (slots?.literalQuery(includeOuter = false) ?: item.query) || recommendations.clearedLiteralName != literal)
+            return "seller_name_window_unverified"
+        val needle = ProductLexicon.tokenize(literal)
+        fun rival(value: String): Boolean {
+            if (needle.isEmpty()) return false
+            return ProductLexicon.tokenize(value).windowed(needle.size).any { words ->
+                words == needle || slots?.leadingFormContrast != null &&
+                    groceryIntentRetailContainerKey(words.first()) == slots.packaging && words.drop(1) == needle.drop(1)
+            }
+        }
+        val returned = recommendations.candidates + listOfNotNull(recommendations.suggested)
+        if (returned.any { c -> (c.catalogueIngredients?.titlesFor(c.spinId, c.skuId).orEmpty() + c.label)
+                .any(::rival) }) return "ambiguous_seller_noun"
+    }
     val proof = item.intentQuantityProvenance ?: return null
     val amounts = item.auditedIntent()?.amountAtoms() ?: listOfNotNull(proof.local, proof.corrected)
     return swiggyLocalAmountCatalogueIssue(item, recommendations, amounts)
@@ -201,10 +224,11 @@ internal fun swiggyLocalAmountCatalogueIssue(
 
 internal fun assessSwiggyIntentQuantity(sourceItem: ParsedItem, recommendations: Recommendations): ParsedItem {
     val item = if (sourceItem.hasAuditedIntent()) sourceItem else sourceItem.withSourceRetailCountReceipt()
-    if (!item.requiresIntentQuantityProof) return item
+    val bare = item.bareRetailNameAlternative()
+    if (!item.requiresIntentQuantityProof && bare == null) return item
     return item.copy(intentQuantityCatalogueCheck = IntentQuantityCatalogueCheck(
         item.intentQuantityProvenance, item.query, recommendations.candidates.map { it.quantityIdentity() },
-        swiggyIntentQuantityIssue(item, recommendations),
+        swiggyIntentQuantityIssue(item, recommendations), bare,
     ))
 }
 
@@ -214,11 +238,38 @@ internal fun swiggyIntentQuantityCandidateChecked(item: ParsedItem, candidate: R
     if (!swiggyTypedIngredientsMatch(item, candidate) || !swiggyIntentNumericCodeMatches(item, candidate)) return false
     if (swiggyCatalogueQuantityConflict(candidate)) return false
     if (intentQuantityProofIssue(item) != null) return false
+    val bare = item.bareRetailNameAlternative()
+    if (item.intentQuantityCatalogueCheck?.bareNameSource?.let { it != bare } == true) return false
+    if (bare != null) {
+        val check = item.intentQuantityCatalogueCheck ?: return false
+        if (check.issue != null || check.bareNameSource != bare || check.query != item.query ||
+            check.provenance != item.intentQuantityProvenance || candidate.quantityIdentity() !in check.candidates ||
+            !candidate.ownsCompleteRetailNoun(item.query)) return false
+    }
+    item.validNamedRetailReceipt()?.takeIf { it.needsSellerNoun }?.let {
+        if (!candidate.ownsCompleteRetailNoun(it)) return false
+    }
     if (!item.requiresIntentQuantityProof) return item.untypedSourceNumericIssue() == null &&
         item.intentQuantityProvenance?.produceCategory == null && item.intentQuantityProvenance?.opaqueNumericLabels.isNullOrEmpty()
     val check = item.intentQuantityCatalogueCheck ?: return false
     return check.issue == null && check.provenance == item.intentQuantityProvenance && check.query == item.query &&
         candidate.quantityIdentity() in check.candidates && swiggyIntentProduceConstraintMatches(item, candidate)
+}
+
+/** Unknown purchase nouns have no dictionary authority. A complete returned seller title
+ * on this very SKU, not display, search rank, history or the suggested flag, must ground it. */
+internal fun RecommendationCandidate.ownsCompleteRetailNoun(slots: SourceRetailCountReceipt) =
+    ownsCompleteRetailNoun(slots.source.substring(slots.identity))
+
+private fun RecommendationCandidate.ownsCompleteRetailNoun(noun: String): Boolean {
+    if (!merchandiseEvidenceRequested || catalogueIngredientsInvalid || catalogueBrandUncertain ||
+        catalogueQuantityIssue() != null) return false
+    val seller = catalogueIngredients ?: return false
+    val titles = seller.titlesFor(spinId, skuId)?.takeIf { it.isNotEmpty() } ?: return false
+    val quantityFields = catalogueQuantityFields() ?: return false
+    return titles.all { it.equals(noun, ignoreCase = true) } &&
+        titles.any { it == label || variant != null && label == "$it · $variant" } &&
+        seller.agreesOnSharedFields(spinId, skuId, quantityFields)
 }
 
 /** Raw catalogue TITLE evidence only. History, a suggestion, variant and subtitle

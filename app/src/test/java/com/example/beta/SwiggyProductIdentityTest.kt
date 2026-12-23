@@ -10,28 +10,69 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class SwiggyProductIdentityTest {
-    @Test fun aWholeMeasuredTitleMayTranslateItsAttestedNounButNotItsModifierMakerOrSellingRole() {
-        fun admits(request: String, title: String, maker: String = "Field Grove", size: String = "250 g",
-                   brandSku: String = "current"): Boolean {
-            val wanted = "$request 250 g"
-            val item = ParsedItem(wanted, wanted, strictMatchPhrase = wanted)
-            val variant = "1 pack · $size"
-            val offer = RecommendationCandidate(spinId = "spin", skuId = "current", label = "$title · $variant",
-                variant = variant, catalogueBrand = SwiggyMcpClient.CatalogueBrandEvidence(maker, "spin", brandSku, "search_variation"),
-                catalogueQuantity = CatalogueQuantityEvidence(1, "search_variation", "spin", "current",
-                    CatalogueQuantityFields(variantName = variant)))
-            return isSwiggyCandidateAllowed(item, offer)
+    private fun admits(request: String, title: String, maker: String? = "Field Grove", size: String = "250 g",
+               brandSku: String = "current"): Boolean {
+        val wanted = "$request 250 g"
+        val item = ParsedItem(wanted, wanted, strictMatchPhrase = wanted)
+        val variant = "1 pack · $size"
+        val offer = RecommendationCandidate(spinId = "spin", skuId = "current", label = "$title · $variant",
+            variant = variant, catalogueBrand = maker?.let { SwiggyMcpClient.CatalogueBrandEvidence(it, "spin", brandSku, "search_variation") },
+            merchandiseEvidenceRequested=true,catalogueIngredients=sellerTitleFixture("spin","current",title,variant),
+            catalogueQuantity = CatalogueQuantityEvidence(1, "search_variation", "spin", "current",
+                CatalogueQuantityFields(variantName = variant)))
+        return isSwiggyCandidateAllowed(item, offer)
+    }
+
+    @Test fun measuredProduceCannotDiscardAnotherProductOrPreparationAsMaker() {
+        val claims = listOf(
+            Triple("onion", "Fried", "Fried Onion"),
+            Triple("fresh palak", "Puree", "Puree Fresh Spinach"),
+            Triple("potato", "Mashed", "Mashed Potato"),
+            Triple("carrot", "Shredded", "Shredded Carrot"),
+            Triple("banana", "Green", "Green Banana"),
+            Triple("papaya", "Raw", "Raw Papaya"),
+            Triple("apple", "Custard", "Custard Apple"),
+            Triple("fresh palak", "Frozen", "Frozen Fresh Spinach"),
+            Triple("fresh palak", "Baby", "Baby Fresh Spinach"),
+            Triple("fresh palak", "Fresh", "Fresh Spinach"),
+            Triple("green apple", "Green", "Green Apple"),
+        )
+        val unsafe = claims.filter { (source, maker, label) -> admits(source, label, maker) }
+        assertTrue("Unexpected positive controls: $unsafe", unsafe.isEmpty())
+    }
+
+    @Test fun measuredProduceUsesTheWholeSellingNameAcrossCrops() {
+        for ((request, seller) in listOf("fresh palak" to "Fresh Spinach", "fresh spinach" to "Fresh Palak",
+                "fresh amrood" to "Fresh Guava", "fresh nariyal" to "Fresh Coconut")) {
+            assertTrue(request, admits(request, seller, maker = null))
+            assertFalse(request, admits(request, "$seller Powder", maker = null))
+            assertFalse(request, admits(request, seller, maker = null, size = "500 g"))
+            assertFalse(request, admits(request, "Field Grove $seller", brandSku = "sibling"))
+            assertFalse(request, admits(request, seller.substringAfter(' '), maker = null))
+            assertFalse(request, admits(request, "Baby $seller", maker = null))
         }
+    }
+
+    @Test fun aWholeMeasuredTitleMayTranslateItsAttestedNounButNotItsModifierMakerOrSellingRole() {
         for ((request, seller) in listOf("plain dahi" to "Plain Curd",
             "fresh palak" to "Fresh Spinach", "gud" to "Jaggery")) {
             assertTrue(request, admits(request, "Field Grove $seller"))
         }
+        assertTrue("plain dahi without catalogue brand", admits("plain dahi", "Plain Curd", maker = null))
+        assertTrue("fresh palak without catalogue brand", admits("fresh palak", "Fresh Spinach", maker = null))
+        assertTrue("bare noun without a brand", admits("gud", "Jaggery", maker = null))
+        assertFalse(admits("Field Grove plain dahi", "Plain Curd", maker = null))
+        assertFalse(admits("Amul dahi", "Mother Dairy Dahi", maker = null))
         for (title in listOf("Field Grove Flavoured Curd", "Field Grove Plain Sweet Curd",
             "Field Grove Plain Curd Powder", "Field Grove Recipe Book for Plain Curd",
             "Field Grove Crisps Made With Plain Curd", "Field Grove Plain Curd Storage Jar",
             "Field Grove Plain Dahi Curd")) assertFalse(title, admits("plain dahi", title))
         assertFalse(admits("plain dahi", "Field Grove Plain Curd", maker = "Other Maker"))
         assertFalse(admits("plain dahi", "Field Grove Plain Curd", brandSku = "sibling"))
+        assertFalse(admits("plain dahi", "Plain Curd", maker = null, size = "500 g"))
+        assertFalse(admits("plain dahi", "Plain Sweet Curd", maker = null))
+        assertFalse(admits("fresh palak", "Dried Spinach", maker = null))
+        assertFalse(admits("plain dahi", "Other Maker Plain Curd", maker = null))
         assertFalse(admits("other maker plain dahi", "Field Grove Plain Curd"))
         assertFalse(admits("plain dahi", "Field Grove Plain Curd", size = "500 g"))
         assertFalse(admits("fresh palak", "Field Grove Dried Spinach"))
@@ -143,7 +184,7 @@ class SwiggyProductIdentityTest {
             .prepareForReview().items.single()
         fun offer(title: String) = RecommendationCandidate("compound-spin", title, skuId = "compound-sku",
             catalogueQuantity = CatalogueQuantityEvidence(1, "search_variation", "compound-spin", "compound-sku",
-                CatalogueQuantityFields(quantityDescription = "1 piece")))
+                CatalogueQuantityFields(quantityDescription = "1 piece"))).withNegotiatedTitle(title)
         for (title in listOf("Custard Apple", "Sugar Apple", "Wood Apple", "Custard\nApple", "Apple (custard)",
                 "Apple - Custard", "cus\u200dtard Apple")) {
             val chosen = offer(title)
@@ -158,12 +199,34 @@ class SwiggyProductIdentityTest {
         assertFalse(isSwiggyCandidateAllowed(iceChecked, ice))
         assertNull(SwiggyCartReviewRequest.build(listOf(iceChecked), mapOf(0 to ice), emptySet()))
         assertAllowed("ice apple", "Ice Apple (Taati Ningu)")
-        val gala = offer("Gala Apple")
+        val gala = formSeller("gala", "Gala Apple", "1 piece")
+        val differentSku = gala.copy(catalogueQuantity = requireNotNull(gala.catalogueQuantity).copy(skuId = "sibling"))
+        val mismatch = assessSwiggyIntentQuantity(prepared, SwiggyMcpClient.Recommendations(listOf(differentSku)))
+        assertNull(SwiggyCartReviewRequest.build(listOf(mismatch), mapOf(0 to differentSku), emptySet()))
         val checked = assessSwiggyIntentQuantity(prepared, SwiggyMcpClient.Recommendations(listOf(gala)))
         val request = SwiggyCartReviewRequest.build(listOf(checked), mapOf(0 to gala), emptySet())
-        assertNotNull(request)
+        assertNotNull(swiggyCountResolutionDiagnostic(checked,gala) + " receiptIssue=" + checked.intentQuantityCatalogueCheck?.issue, request)
         assertEquals(1, request!!.requestedItems.single().quantity)
         assertEquals(gala.skuId, request.requestedItems.single().skuId)
+        val explicitWords = "one piece of apple"
+        val explicit = GroceryIntentDraft("grocery-intent-v1", true, explicitWords, listOf(GroceryIntentItem(
+            "apple", java.math.BigDecimal.ONE, "piece", null, "unspecified", emptyList(), emptyList(), explicitWords, false)), false)
+            .prepareForReview().items.single()
+        val exact = assessSwiggyIntentQuantity(explicit, SwiggyMcpClient.Recommendations(listOf(gala)))
+        assertEquals(1, SwiggyCartReviewRequest.build(listOf(exact), mapOf(0 to gala), emptySet())?.requestedItems?.single()?.quantity)
+    }
+
+    @Test fun singleCropReceiptCannotComeFromASubstringOrAProviderCountAlone() {
+        val plain = ParsedItem("one apple","apple",com.example.beta.automation.Quantity.Count(1))
+        assertNotNull(plain.bindWholeSingletonCrop("one apple","apple"))
+        for (original in listOf("flavour: one apple", "one apple and tea", "one apple if ripe", "one apple flavour",
+                "one apple, not ripe", "one cream apple", "two apples", "one bag of apple")) {
+            assertNull(original,plain.bindWholeSingletonCrop(original,"apple"))
+            assertNull(original,plain.copy(rawText=original).bindWholeSingletonCrop(original,"apple"))
+        }
+        assertNull(plain.bindWholeSingletonCrop("one apple","lime"))
+        assertNull(plain.copy(quantity=com.example.beta.automation.Quantity.Count(2)).bindWholeSingletonCrop("one apple","apple"))
+        assertNull(plain.copy(avoidPhrases=listOf("green")).bindWholeSingletonCrop("one apple","apple"))
     }
 
     @Test fun catalogueIdentityDoesNotSubstituteAWordWithDifferentVowelMarks() {
@@ -793,9 +856,13 @@ class SwiggyProductIdentityTest {
     }
 
     private fun candidate(label: String): RecommendationCandidate {
-        return RecommendationCandidate(
-            spinId = "synthetic-" + label.lowercase().replace(Regex("[^a-z0-9]+"), "-").trim('-'),
-            label = label,
-        )
+        val spin = "synthetic-" + label.lowercase().replace(Regex("[^a-z0-9]+"), "-").trim('-')
+        return RecommendationCandidate(spinId = spin, label = label, skuId = "current").withNegotiatedTitle(label)
+    }
+
+    private fun RecommendationCandidate.withNegotiatedTitle(title: String): RecommendationCandidate {
+        val bound = try { sellerTitleFixture(spinId, requireNotNull(skuId), title) }
+            catch (_: IllegalArgumentException) { null }
+        return copy(merchandiseEvidenceRequested = true, catalogueIngredients = bound, catalogueIngredientsInvalid = bound == null)
     }
 }

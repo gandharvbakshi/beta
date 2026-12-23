@@ -862,6 +862,37 @@ class SwiggyMcpClientTest {
     }
 
     @Test
+    fun sellerAssessedSuggestionReusesOnlyOneIdenticalCurrentSkuPacket() {
+        val requirement = sellerRequirement("milk", "low-fat milk", "low-fat")
+        val req = sellerRequirementJson(requirement)
+        val receipt = sellerAssessment(req, jsonStrings(requirement.properties))
+        val candidate = sellerAssessmentCandidate(receipt, sellerAssessmentIngredients)
+        fun decode(suggested: String, candidates: List<String> = listOf(candidate)): SwiggyMcpClient.Recommendations {
+            val wire = """{"sellerPropertyVersion":2,"sellerAssessmentPolicy":"seller-assessment-v3","results":[{"sellerProperties":$req,"candidates":[${candidates.joinToString(",")}],"suggested":$suggested}]}"""
+            return SwiggyMcpClient.parseRecommendationBatch(wire, expectedSellerProperties = listOf(requirement)).single()
+        }
+        val exact = decode(candidate)
+        val selected = requireNotNull(exact.suggested)
+        assertTrue(selected === exact.candidates.single())
+        assertTrue(requireNotNull(selected.sellerAssessment).matches(requirement, selected))
+
+        val changedFingerprint = candidate.replace("a".repeat(64), "b" + "a".repeat(63))
+        val differentRawOnly = candidate.dropLast(1) + ""","otherField":true}"""
+        val differentSku = candidate.replace("sku-1", "sku-2") // Includes matching, valid receipt for the other SKU.
+        for (row in listOf(decode(changedFingerprint), decode(differentRawOnly), decode(differentSku),
+            decode(candidate, listOf(candidate, candidate)), decode(candidate, listOf(candidate, changedFingerprint)))) {
+            val separate = requireNotNull(row.suggested)
+            assertTrue(requireNotNull(separate.sellerAssessment).matches(requirement, separate))
+            assertFalse(separate in row.candidates)
+        }
+        // The candidate's receipt must not stand in for a missing or misbound suggestion receipt.
+        for (bad in listOf(candidate.replace(",\"sellerAssessment\":$receipt", ""),
+            candidate.replaceFirst("sku-1", "sku-2"))) {
+            assertThrows(RuntimeException::class.java) { decode(bad) }
+        }
+    }
+
+    @Test
     fun sellerAssessmentContractFailsClosedWhenPolicyOrAnyCandidateProofIsMissing() {
         val requirement = sellerRequirement("milk", "low-fat milk", "low-fat")
         val requirementJson = sellerRequirementJson(requirement)
@@ -878,6 +909,61 @@ class SwiggyMcpClientTest {
             assertThrows(RuntimeException::class.java) {
                 SwiggyMcpClient.parseRecommendationBatch(bad, expectedSellerProperties = listOf(requirement))
             }
+        }
+    }
+
+    @Test
+    fun makerReceiptIsOptInPerCaseAndBoundToQuotedMakerAndVariation() {
+        val requirement = sellerRequirement("Amul butter", "Amul butter", "Amul")
+        val req = sellerRequirementJson(requirement)
+        val brand = """{"name":"Amul","spinId":"spin-1","skuId":"sku-1","source":"search_variation"}"""
+        val candidate = """{"spinId":"spin-1","skuId":"sku-1","label":"Amul Butter","variant":null,"subtitle":null,"catalogueIngredients":$sellerAssessmentIngredients,"catalogueBrand":$brand}"""
+        val mirror = """{"spinId":"spin-1","skuId":"sku-1","label":"Amul Butter","variant":null,"subtitle":null,"catalogueIngredients":$sellerAssessmentIngredients,"catalogueBrand":$brand}"""
+        val receipt = """{"policy":"seller-assessment-v5-maker","snapshotFingerprint":"${"a".repeat(64)}","requirement":$req,"candidate":$mirror,"properties":${jsonStrings(requirement.properties)}}"""
+        fun batch(rowRequirement: String = req, rowCandidate: String = candidate, assessment: String = receipt) =
+            """{"sellerPropertyVersion":2,"sellerAssessmentPolicy":"seller-assessment-v3","results":[{"sellerProperties":$rowRequirement,"candidates":[${rowCandidate.dropLast(1)},"sellerAssessment":$assessment}]}]}"""
+
+        val parsed = SwiggyMcpClient.parseRecommendationBatch(batch(), expectedSellerProperties = listOf(requirement))
+            .single().candidates.single()
+        assertTrue(requireNotNull(parsed.sellerAssessment).matches(requirement, parsed))
+        val fullSubjectRequirement = sellerRequirement("Amul butter", "Amul butter", "Amul butter")
+        val fullSubjectJson = sellerRequirementJson(fullSubjectRequirement)
+        val fullSubjectReceipt = receipt.replace(req, fullSubjectJson)
+            .replace(jsonStrings(requirement.properties), jsonStrings(fullSubjectRequirement.properties))
+        val fullSubjectParsed = SwiggyMcpClient.parseRecommendationBatch(
+            batch(rowRequirement = fullSubjectJson, assessment = fullSubjectReceipt),
+            expectedSellerProperties = listOf(fullSubjectRequirement),
+        ).single().candidates.single()
+        assertTrue(requireNotNull(fullSubjectParsed.sellerAssessment).matches(fullSubjectRequirement, fullSubjectParsed))
+        assertFalse(requireNotNull(parsed.sellerAssessment).matches(requirement,
+            parsed.copy(catalogueBrand = parsed.catalogueBrand!!.copy(name = "Britannia"))))
+        assertFalse(requireNotNull(parsed.sellerAssessment).matches(requirement,
+            parsed.copy(catalogueBrand = parsed.catalogueBrand!!.copy(skuId = "other-sku"))))
+
+        val differentMaker = brand.replace("Amul", "Britannia")
+        val differentCandidate = candidate.replace(brand, differentMaker)
+        val differentMirror = mirror.replace(brand, differentMaker)
+        val unrelatedLiteral = sellerRequirement("Amul butter", "Amul organic butter", "organic")
+        val alteredMakerReceipt = receipt.replace(brand, differentMaker)
+        val badCases = listOf(
+            batch(rowCandidate = candidate.replace(",\"catalogueBrand\":$brand", "")),
+            batch(rowCandidate = candidate.replace(brand, differentMaker)),
+            batch(rowCandidate = differentCandidate, assessment = alteredMakerReceipt.replace(mirror, differentMirror)),
+            batch(rowRequirement = sellerRequirementJson(unrelatedLiteral), assessment = receipt.replace(req, sellerRequirementJson(unrelatedLiteral))),
+            batch(assessment = receipt.replace("seller-assessment-v5-maker", "seller-assessment-v3")),
+        )
+        badCases.forEach { bad ->
+            assertThrows(RuntimeException::class.java) {
+                SwiggyMcpClient.parseRecommendationBatch(bad, expectedSellerProperties = listOf(requirement))
+            }
+        }
+        // Even an otherwise valid maker receipt cannot override the stronger source policy.
+        val measured = sellerRequirement("Amul butter", "Amul butter, 20 cm", "Amul")
+        val measuredReq = sellerRequirementJson(measured)
+        val oldMaker = batch(rowRequirement = measuredReq, assessment = receipt.replace(req, measuredReq))
+            .replace("\"sellerAssessmentPolicy\":\"seller-assessment-v3\"", "\"sellerAssessmentPolicy\":\"seller-assessment-v6-metric\"")
+        assertThrows(RuntimeException::class.java) {
+            SwiggyMcpClient.parseRecommendationBatch(oldMaker, expectedSellerProperties = listOf(measured))
         }
     }
 
@@ -1003,15 +1089,70 @@ class SwiggyMcpClientTest {
         assertEquals("seller-assessment-v4-literal", SwiggySellerAssessment.policyFor(lostWord))
     }
 
+    @Test
+    fun metricPolicyUsesFullSourceAndAsciiUnitBoundaries() {
+        fun policy(source: String) = SwiggySellerAssessment.policyFor(sellerRequirement("item", source, "item"))
+        for (source in listOf("item 2m", "item 20—metres", "item 2.5\u00a0CM", "item 12–MM",
+            "item MiLLiMeTeRs", "item 2 mK", "item unsalted 12 cm")) {
+            assertEquals(source, "seller-assessment-v6-metric", policy(source))
+        }
+        for (source in listOf("item 20 ml", "item 20mg", "item 200mAh", "item thermometer", "item m")) {
+            assertEquals(source, "seller-assessment-v3", policy(source))
+        }
+        assertEquals("seller-assessment-v4-literal", policy("item unsalted 12 mg"))
+    }
+
+    @Test
+    fun metricBatchChecksEnvelopeAndEachIndividualReceiptPolicy() {
+        val measured = sellerRequirement("foil roll", "foil roll 20-metre", "20-metre")
+        val processing = sellerRequirement("butter", "unsalted butter", "unsalted")
+        val ordinary = sellerRequirement("milk", "low-fat milk", "low-fat")
+        val v3 = "seller-assessment-v3"
+        val v4 = "seller-assessment-v4-literal"
+        val v6 = "seller-assessment-v6-metric"
+        val expected = listOf(processing, measured, ordinary)
+        fun row(req: SellerPropertyRequirement, label: String, id: String, policy: String): String {
+            val literal = sellerRequirementJson(req)
+            val receipt = sellerAssessment(literal, jsonStrings(req.properties)).replace(v3, policy)
+            return sellerAssessmentBatch(receipt, requirement = literal).substringAfter("\"results\":[").dropLast(2)
+                .replace("Low Fat Milk", label).replace("spin-1", "spin-$id").replace("sku-1", "sku-$id")
+        }
+        fun batch(envelope: String = v6, processingPolicy: String = v4, metricPolicy: String = v6, ordinaryPolicy: String = v3): String {
+            val rows = listOf(row(processing, "Unsalted Butter", "a", processingPolicy),
+                row(measured, "Foil roll 20 m", "b", metricPolicy), row(ordinary, "Low Fat Milk", "c", ordinaryPolicy))
+            return """{"sellerPropertyVersion":2,"sellerAssessmentPolicy":"$envelope","results":[${rows.joinToString(",")}]}"""
+        }
+        SwiggyMcpClient.parseRecommendationBatch(batch(), expectedSellerProperties = expected).forEachIndexed { i, result ->
+            val candidate = result.candidates.single()
+            assertTrue(requireNotNull(candidate.sellerAssessment).matches(expected[i], candidate))
+        }
+        for (bad in listOf(v3, v4, "seller-assessment-v5-maker", "seller-assessment-v7")) {
+            assertThrows(RuntimeException::class.java) {
+                SwiggyMcpClient.parseRecommendationBatch(batch(envelope = bad), expectedSellerProperties = expected)
+            }
+            assertThrows(RuntimeException::class.java) {
+                SwiggyMcpClient.parseRecommendationBatch(batch(metricPolicy = bad), expectedSellerProperties = expected)
+            }
+        }
+        for (bad in listOf(batch(processingPolicy = v6), batch(ordinaryPolicy = v6))) {
+            assertThrows(RuntimeException::class.java) {
+                SwiggyMcpClient.parseRecommendationBatch(bad, expectedSellerProperties = expected)
+            }
+        }
+    }
+
     private fun sellerAssessment(requirement: String, properties: String, catalogueIngredients: String = sellerAssessmentIngredients): String =
         """{"policy":"seller-assessment-v3","snapshotFingerprint":"${"a".repeat(64)}","requirement":$requirement,"candidate":{"spinId":"spin-1","skuId":"sku-1","label":"Low Fat Milk","variant":null,"subtitle":null,"catalogueIngredients":$catalogueIngredients},"properties":$properties}"""
+
+    private fun sellerAssessmentCandidate(assessment: String, catalogueIngredients: String): String =
+        """{"spinId":"spin-1","skuId":"sku-1","label":"Low Fat Milk","variant":null,"subtitle":null,"catalogueIngredients":$catalogueIngredients,"sellerAssessment":$assessment}"""
 
     private fun sellerAssessmentBatch(
         assessment: String,
         catalogueIngredients: String = sellerAssessmentIngredients,
         requirement: String = sellerRequirementJson(sellerRequirement("milk", "low-fat milk", "low-fat")),
     ): String =
-        """{"sellerPropertyVersion":2,"sellerAssessmentPolicy":"seller-assessment-v3","results":[{"sellerProperties":$requirement,"candidates":[{"spinId":"spin-1","skuId":"sku-1","label":"Low Fat Milk","variant":null,"subtitle":null,"catalogueIngredients":$catalogueIngredients,"sellerAssessment":$assessment}]}]}"""
+        """{"sellerPropertyVersion":2,"sellerAssessmentPolicy":"seller-assessment-v3","results":[{"sellerProperties":$requirement,"candidates":[${sellerAssessmentCandidate(assessment, catalogueIngredients)}]}]}"""
 
     private fun sellerRequirement(subject: String, primaryText: String, literal: String): SellerPropertyRequirement {
         val start = primaryText.indexOf(literal).also { require(it >= 0 && primaryText.indexOf(literal, it + 1) < 0) }

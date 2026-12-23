@@ -56,6 +56,46 @@ class GroceryOffDetachedFragmentTest {
         assertTrue(items.isEmpty() || swiggyMcpItemValidationMessage(trailingAnd,items)!=null)
     }
 
+    @Test fun detachedMeasuredPacksCannotSilentlyBecomeASecondProductOrDefaultTheFirst(){
+        for (separator in listOf(", ", ",, ", ", , ")) checkMeasuredAttachment("Fresh paneer" + separator + "two 200 g packs")
+    }
+
+    private fun checkMeasuredAttachment(source: String){
+        val rows = off(source)
+        // A whole-basket hold is correct. If the parser chooses to attach instead,
+        // all three facts must survive on the same row, owned by the original text.
+        if (rows.isEmpty() || swiggyMcpItemValidationMessage(source, rows) != null) return
+        assertEquals("No separate seller search for 'packs'", 1, rows.size)
+        val item = rows.single()
+        assertEquals(Quantity.Count(2), item.quantity)
+        assertEquals(source, item.rawText)
+        val search = item.query.lowercase()
+        assertTrue(search.contains("paneer") && search.contains("pack") && Regex("200\\s*g\\b").containsMatchIn(search))
+    }
+
+    @Test fun explicitProductAfterMeasuredPacksOwnsOnlyItsOwnQuantityAndSize(){
+        val source = "Fresh paneer, two 200 g packs of craft clay"
+        val rows = off(source)
+        assertNull("This is a genuine two-product list", swiggyMcpItemValidationMessage(source, rows))
+        assertEquals(2, rows.size)
+        val (paneer, clay) = rows
+        assertEquals("fresh paneer", paneer.query.lowercase())
+        assertEquals(Quantity.Default, paneer.quantity)
+        assertEquals(Quantity.Count(2), clay.quantity)
+        assertTrue(clay.rawText.equals("two 200 g packs of craft clay", ignoreCase = true))
+        val search = clay.query.lowercase()
+        assertTrue(search.contains("craft clay") && Regex("200\\s*g\\b").containsMatchIn(search))
+        assertFalse(search.contains("paneer"))
+    }
+
+    @Test fun packagingMerchandiseAndNumericProductNamesAreNotDetachedQuantityTails(){
+        val source = "Fresh paneer, 7 Up, two freezer bags"
+        val rows = off(source)
+        assertNull(swiggyMcpItemValidationMessage(source, rows))
+        assertEquals(listOf("fresh paneer", "7 up", "freezer bags"), rows.map { it.query.lowercase() })
+        assertEquals(listOf(Quantity.Default, Quantity.Default, Quantity.Count(2)), rows.map { it.quantity })
+    }
+
     @Test fun onlyTheRevalidatedProjectedRowCanOwnItsSpecificDetachedRetailSizeForCountAnalysis(){
         val s="one carton coconut milk, 400 ml"
         val q="coconut milk 400 ml carton"

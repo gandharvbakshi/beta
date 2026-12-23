@@ -12,20 +12,46 @@ internal fun resolveAuditedSwiggyQuantity(item: ParsedItem, candidate: SwiggyMcp
         ?: held("interpreted_quantity_not_exact")
     val interpreted = item.auditedIntent() ?: return held("interpreted_provenance_changed")
     if (!isSwiggyCandidateAllowed(item, candidate)) return held("interpreted_product_not_proven")
+    interpreted.merchandise.pieceContents?.let { source ->
+        val actual = swiggyCatalogueContents(candidate, interpreted.merchandise.merchantNoun)
+        val offer = swiggyProvenRetailOfferContents(candidate, interpreted.merchandise.merchantNoun)
+        val count = (item.quantity as? Quantity.Count)?.n
+        val size = source.size ?: return held("interpreted_unit_size_not_proven")
+        return if (!actual.issue && actual.contents?.container == source.packaging &&
+            size.value.compareTo(actual.contents.innerPieces.toBigDecimal()) == 0 && count != null && count in 1..20 &&
+            offer?.measure == GroceryPackMeasure.of(size.value, "pieces"))
+            SwiggyCartQuantityResolution.RetailProposal(count, offer) else held("interpreted_unit_size_not_proven")
+    }
     if (interpreted.bareHighPieceIdentity?.let { !exactHighPieceSkuIdentity(it, candidate) } == true)
         return held("interpreted_piece_identity_not_proven")
+    candidate.namedSaleUnits(interpreted)?.let { units ->
+        val count = (item.quantity as? Quantity.Count)?.n ?: return held("interpreted_retail_count_missing")
+        if (count !in 1..20 || count % units.perSale != 0) return held("interpreted_quantity_not_exact")
+        return SwiggyCartQuantityResolution.RetailProposal(count / units.perSale, units)
+    }
     // A household-container request did not name a particular shape. Present
     // an explicitly packed rigid vessel for review, never loose weight or a bar
     // as if it were a vessel. A model-proposed shape is not source evidence.
     if (interpreted.sourceGenericOuter && !isHouseholdContainerOffer(candidate.ownedOuterAndNetSize()?.outer))
         return held("interpreted_container_not_proven")
     val container = interpreted.packaging?.takeUnless { it in setOf("pack", "packet") }
+    val listing = candidate.auditedVariantNetContents(interpreted)
+    candidate.requestedSellingSize(interpreted)?.let { label ->
+        val count = (item.quantity as? Quantity.Count)?.n ?: return held("interpreted_retail_count_missing")
+        return if (count in 1..20) SwiggyCartQuantityResolution.RetailProposal(count, label) else held("interpreted_retail_count_limit")
+    }
     val describedMeasure = if (container != null && !swiggyCatalogueHasSingleRetailUnit(candidate, container))
         swiggyAuditedDescribedOuterMeasure(candidate, container) ?: return held("interpreted_container_not_proven")
         else null
+    val declaredNet = candidate.physicalSellingLabel(interpreted)?.declaredNet
+    val assessedContents = candidate.quantityAssessment?.physicalMeasure(item, candidate)
+    // A receipt role is context, not arithmetic. A present receipt that proves no
+    // measure is held, with no fallback into known-contents matching.
+    if (candidate.quantityAssessment != null && assessedContents == null)
+        return held("interpreted_quantity_receipt_unproven")
     val physical = describedMeasure ?: swiggyCatalogueSourcePhysicalMeasure(candidate, container, defaultVariant = true) { outer ->
         interpreted.packaging == null || interpreted.packaging == outer
-    } ?: candidate.auditedVariantNetContents(interpreted)?.size
+    } ?: listing?.size ?: declaredNet ?: assessedContents
     val pieces = swiggyCatalogueSourcePieceCount(candidate, item.query)
     val pack = interpreted.packAtom?.let { GroceryPackMeasure.of(it.value, it.unit) }
     if (pack != null) {
@@ -50,7 +76,19 @@ internal fun resolveAuditedSwiggyQuantity(item: ParsedItem, candidate: SwiggyMcp
             if (total.dimension != physical.dimension) return held("interpreted_measure_dimension_changed")
             val division = total.baseValue.divideAndRemainder(physical.baseValue)
             if (division[1].signum() != 0) return held("interpreted_quantity_not_exact")
-            exact(runCatching { division[0].intValueExact() }.getOrNull())
+            val units = runCatching { division[0].intValueExact() }.getOrNull()
+            if (units != null && units in 1..20 &&
+                assessedContents != physical &&
+                !candidate.provesPhysicalContents(units, physical, listing, interpreted.merchandise::matchesSourceName)) {
+                if (units > 1) return held("interpreted_additive_contents_unproven")
+                // Equality alone cannot distinguish a sale amount from a dose, strength or prepared yield.
+                // A declaration attached to a numbered outer can describe the wrapper,
+                // not the requested object inside. Without a separate contents witness
+                // that combination is only a listed purchase option.
+                if (declaredNet != null || !candidate.hasExplicitNetMetric(physical))
+                    return held("interpreted_seller_measure_missing")
+            }
+            exact(units)
         }
         "unstated" -> if (item.quantity == Quantity.Default && swiggySingleSkuDefaultAllowed(candidate)) exact(1)
             else held("interpreted_default_bundle_unproven")

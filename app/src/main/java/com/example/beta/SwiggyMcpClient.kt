@@ -225,6 +225,8 @@ object SwiggyMcpClient {
             val cartPlanUnchanged: Boolean = false,
             // Edit-only offsets. No rejected draft, inferred product or raw source travels here.
             val intentEditRanges: List<IntRange> = emptyList(),
+            // Local interpreted-parser evidence only; an HTTP edit hint cannot populate this field.
+            val intentReadBackRanges: List<IntRange> = emptyList(),
         ) : SwiggyMcpResult<Nothing>()
     }
 
@@ -275,6 +277,22 @@ object SwiggyMcpClient {
         val source: String,
     )
 
+    /** Private parent display beside the current price and seller fact. Not a cart title. */
+    data class CatalogueListingIdentity(
+        val spinId: String,
+        val skuId: String,
+        val sellerFact: String,
+        val productTitle: String,
+        val editionTitle: String,
+    ) {
+        override fun toString(): String = "CatalogueListingIdentity(<redacted>)"
+    }
+
+    internal data class CatalogueListingIdentityRead(
+        val identity: CatalogueListingIdentity?,
+        val invalid: Boolean,
+    )
+
     /** Negative evidence only, expressed in sellable units of this exact live variation. */
     data class CataloguePurchaseLimit(val spinId: String, val skuId: String, val maxUnits: Int) {
         fun validFor(spin: String, sku: String?) = spinId == spin && skuId == sku && maxUnits in 1..999 &&
@@ -299,9 +317,83 @@ object SwiggyMcpClient {
         // Derived locally from another observation of the same sellable SKU; deny only.
         val catalogueVesselRole: String? = null,
         val sellerAssessment: SwiggySellerAssessment? = null,
+        val quantityAssessment: SwiggyQuantityAssessment? = null,
+        val catalogueBrandUncertain: Boolean = false,
+        val catalogueUnitPrice: SwiggyShelfUnitPrice? = null,
+        // A negotiated response cannot fall back to an older display-only sale label.
+        val merchandiseEvidenceRequested: Boolean = false,
+        // A normalized SKU price does not assert an independently printed per-outer rate.
+        val explicitUnitRate: SwiggyShelfUnitPrice? = null,
+        val saleDeclaration: SwiggySaleDeclaration? = null,
+        // A private cross-read witness only. It does not authorize a cart operation.
+        val catalogueSellerFact: String? = null,
+        // Parent title for the private checkout-disabled projection. Absent on older shelves.
+        val catalogueListingIdentity: CatalogueListingIdentity? = null,
+        // Supplied observation could not be kept. Distinct from an old shelf that omitted it.
+        val catalogueListingIdentityInvalid: Boolean = false,
     )
 
-    data class Recommendations(
+    /** Exact search-only rank evidence for the private multi-option preview. Not a cart authority. */
+    class PreviewShelfRank private constructor(private val query: String, private val ranked: List<RecommendationCandidate>,
+                                              private val confirmation: Boolean, internal val hasHistory: Boolean) {
+        internal fun belongsTo(row: Recommendations) = row.query == query && row.requiresConfirmation == confirmation &&
+            !row.usualProductUnavailable && !row.catalogueMatchUnverified && !row.searchProductsUnavailable &&
+            row.heldOnlySearchQuery == null && row.candidates == ranked && row.suggested == ranked.first()
+        override fun toString() = "PreviewShelfRank(<redacted>)"
+
+        companion object {
+            private val ordinaryOfferKeys = setOf("spinId","skuId","name","variant","label","price","sources","occurrences",
+                "catalogueBrand","catalogueQuantity","catalogueIngredients","score","cataloguePurchaseLimit","catalogueUnitPrice",
+                "catalogueSellerFact","catalogueListingIdentity")
+            internal fun read(value: JsonValue, row: Recommendations, eligibleSubset: Boolean = false): PreviewShelfRank? {
+                val raw = value as? JsonValue.Obj ?: return null
+                val m = raw.members
+                val query = (m["query"] as? JsonValue.Str)?.value?.takeIf { it.isNotBlank() && it == row.query } ?: return null
+                if (raw.duplicateKeys.isNotEmpty() || m.keys != setOf("query","candidates","suggested","requiresConfirmation","warnings") ||
+                    m["requiresConfirmation"] != JsonValue.Bool(row.requiresConfirmation) ||
+                    row.usualProductUnavailable || row.catalogueMatchUnverified || row.searchProductsUnavailable) return null
+                val warnings = (m["warnings"] as? JsonValue.Arr)?.items ?: return null
+                if (warnings.isNotEmpty() && (warnings != listOf(JsonValue.Str("generic_product_choice")) ||
+                        !Regex("[\\p{L}\\p{M}]+").matches(query))) return null
+                val entries = (m["candidates"] as? JsonValue.Arr)?.items ?: return null
+                if (entries.size !in (if (eligibleSubset) 1 else 2)..8 || entries.size != row.candidates.size || m["suggested"] != entries.first() ||
+                    row.suggested != row.candidates.first()) return null
+                // Backend requests confirmation for warnings, empty shelf, weak top score or a narrow gap.
+                // Keep only an actual positive tie or a consistent strong lead with no warnings.
+                var history = false
+                val scores = entries.mapIndexed { i, entry ->
+                    val c = row.candidates[i]
+                    val offer = entry as? JsonValue.Obj ?: return null
+                    val f = offer.members
+                    val sources = (f["sources"] as? JsonValue.Arr)?.items ?: return null
+                    if (sources != listOf(JsonValue.Str("search"))) {
+                        if (!eligibleSubset || sources.firstOrNull() != JsonValue.Str("search") ||
+                            sources.distinct() != sources || sources.drop(1).any { it !in listOf(JsonValue.Str("orders"),JsonValue.Str("go_to")) }) return null
+                        history = true
+                    }
+                    if (offer.duplicateKeys.isNotEmpty() || f.keys.any { it !in ordinaryOfferKeys &&
+                            !(eligibleSubset && it in setOf("historyOccurrences","historyOrderIndex") && sources.contains(JsonValue.Str("orders")) &&
+                                (f[it] as? JsonValue.Num)?.raw?.toIntOrNull()?.let { n -> n >= 0 } == true) } ||
+                        (f["occurrences"] as? JsonValue.Num)?.raw?.toIntOrNull()?.let { it > 0 } != true ||
+                        f["spinId"] != JsonValue.Str(c.spinId) || c.skuId.isNullOrBlank() ||
+                        f["skuId"] != JsonValue.Str(c.skuId) ||
+                        eligibleSubset && (c.catalogueListingIdentityInvalid || c.catalogueQuantityInvalid || c.catalogueBrandUncertain ||
+                            c.catalogueIngredientsInvalid || f["catalogueUnitPrice"]?.let { it != JsonValue.Null && c.catalogueUnitPrice == null } == true) ||
+                        (!eligibleSubset && (c.catalogueUnitPrice?.belongsTo(c) != true ||
+                            c.catalogueSellerFact?.let(::isSwiggySellerFactToken) != true || c.catalogueListingIdentity == null))) return null
+                    (f["score"] as? JsonValue.Num)?.raw?.toIntOrNull()?.takeIf { it in 1..1075 } ?: return null
+                }
+                val safeRank = if (eligibleSubset) scores.zipWithNext().all { (a,b) -> a >= b } &&
+                    row.requiresConfirmation == (warnings.isNotEmpty() || scores.first() < 90 || scores.first() - scores.getOrElse(1){0} < 12)
+                else if (row.requiresConfirmation) scores.distinct().size == 1 else
+                    warnings.isEmpty() && scores.first() >= 90 && scores.first() - scores[1] >= 12 &&
+                        scores.zipWithNext().all { (a, b) -> a >= b }
+                return if (safeRank) PreviewShelfRank(query, row.candidates.toList(), row.requiresConfirmation, history) else null
+            }
+        }
+    }
+
+    data class Recommendations @JvmOverloads constructor(
         val candidates: List<RecommendationCandidate>,
         val suggested: RecommendationCandidate? = null,
         val requiresConfirmation: Boolean = false,
@@ -309,6 +401,14 @@ object SwiggyMcpClient {
         val usualProductUnavailable: Boolean = false,
         val catalogueMatchUnverified: Boolean = false,
         val searchProductsUnavailable: Boolean = false,
+        // Exact, query-bound negative evidence about inspected pages, never catalogue uniqueness.
+        val clearedLiteralName: String? = null,
+        // Witness only that this exact negotiated query explicitly returned zero suggestions.
+        // Not stock evidence, not a substitute, and not a cart recommendation.
+        val heldOnlySearchQuery: String? = null,
+        internal val previewShelfRank: PreviewShelfRank? = null,
+        internal val fromSellerReply: Boolean = false,
+        internal val subsetRank: PreviewShelfRank? = null,
     ) {
         /** Diagnostic only: absence of extractable offers is NOT proof about seller inventory. */
         val emptyCatalogueDisposition: String
@@ -479,10 +579,11 @@ object SwiggyMcpClient {
         sourceItems: List<com.example.beta.automation.ParsedItem>? = null,
         sellerAssessmentProvider: GroceryIntentProvider? = null,
         sourceOffset: Int? = null,
+        standardPhysicalEvidence: Boolean = false,
         callback: SwiggyCallback<List<Recommendations>>,
     ) {
         val wire = recommendationBatchWire(addressId, queries, strictMatchPhrases, ingredientProofs, sourceItems,
-            sellerAssessmentProvider, sourceOffset)
+            sellerAssessmentProvider, sourceOffset, standardPhysicalEvidence)
         executeJsonRequest(
             context = context,
             method = "POST",
@@ -500,10 +601,11 @@ object SwiggyMcpClient {
         private val expectedPredicates: List<List<IngredientPredicate>>?,
         private val expectedSellerProperties: List<SellerPropertyRequirement?>?,
         private val expectMerchandiseEvidence: Boolean,
+        private val expectedQuantities: List<SwiggyQuantityRequirement?>? = null,
     ) {
         fun parse(responseBody: String): List<Recommendations> =
             parseRecommendationBatch(responseBody, expectedPredicates, expectedSellerProperties,
-                expectMerchandiseEvidence = expectMerchandiseEvidence)
+                expectMerchandiseEvidence = expectMerchandiseEvidence, expectedQuantities = expectedQuantities)
     }
 
     internal class RecommendationBatchWire(private val projection: RecommendationBatchFields) :
@@ -519,12 +621,15 @@ object SwiggyMcpClient {
         sourceItems: List<com.example.beta.automation.ParsedItem>? = null,
         sellerAssessmentProvider: GroceryIntentProvider? = null,
         sourceOffset: Int? = null,
+        standardPhysicalEvidence: Boolean = false,
     ) = RecommendationBatchWire(recommendationBatchFields(addressId, queries, strictMatchPhrases, ingredientProofs,
-        sourceItems, sellerAssessmentProvider, sourceOffset))
+        sourceItems, sellerAssessmentProvider, sourceOffset, standardPhysicalEvidence))
 
     internal fun recommendationBatchFields(addressId: String, queries: List<String>, strictMatchPhrases: List<String?>,
         ingredientProofs: List<IntentIngredientProvenance?>, sourceItems: List<com.example.beta.automation.ParsedItem>? = null,
-        sellerAssessmentProvider: GroceryIntentProvider? = null, sourceOffset: Int? = null): RecommendationBatchFields {
+        sellerAssessmentProvider: GroceryIntentProvider? = null, sourceOffset: Int? = null,
+        standardPhysicalEvidence: Boolean = false,
+        quantityRolesEnabled: Boolean = BuildConfig.BETA_QUANTITY_ROLE_ENABLED): RecommendationBatchFields {
         // A window may borrow authority only from its complete unchanged source basket, not other rows or a mode flag.
         val interpreted = sourceItems?.any { it.hasAuditedIntent() } == true
         require(!interpreted || auditedIntentBasketMatches(requireNotNull(sourceItems))) { "Incomplete interpreted basket" }
@@ -532,17 +637,31 @@ object SwiggyMcpClient {
             require(interpreted && sourceItems != null && queries.isNotEmpty() && sourceOffset in 0..(sourceItems.size - queries.size))
             sourceItems.subList(sourceOffset, sourceOffset + queries.size)
         }
-        val predicates = recommendationPredicates(queries, strictMatchPhrases, ingredientProofs, window)
-        val sellers = recommendationSellerProperties(queries, strictMatchPhrases, window)?.takeIf { rows -> rows.any { it != null } }
+        val privateStandard = window as? PrivateStandardSourceWindow
+        val restrictionWindow = if (privateStandard != null) standardRestrictionWindow(privateStandard) else window
+        val predicates = recommendationPredicates(queries, strictMatchPhrases, ingredientProofs, restrictionWindow)
+        val sellers = recommendationSellerProperties(queries, strictMatchPhrases, restrictionWindow)?.takeIf { rows -> rows.any { it != null } }
         val fields = linkedMapOf<String, Any?>("addressId" to addressId, "queries" to queries.toList(),
             "strictMatchPhrases" to strictMatchPhrases.toList())
         predicates?.let { fields["ingredientPredicates"] = it.map { row -> row.map(IngredientPredicate::toPayload) } }
         sellers?.let { fields["sellerProperties"] = it.map { row -> row?.toPayload() }
             sellerAssessmentProvider?.let { provider -> fields["sellerAssessmentProvider"] = provider.requestValue } }
-        window?.let(::auditedPhysicalTotals)?.let { fields["auditedPhysicalTotals"] =
+        val totals = sourceItems?.let(::auditedPhysicalTotals)?.let {
+            if (sourceOffset == null) it else it.subList(sourceOffset, sourceOffset + queries.size) }
+        totals?.let { fields["auditedPhysicalTotals"] =
             it.map { total -> total?.let { (amount, unit) -> mapOf("amount" to amount, "unit" to unit) } } }
-        if (interpreted) fields["includeMerchandiseEvidence"] = true
-        return RecommendationBatchFields(fields, predicates, sellers, interpreted)
+        val quantities = if (quantityRolesEnabled && interpreted) window?.map(SwiggyQuantityRequirement::from)
+            ?.takeIf { rows -> rows.any { it != null } } else null
+        quantities?.let { fields["quantityRequirements"] = it.map { q -> q?.toPayload() }
+            sellerAssessmentProvider?.let { provider -> fields["sellerAssessmentProvider"] = provider.requestValue } }
+        val merchandiseEvidence = interpreted || standardPhysicalEvidence
+        if (merchandiseEvidence) fields["includeMerchandiseEvidence"] = true
+        if (standardPhysicalEvidence && !interpreted && sourceOffset == null && BuildConfig.DEBUG &&
+            BuildConfig.BETA_NAMED_METRIC_PREVIEW && BuildConfig.BETA_SHARED_SELLER_FACT_PREVIEW && !BuildConfig.BETA_SWIGGY_CHECKOUT_ENABLED)
+            privateStandard?.outerHints(queries,strictMatchPhrases)?.let { fields["standardOuterHints"] = it }
+        if (merchandiseEvidence && !interpreted) window?.map { it.alternateSellerName() }
+            ?.takeIf { list -> list.any { it != null } }?.let { fields["catalogueNameAlternatives"] = it }
+        return RecommendationBatchFields(fields, predicates, sellers, merchandiseEvidence, quantities)
     }
 
     /** Optional read-only evidence for the backend: source-audited physical totals only.
@@ -576,10 +695,12 @@ object SwiggyMcpClient {
         }
         require(ingredientProofs.size == queries.size)
         return if (sourceItems != null) {
-            require(sourceItems.size == queries.size && sourceItems.map(::swiggyRecommendationQuery) == queries &&
-                sourceItems.map { it.strictMatchPhrase } == strictMatchPhrases &&
+            require(sourceItems.size == queries.size && sourceItems.map(::swiggyCatalogueLookup) == queries.zip(strictMatchPhrases) &&
                 sourceItems.map { it.ingredientProvenance } == ingredientProofs)
-            sourceItems.map { requireNotNull(validatedIngredientPredicates(it)) { "Ingredient provenance changed" } }
+            sourceItems.map {
+                val verified = requireNotNull(validatedIngredientPredicates(it)) { "Ingredient provenance changed" }
+                (verified + standardRetrievalPredicates(it)).distinct()
+            }
         } else ingredientProofs.takeIf { it.any { proof -> proof != null } }?.map { it?.predicates().orEmpty() }
     }
 
@@ -592,8 +713,7 @@ object SwiggyMcpClient {
             "Strict match phrases must align with recommendation queries."
         }
         return sourceItems?.also { items ->
-            require(items.size == queries.size && items.map(::swiggyRecommendationQuery) == queries &&
-                items.map { it.strictMatchPhrase } == strictMatchPhrases)
+            require(items.size == queries.size && items.map(::swiggyCatalogueLookup) == queries.zip(strictMatchPhrases))
         }?.map(::validatedSellerPropertyRequirement)
     }
 
@@ -606,6 +726,118 @@ object SwiggyMcpClient {
             callback = callback,
             parser = ::parseCartReviewSnapshot,
             timeoutSeconds = 30L,
+        )
+    }
+
+    /** Deterministic read-only review. No parsed hints, provider, cart IDs or client verdicts cross this boundary. */
+    internal fun standardServerReview(
+        context: Context, instruction: String, addressId: String, requestId: String,
+        callback: SwiggyCallback<StandardServerReview>,
+    ) {
+        if (!StandardServerReview.validRequest(instruction, addressId, requestId)) {
+            callback(SwiggyMcpResult.Failure(userMessage = "This list could not be reviewed. Nothing was added."))
+            return
+        }
+        executeJsonRequest(context, "POST", StandardServerReview.PATH,
+            body = JSONObject().put("instruction", instruction).put("addressId", addressId)
+                .put("requestId", requestId).toString(), callback = callback,
+            parser = { StandardServerReview.decode(it, instruction, addressId, requestId,
+                allowOrdinarySuggestions = BuildConfig.BETA_STANDARD_SERVER_REVIEW) }, timeoutSeconds = 65L)
+    }
+
+    internal fun shopperPreview(context: Context, request: ShopperPreviewSession.Request,
+                                callback: SwiggyCallback<ShopperPreviewReceipt>) {
+        val grant = GroceryIntentPreferences.getSelection(context) as? GroceryIntentSelection.Enabled
+        if (!BuildConfig.BETA_SHOPPER_PREVIEW_ENABLED || grant?.shopperPreview != true ||
+            grant.shopperConsentVersion != request.consentVersion ||
+            grant.revision != request.consentRevision || grant.provider.requestValue != request.provider) {
+            callback(SwiggyMcpResult.Failure(userMessage = "Matching settings changed. Nothing was sent."))
+            return
+        }
+        val body = JSONObject().put("instruction",request.words).put("addressId",request.address)
+            .put("requestId",request.requestId).put("provider",request.provider)
+            .put("consentVersion",request.consentVersion)
+        executeJsonRequest(context, "POST", ShopperPreviewSession.PATH, body.toString(), callback,
+            parser = { ShopperPreviewReceipt.decode(it, request) }, timeoutSeconds = 75)
+    }
+
+    internal fun standardCartPlan(context: Context, instruction: String, addressId: String, requestId: String,
+                                 callback: SwiggyCallback<StandardCartReceipt>, learningBasket:String?=null) {
+        if (!BuildConfig.BETA_STANDARD_CART_PLAN_ENABLED || !StandardCartReceipt.reviewableWords(instruction) ||
+            !StandardServerReview.validRequest(instruction, addressId, requestId)) {
+            callback(SwiggyMcpResult.Failure(userMessage = "This list could not be reviewed. Nothing was added."))
+            return
+        }
+        executeJsonRequest(context, "POST", StandardCartReceipt.PATH,
+            body = JSONObject().put("instruction", instruction).put("addressId", addressId)
+                .put("requestId", requestId).toString(), callback = callback,
+            parser = { StandardCartReceipt.decode(it, instruction, addressId, requestId) }, timeoutSeconds = 75,
+            learningBasket=learningBasket, acceptProof={ receipt,proof -> receipt.attachEditProof(proof) })
+    }
+
+    internal const val STANDARD_REVISE="/swiggy/basket/standard-cart-plan/revise"
+    internal fun reviseStandardCart(context:Context,words:String,address:String,previous:String,
+        receipt:StandardCartReceipt,edit:String,id:String,basket:String?, callback:SwiggyCallback<Pair<String,StandardCartReceipt>>) {
+        val proof=receipt.editProof
+        if(!BuildConfig.BETA_STANDARD_CART_PLAN_ENABLED || !receipt.belongsTo(words,address,previous) ||
+            proof==null || !StandardCartReceipt.reviewableWords(edit) || edit.length>320 ||
+            !StandardServerReview.validRequest(words,address,id) || id==previous) {
+            callback(SwiggyMcpResult.Failure(userMessage="Please edit your list instead. Nothing changed."));return
+        }
+        val body=JSONObject().put("previousInstruction",words).put("previousRequestId",previous)
+            .put("addressId",address).put("editInstruction",edit).put("requestId",id).put("reviewProof",proof)
+            .put("previousSources",org.json.JSONArray(receipt.rows.map{it.source}))
+        executeJsonRequest(context,"POST",STANDARD_REVISE,body.toString(),callback,parser={raw->
+            StandardCartReceipt.decodeRevision(raw,address,previous,id)
+        },timeoutSeconds=75,learningBasket=basket,acceptProof={ result,p -> result.second.attachEditProof(p) })
+    }
+
+    internal fun sendBasketFeedback(context:Context,body:JSONObject,callback:SwiggyCallback<Boolean>) {
+        executeJsonRequest(context,"POST","/swiggy/basket/learning",body.toString(),callback,parser={ raw->
+            val o=(JsonParser(raw).parseStrict() as JsonValue.Obj).members
+            o.keys==setOf("accepted","duplicate") && (o["accepted"] as? JsonValue.Bool)?.value==true && o["duplicate"] is JsonValue.Bool
+        },timeoutSeconds=8)
+    }
+    internal class LearningAccess(val eligible:Boolean,val enabled:Boolean,val expires:Long)
+    internal fun learningAccess(context:Context,enable:Boolean,callback:SwiggyCallback<LearningAccess>){
+        executeJsonRequest(context,if(enable)"PUT" else "GET","/swiggy/basket/learning/"+if(enable)"consent" else "status",
+            if(enable) JSONObject().put("consent",true).toString() else null,callback,parser={ raw->
+                val f=(JsonParser(raw).parseStrict() as JsonValue.Obj).members
+                require(f.keys==setOf("eligible","enabled","expiresAt"))
+                LearningAccess((f.getValue("eligible") as JsonValue.Bool).value,(f.getValue("enabled") as JsonValue.Bool).value,
+                    (f.getValue("expiresAt") as JsonValue.Num).raw.toLong())
+            },timeoutSeconds=8)
+    }
+    internal fun stopLearning(context:Context,callback:SwiggyCallback<Boolean>){
+        executeJsonRequest(context,"DELETE","/swiggy/basket/learning/consent",callback=callback,parser={ raw->
+            val f=(JsonParser(raw).parseStrict() as JsonValue.Obj).members
+            f.keys==setOf("accepted") && (f["accepted"] as? JsonValue.Bool)?.value==true
+        },timeoutSeconds=8)
+    }
+
+    /** Billable read-only review. A null receipt is a fixed read failure, not a partial basket. */
+    internal fun reviewBasket(
+        context: Context,
+        flight: SwiggyServerBasketFlight,
+        callback: SwiggyCallback<SwiggyBasketReview>,
+    ) {
+        val instruction = flight.instruction
+        val addressId = flight.addressId
+        val provider = flight.selection.provider.requestValue
+        require(instruction.isNotBlank() && instruction.length <= 6000 &&
+            instruction.codePoints().noneMatch { it in 0xD800..0xDFFF } &&
+            addressId.isNotBlank() && provider.isNotBlank())
+        executeJsonRequest(
+            context = context,
+            method = "POST",
+            path = "/swiggy/basket/review",
+            body = JSONObject(flight.requestPayload()).toString(),
+            callback = callback,
+            parser = { response ->
+                flight.decodeResponse(response)
+                    ?: error("Unreadable basket review")
+            },
+            timeoutSeconds = 70L,
         )
     }
 
@@ -652,10 +884,10 @@ object SwiggyMcpClient {
         confirmationToken: String,
         callback: SwiggyCallback<ApplyResult>
     ) {
-        val body = JSONObject()
-            .put("confirmationToken", confirmationToken)
-            .put("persistenceCheck", true)
-            .toString()
+        val body = cartConfirmationBody(confirmationToken, true) ?: run {
+            callback(SwiggyMcpResult.Failure(userMessage = "This cart review could not be used. Please review the cart again."))
+            return
+        }
         executeJsonRequest(
             context = context,
             method = "POST",
@@ -668,11 +900,15 @@ object SwiggyMcpClient {
     }
 
     fun checkCartPlan(context: Context, confirmationToken: String, callback: SwiggyCallback<Boolean>) {
+        val body = cartConfirmationBody(confirmationToken, false) ?: run {
+            callback(SwiggyMcpResult.Failure(userMessage = "This cart review could not be checked."))
+            return
+        }
         executeJsonRequest(
             context = context,
             method = "POST",
             path = "/swiggy/cart/check",
-            body = JSONObject().put("confirmationToken", confirmationToken).toString(),
+            body = body,
             callback = callback,
             parser = { body ->
                 val root = parseRoot(body) as? JsonValue.Obj
@@ -680,6 +916,14 @@ object SwiggyMcpClient {
             },
         )
     }
+
+    private fun cartConfirmationBody(token: String, persistence: Boolean): String? = runCatching {
+        val (proof, payload) = CartReceiptWire.split(token)
+        JSONObject().put("confirmationToken",proof).apply {
+            if (payload != null) put("confirmationPayload",payload)
+            if (persistence) put("persistenceCheck",true)
+        }.toString()
+    }.getOrNull()
 
     internal fun parseCapabilities(body: String): Capabilities {
         val root = parseRoot(body)
@@ -851,6 +1095,8 @@ object SwiggyMcpClient {
         expectedSellerProperties: List<SellerPropertyRequirement?>? = null,
         expectedBrands: List<String?>? = null,
         expectMerchandiseEvidence: Boolean,
+        expectedQuantities: List<SwiggyQuantityRequirement?>? = null,
+        checkoutDisabledProjection: Boolean = !BuildConfig.BETA_SWIGGY_CHECKOUT_ENABLED,
     ): List<Recommendations> {
         val root = if (expectMerchandiseEvidence || expectedSellerProperties != null || expectedBrands != null)
             JsonParser(body).parseStrict() else parseRoot(body)
@@ -917,8 +1163,35 @@ object SwiggyMcpClient {
                 require(parsed == expectedSellerProperties[index]) { "Changed seller-property receipt" }
             }
         }
+        if (expectedQuantities != null) {
+            val envelope = root as? JsonValue.Obj ?: error("Missing quantity contract")
+            require(envelope.duplicateKeys.isEmpty() && envelope.members["results"] === results &&
+                envelope.members["quantityRoleVersion"] == JsonValue.Num("1") && results.items.size == expectedQuantities.size)
+            results.items.forEachIndexed { i, value ->
+                val row = value as? JsonValue.Obj ?: error("Missing quantity row")
+                val expected = expectedQuantities[i]
+                require(row.duplicateKeys.isEmpty() && if (expected == null) row.members["quantityRequirement"] == JsonValue.Null
+                    else expected.matchesPayload(row.members["quantityRequirement"]))
+            }
+        }
         val decoded = reconcileCatalogueVetoes(results.items.mapIndexed { index, value ->
-            decodeRecommendations(value, expectedSellerProperties?.getOrNull(index))
+            val row = decodeRecommendations(value, expectedSellerProperties?.getOrNull(index), expectedQuantities?.getOrNull(index),
+                sellerFactsRequested = expectMerchandiseEvidence && (root as? JsonValue.Obj)?.duplicateKeys?.isEmpty() == true,
+                checkoutDisabledProjection = checkoutDisabledProjection)
+            if (!expectMerchandiseEvidence) row else row.copy(
+                heldOnlySearchQuery = if ((root as? JsonValue.Obj)?.duplicateKeys?.isEmpty() == true)
+                    heldOnlySearchQuery(value) else null,
+                clearedLiteralName = (value as? JsonValue.Obj)?.takeIf { it.duplicateKeys.isEmpty() }?.members
+                    ?.get("catalogueNameCheck")?.let { raw ->
+                        val check = raw as? JsonValue.Obj ?: return@let null
+                        val m = check.members
+                        (m["literal"] as? JsonValue.Str)?.value?.takeIf { literal -> row.query != null &&
+                            check.duplicateKeys.isEmpty() && m.keys == setOf("version", "query", "literal", "status") &&
+                            m["version"] == JsonValue.Num("1") && m["query"] == JsonValue.Str(row.query) &&
+                            m["status"] == JsonValue.Str("clear") && literal.length in 1..160 }
+                    },
+                candidates = row.candidates.map { it.copy(merchandiseEvidenceRequested = true) },
+                suggested = row.suggested?.copy(merchandiseEvidenceRequested = true))
         })
         if (expectedBrands != null) {
             val all = decoded.flatMap { it.candidates + listOfNotNull(it.suggested) }.groupBy { it.spinId to it.skuId }
@@ -930,7 +1203,17 @@ object SwiggyMcpClient {
                     }) { "Changed catalogue maker evidence" }
             } }
         }
-        return decoded
+        val envelope = root as? JsonValue.Obj
+        return if (!expectMerchandiseEvidence || !checkoutDisabledProjection || !BuildConfig.DEBUG ||
+            BuildConfig.BETA_SWIGGY_CHECKOUT_ENABLED || !BuildConfig.BETA_NAMED_METRIC_PREVIEW ||
+            !BuildConfig.BETA_SHARED_SELLER_FACT_PREVIEW || expectedSellerProperties != null || expectedQuantities != null ||
+            expectedBrands != null || expectedIngredientPredicates != null || envelope == null ||
+            envelope.duplicateKeys.isNotEmpty() || envelope.members.keys.any {
+                it !in setOf("results","merchandiseEvidenceVersion","historyOrdersInspected","historyRequestsShared","maxConcurrentMcpReads")
+            }) decoded else decoded.mapIndexed { i, row ->
+                row.copy(previewShelfRank = PreviewShelfRank.read(results.items[i], row),
+                    subsetRank = PreviewShelfRank.read(results.items[i], row, eligibleSubset = true))
+            }
     }
 
     // Do not remove punctuation, accents or product words. ASCII case folding
@@ -945,12 +1228,28 @@ object SwiggyMcpClient {
     private fun hasRecommendationWarning(root: JsonValue?, expected: String): Boolean =
         firstArray(root, "warnings")?.items?.any { (it as? JsonValue.Str)?.value == expected } == true
 
+    private fun heldOnlySearchQuery(value: JsonValue): String? {
+        val row = value as? JsonValue.Obj ?: return null
+        val m = row.members
+        if (row.duplicateKeys.isNotEmpty() || m["candidates"] != JsonValue.Arr(emptyList()) ||
+            m["suggested"] != JsonValue.Null || m["requiresConfirmation"] != JsonValue.Bool(true)) return null
+        // Unknown response shapes (including alternate offer fields) and outages are not an empty slot.
+        if (m.keys.any { it !in setOf("query", "candidates", "suggested", "requiresConfirmation", "warnings",
+                "ingredientPredicates", "requiredBrand", "sellerProperties", "quantityRequirement", "catalogueNameCheck") }) return null
+        val warnings = (m["warnings"] as? JsonValue.Arr)?.items ?: return null
+        if (warnings.any { it !is JsonValue.Str || it.value !in setOf("catalogue_match_unverified", "search_query_broadened") }) return null
+        return (m["query"] as? JsonValue.Str)?.value?.takeIf(String::isNotBlank)
+    }
+
     internal fun parseRecommendationsValue(root: JsonValue?): Recommendations =
         reconcileCatalogueVetoes(listOf(decodeRecommendations(root))).single()
 
     // A preferred copy or a second query can repeat the same SKU with a looser
     // or missing limit. A previously observed veto cannot be erased by list order.
-    internal fun reconcileCatalogueVetoes(rows: List<Recommendations>): List<Recommendations> {
+    internal fun reconcileCatalogueVetoes(inputRows: List<Recommendations>): List<Recommendations> {
+        // One server witness covers one batch only; don't spend it across independent search windows.
+        val rows = if (inputRows.size <= SWIGGY_RECOMMENDATION_BATCH_SIZE || inputRows.none { it.clearedLiteralName != null }) inputRows
+            else inputRows.map { if (it.clearedLiteralName == null) it else it.copy(clearedLiteralName = null) }
         val observations = rows.flatMap { it.candidates + listOfNotNull(it.suggested) }
         // A second description may reveal that the matching product words refer
         // to intended contents of empty hardware. Keep it across query/batch boundaries.
@@ -960,6 +1259,47 @@ object SwiggyMcpClient {
         // A second query cannot launder a clean copy of a SKU when another
         // observation carries invalid or conflicting variation evidence.
         val bySku = observations.filter { !it.skuId.isNullOrBlank() }.groupBy { it.spinId to it.skuId }
+        val conflictingPrices = bySku.filterValues { group ->
+            group.map { it.catalogueUnitPrice }.distinct().size > 1
+        }.keys
+        val conflictingRates = bySku.filterValues { group -> group.any { it.explicitUnitRate != group.first().explicitUnitRate } }.keys
+        // Either reused identifier (including a preferred copy without the proof) vetoes only this new evidence.
+        val conflictingDeclarations = if (observations.none { it.saleDeclaration != null }) emptySet() else
+            (observations.groupBy { it.spinId }.values + observations.groupBy { it.skuId }.values)
+            .filter { group -> group.any { it.saleDeclaration != group.first().saleDeclaration ||
+                it.saleDeclaration?.matches(it) == false } }
+            .flatMap { group -> group.map { it.spinId to it.skuId } }.toSet()
+        val conflictingSellerFacts = if (observations.none { it.catalogueSellerFact != null }) emptySet() else
+            (observations.groupBy { it.spinId }.values + observations.groupBy { it.skuId }.values)
+                .filter { group ->
+                    group.any { it.catalogueSellerFact != null } && group.any {
+                        val first = group.first()
+                        it.spinId != first.spinId || it.skuId != first.skuId ||
+                            it.catalogueSellerFact != first.catalogueSellerFact ||
+                            it.cataloguePurchaseLimit != first.cataloguePurchaseLimit ||
+                            !it.merchandiseEvidenceRequested || it.catalogueUnitPrice?.belongsTo(it) != true ||
+                            it.cataloguePurchaseLimitInvalid
+                    }
+                }.flatMap { group -> group.map { it.spinId to it.skuId } }.toSet()
+        val conflictingListingIdentities = if (observations.none {
+                it.catalogueListingIdentity != null || it.catalogueListingIdentityInvalid
+            }) emptySet() else
+            (observations.groupBy { it.spinId }.values + observations.groupBy { it.skuId }.values)
+                .filter { group ->
+                    group.any { it.catalogueListingIdentity != null || it.catalogueListingIdentityInvalid } && group.any {
+                        val first = group.first()
+                        val identity = it.catalogueListingIdentity
+                        it.catalogueListingIdentityInvalid || first.catalogueListingIdentityInvalid ||
+                            identity != first.catalogueListingIdentity ||
+                            it.catalogueSellerFact != first.catalogueSellerFact ||
+                            it.spinId != first.spinId || it.skuId != first.skuId ||
+                            identity != null && (identity.sellerFact != it.catalogueSellerFact ||
+                                identity.spinId != it.spinId || identity.skuId != it.skuId) ||
+                            !it.merchandiseEvidenceRequested || it.catalogueUnitPrice?.belongsTo(it) != true
+                    }
+                }.flatMap { group -> group.map { it.spinId to it.skuId } }.toSet()
+        val uncertainMakers = bySku.filterValues { group -> group.any { it.catalogueBrandUncertain } ||
+            group.map { it.catalogueBrand }.distinct().size > 1 }.keys
         val sellerPropertyConflicts = bySku.mapValues { (_, group) ->
                 group.any { it.catalogueIngredientsInvalid } ||
                     group.mapNotNull { it.catalogueIngredients?.identityKey() }.distinct().size > 1 ||
@@ -976,13 +1316,45 @@ object SwiggyMcpClient {
             .groupBy { it.spinId to it.skuId }
             .mapValues { (_, group) -> group.any { it.cataloguePurchaseLimitInvalid } to
                 group.mapNotNull { it.cataloguePurchaseLimit }.minByOrNull { it.maxUnits } }
-        if (evidence.isEmpty() && vesselRoles.isEmpty() && sellerPropertyConflicts.values.none { it } && sizeConflicts.isEmpty()) return rows
+        if (evidence.isEmpty() && vesselRoles.isEmpty() && sellerPropertyConflicts.values.none { it } && sizeConflicts.isEmpty() && uncertainMakers.isEmpty() && conflictingPrices.isEmpty() && conflictingRates.isEmpty() && conflictingDeclarations.isEmpty() &&
+            observations.none { it.catalogueSellerFact != null || it.catalogueListingIdentity != null || it.catalogueListingIdentityInvalid }) return rows
+        fun listingAuthority(candidate: RecommendationCandidate, fact: String?): CatalogueListingIdentityRead {
+            val supplied = candidate.catalogueListingIdentity
+            val conflict = (candidate.spinId to candidate.skuId) in conflictingListingIdentities
+            val retained = supplied?.takeIf {
+                fact != null && !candidate.catalogueListingIdentityInvalid && !conflict &&
+                    it.sellerFact == fact && it.spinId == candidate.spinId && it.skuId == candidate.skuId &&
+                    candidate.merchandiseEvidenceRequested && candidate.catalogueUnitPrice?.belongsTo(candidate) == true
+            }
+            // A supplied title that cannot stay with the retained fact is not an old omission.
+            val invalid = candidate.catalogueListingIdentityInvalid || conflict || supplied != null && retained == null
+            return CatalogueListingIdentityRead(retained, invalid)
+        }
         fun bound(candidate: RecommendationCandidate): RecommendationCandidate {
             val id = candidate.spinId to candidate.skuId
             val observation = evidence[id]
             val sellerConflict = sellerPropertyConflicts[id] == true
-            if (observation == null && id !in vesselRoles && !sellerConflict && id !in sizeConflicts) return candidate
+            val fact = candidate.catalogueSellerFact?.takeIf {
+                isSwiggySellerFactToken(it) && id !in conflictingSellerFacts && id !in conflictingPrices &&
+                    id !in sizeConflicts && !sellerConflict && id !in uncertainMakers && id !in vesselRoles &&
+                    candidate.merchandiseEvidenceRequested && candidate.catalogueUnitPrice?.belongsTo(candidate) == true &&
+                    sellerFactIdentifier.matches(candidate.spinId) && candidate.skuId?.let(sellerFactIdentifier::matches) == true
+            }
+            val authority = listingAuthority(candidate, fact)
+            if (observation == null && id !in vesselRoles && !sellerConflict && id !in sizeConflicts && id !in uncertainMakers && id !in conflictingPrices && id !in conflictingRates && id !in conflictingDeclarations)
+                return if (fact == candidate.catalogueSellerFact && authority.identity == candidate.catalogueListingIdentity &&
+                    authority.invalid == candidate.catalogueListingIdentityInvalid) candidate
+                else candidate.copy(catalogueSellerFact = fact, catalogueListingIdentity = authority.identity,
+                    catalogueListingIdentityInvalid = authority.invalid)
             return candidate.copy(cataloguePurchaseLimit = observation?.second,
+                catalogueUnitPrice = candidate.catalogueUnitPrice?.takeUnless { id in conflictingPrices || id in sizeConflicts || sellerConflict },
+                explicitUnitRate = candidate.explicitUnitRate?.takeUnless { id in conflictingRates || id in conflictingPrices || id in sizeConflicts || sellerConflict },
+                catalogueSellerFact = fact,
+                catalogueListingIdentity = authority.identity,
+                catalogueListingIdentityInvalid = authority.invalid,
+                saleDeclaration = candidate.saleDeclaration?.takeUnless { id in conflictingDeclarations || sellerConflict ||
+                    id in sizeConflicts || id in uncertainMakers || id in conflictingPrices },
+                catalogueBrandUncertain = candidate.catalogueBrandUncertain || id in uncertainMakers,
                 catalogueQuantityInvalid = candidate.catalogueQuantityInvalid || id in sizeConflicts,
                 cataloguePurchaseLimitInvalid = observation?.first == true, catalogueVesselRole = vesselRoles[id],
                 catalogueIngredientsInvalid = candidate.catalogueIngredientsInvalid || sellerConflict)
@@ -993,8 +1365,17 @@ object SwiggyMcpClient {
     private fun decodeRecommendations(
         root: JsonValue?,
         requiredSellerAssessment: SellerPropertyRequirement? = null,
+        requiredQuantity: SwiggyQuantityRequirement? = null,
+        sellerFactsRequested: Boolean = false,
+        checkoutDisabledProjection: Boolean = false,
     ): Recommendations {
-        if (requiredSellerAssessment != null) {
+        val sellerFactsAllowed = sellerFactsRequested && (root as? JsonValue.Obj)?.let {
+            it.duplicateKeys.isEmpty() && it.members["candidates"] is JsonValue.Arr &&
+                listOf("recommendations", "items", "results", "recommended", "default", "primaryCandidate").none { alias ->
+                    alias in it.members
+                }
+        } == true
+        if (requiredSellerAssessment != null || requiredQuantity != null) {
             val strictRoot = root as? JsonValue.Obj ?: error("Missing seller-assessed recommendation row")
             require(strictRoot.duplicateKeys.isEmpty())
             require(listOf("recommendations", "items", "results").none { it in strictRoot.members })
@@ -1002,12 +1383,23 @@ object SwiggyMcpClient {
                 ?: error("Missing seller-assessed candidate list")
             val strictCandidates = strictArray.items.mapIndexed { index, item ->
                 val candidate = item as? JsonValue.Obj ?: error("Malformed seller-assessed candidate")
-                parseRecommendationCandidate(candidate, index, requiredSellerAssessment)
+                parseRecommendationCandidate(candidate, index, requiredSellerAssessment, requiredQuantity, sellerFactsAllowed,
+                    checkoutDisabledProjection)
             }
             require(listOf("recommended", "default", "primaryCandidate").none { it in strictRoot.members })
             val strictSuggested = when (val raw = strictRoot.members["suggested"]) {
                 null, JsonValue.Null -> null
-                is JsonValue.Obj -> parseRecommendationCandidate(raw, -1, requiredSellerAssessment)
+                is JsonValue.Obj -> {
+                    val suggestion = parseRecommendationCandidate(raw, -1, requiredSellerAssessment, requiredQuantity, sellerFactsAllowed,
+                        checkoutDisabledProjection)
+                    // A receipt has reference identity. Share it only for an exact repeat of
+                    // one unique SKU, after independently validating both complete packets.
+                    val index = strictCandidates.indices.singleOrNull { strictCandidates[it].skuId == suggestion.skuId }
+                    if (index != null && strictArray.items[index] == raw &&
+                        strictCandidates[index].copy(sellerAssessment = suggestion.sellerAssessment,
+                            quantityAssessment = suggestion.quantityAssessment) == suggestion)
+                        strictCandidates[index] else suggestion
+                }
                 else -> error("Malformed seller-assessed suggestion")
             } ?: strictCandidates.firstOrNull { it.suggested }
             val confirmationValue = findField(strictRoot, "requiresConfirmation", "requires_confirmation", "confirmationRequired")
@@ -1020,6 +1412,7 @@ object SwiggyMcpClient {
                 usualProductUnavailable = hasRecommendationWarning(strictRoot, "usual_product_unavailable"),
                 catalogueMatchUnverified = hasRecommendationWarning(strictRoot, "catalogue_match_unverified"),
                 searchProductsUnavailable = hasRecommendationWarning(strictRoot, "search_products_unavailable"),
+                fromSellerReply = true,
             )
         }
         val array = firstArray(root, "candidates", "recommendations", "items", "results")
@@ -1030,7 +1423,8 @@ object SwiggyMcpClient {
                     val spinId = firstString(value, "spinId", "spin_id", "id", "productId", "product_id")
                     val label = firstString(value, "label", "name", "title", "productName", "product_name")
                     if (spinId.isNullOrBlank() || label.isNullOrBlank()) null
-                    else parseRecommendationCandidate(value, index)
+                    else parseRecommendationCandidate(value, index, sellerFactsAllowed = sellerFactsAllowed,
+                        checkoutDisabledProjection = checkoutDisabledProjection)
                 }
                 else -> null
             }
@@ -1038,7 +1432,9 @@ object SwiggyMcpClient {
         val suggested = firstObject(root, "suggested", "recommended", "default", "primaryCandidate")?.let {
             val spinId = firstString(it, "spinId", "spin_id", "id", "productId", "product_id")
             val label = firstString(it, "label", "name", "title", "productName", "product_name")
-            if (spinId.isNullOrBlank() || label.isNullOrBlank()) null else parseRecommendationCandidate(it, -1)
+            if (spinId.isNullOrBlank() || label.isNullOrBlank()) null
+            else parseRecommendationCandidate(it, -1, sellerFactsAllowed = sellerFactsAllowed,
+                checkoutDisabledProjection = checkoutDisabledProjection)
         } ?: candidates.firstOrNull { it.suggested }
         val confirmationValue = findField(
             root,
@@ -1059,21 +1455,30 @@ object SwiggyMcpClient {
             usualProductUnavailable = hasRecommendationWarning(root, "usual_product_unavailable"),
             catalogueMatchUnverified = hasRecommendationWarning(root, "catalogue_match_unverified"),
             searchProductsUnavailable = hasRecommendationWarning(root, "search_products_unavailable"),
+            fromSellerReply = true,
         )
     }
 
     internal fun parseCartPlan(body: String): CartPlan {
         val envelope = JsonParser(body.trim()).parseStrict() as? JsonValue.Obj
             ?: error("Invalid cart plan response")
+        return parseCartPlan(envelope)
+    }
+
+    internal fun parseCartPlan(envelope: JsonValue.Obj): CartPlan {
         val changeKeys = arrayOf("changes", "cartChanges", "cart_changes", "operations")
         val root = if ("data" in envelope.members) {
             require(envelope.members.keys.none { it in changeKeys || it in setOf(
-                "confirmationToken", "confirmation_token", "token", "existingItems", "existing_items",
+                "confirmationToken", "confirmation_token", "token", "confirmationPayload", "existingItems", "existing_items",
                 "proposedItems", "reviewBasis", "cartMutationEnabled", "cart_mutation_enabled", "mutationEnabled",
             ) }) { "Conflicting cart plan envelopes" }
             envelope.members["data"] as? JsonValue.Obj ?: error("Invalid cart plan envelope")
         } else envelope
         val snapshot = parseCartPlanSnapshot(root)
+        val proof = if (snapshot != null) directCartPlanString(root,"confirmationToken","confirmation_token","token")
+            else firstString(root,"confirmationToken","confirmation_token","token")
+        require("confirmationPayload" !in root.members || (snapshot != null && proof != null))
+        val receipt = proof?.let { CartReceiptWire.join(it,directCartPlanString(root,"confirmationPayload")) }
         val array = if (snapshot != null) {
             directCartPlanField(root, *changeKeys) as? JsonValue.Arr ?: error("Invalid cart plan changes")
         } else firstArray(root, *changeKeys) ?: JsonValue.Arr(emptyList())
@@ -1108,8 +1513,7 @@ object SwiggyMcpClient {
         return CartPlan(
             changes = changes,
             existingItemCount = snapshot?.existingItems?.size ?: firstArray(root, "existingItems", "existing_items")?.items?.size,
-            confirmationToken = if (snapshot != null) directCartPlanString(root, "confirmationToken", "confirmation_token", "token")
-                else firstString(root, "confirmationToken", "confirmation_token", "token"),
+            confirmationToken = receipt,
             cartMutationEnabled = if (snapshot != null) {
                 optionalDirectCartPlanField(root, "cartMutationEnabled", "cart_mutation_enabled", "mutationEnabled")?.let {
                     (it as? JsonValue.Bool)?.value ?: error("Invalid cart mutation flag")
@@ -1233,6 +1637,8 @@ object SwiggyMcpClient {
         timeoutSeconds: Long? = null,
         postWire: ProfiledPost? = null,
         editHintInstruction: String? = null,
+        learningBasket: String? = null,
+        acceptProof: ((T,String?)->Unit)? = null,
     ) {
         require((postWire != null) == (path == "/swiggy/intent" || path == "/swiggy/recommendations/batch"))
         require(postWire == null || (method == "POST" && body == null && path == postWire.path))
@@ -1257,6 +1663,19 @@ object SwiggyMcpClient {
             .url("$backendBaseUrl$path")
             .header(HEADER_BACKEND_KEY, AppConfig.backendApiKey)
             .header(HEADER_INSTALLATION_TOKEN, installationToken)
+        if (method == "POST" && path in setOf(StandardCartReceipt.PATH,STANDARD_REVISE,"/swiggy/cart/plan")) {
+            requestBuilder.header(CartReceiptWire.HEADER, CartReceiptWire.MODE)
+        }
+        if(method=="POST" && path in setOf(StandardCartReceipt.PATH,STANDARD_REVISE)){
+            requestBuilder.header("X-Beta-Review-Edits","v1")
+            if(learningBasket!=null && BasketEvent.uuid4(learningBasket) && BasketLearning.enabled(context)) {
+                requestBuilder.header("X-Beta-Learning-Basket",learningBasket)
+                requestBuilder.header("X-Beta-Learning-Consent","1")
+            }
+        }
+        if (StandardServerReview.canRequestSuggestions(method, path, BuildConfig.BETA_STANDARD_SERVER_REVIEW)) {
+            requestBuilder.header(StandardServerReview.OPTIONS_HEADER, StandardServerReview.ORDINARY_SUGGESTIONS)
+        }
         if (editHintInstruction != null) {
             require(path == "/swiggy/intent" && postWire is IntentPreparationWire)
             requestBuilder.header("X-Beta-Intent-Edit-Hints", "1")
@@ -1266,6 +1685,8 @@ object SwiggyMcpClient {
             "POST" -> requestBuilder
                 .post((body ?: JSONObject().toString()).toRequestBody(jsonMediaType))
                 .build()
+            "PUT" -> requestBuilder.put(requireNotNull(body).toRequestBody(jsonMediaType)).build()
+            "DELETE" -> requestBuilder.delete().build()
             else -> requestBuilder.build()
         }
 
@@ -1284,7 +1705,10 @@ object SwiggyMcpClient {
             override fun onResponse(call: Call, response: Response) {
                 // Consume/read failures must also reach the owner, especially after an apply.
                 // Keep the owner's callback outside parser catches to prevent double delivery.
-                callback(readSwiggyHttpResponse(path, response, editHintInstruction, parser))
+                val proof=if(acceptProof!=null) response.headers.values("X-Beta-Review-Proof").singleOrNull() else null
+                val result=readSwiggyHttpResponse(path, response, editHintInstruction, parser)
+                if(result is SwiggyMcpResult.Success)acceptProof?.invoke(result.value,proof)
+                callback(result)
             }
         })
     }
@@ -1302,7 +1726,12 @@ object SwiggyMcpClient {
         parser: (String) -> T,
     ): SwiggyMcpResult<T> = response.use {
         val body = try {
-            it.body?.string().orEmpty()
+            if (path in setOf(ShopperPreviewSession.PATH,StandardServerReview.PATH,StandardCartReceipt.PATH,STANDARD_REVISE,"/swiggy/basket/learning")) {
+                // Bound bytes before decoding, including unsuccessful and chunked replies.
+                val source = it.body?.source() ?: throw IOException("Missing review")
+                if (source.request(StandardServerReview.MAX_BYTES + 1L)) throw IOException("Oversized review")
+                source.readUtf8()
+            } else it.body?.string().orEmpty()
         } catch (_: IOException) {
             return SwiggyMcpResult.Failure(userMessage = swiggyNetworkFailureMessage(path))
         }
@@ -1327,7 +1756,10 @@ object SwiggyMcpClient {
         } catch (hold: GroceryLocalEditHold) {
             return SwiggyMcpResult.Failure(userMessage = "Beta needs help with your wording.",
                 intentNeedsReview = path == "/swiggy/intent",
-                intentEditRanges = if (path == "/swiggy/intent" && editHintInstruction != null) hold.ranges else emptyList())
+                // Only a validated local parser can throw this typed offset-only hold.
+                // Remote 422 hints remain separately negotiated above.
+                intentEditRanges = if (path == "/swiggy/intent") hold.ranges else emptyList(),
+                intentReadBackRanges = if (path == "/swiggy/intent") hold.readBackRanges else emptyList())
         } catch (_: Exception) {
             return SwiggyMcpResult.Failure(intentNeedsReview = path == "/swiggy/intent", userMessage = if (path.startsWith("/swiggy/checkout/")) {
                 "Beta could not read the order result. Check the existing attempt; do not place or pay again."
@@ -1368,7 +1800,8 @@ object SwiggyMcpClient {
     // Recommendation batches can contain paid assessment work. A transport
     // retry cannot know whether the first request already consumed its quota.
     internal fun permitsConnectionRetry(path: String): Boolean =
-        !isCartMutationPath(path) && path !in setOf("/swiggy/intent", "/swiggy/recommendations/batch")
+        !isCartMutationPath(path) && path !in setOf("/swiggy/intent", "/swiggy/recommendations/batch",
+            "/swiggy/basket/review", ShopperPreviewSession.PATH, StandardServerReview.PATH, StandardCartReceipt.PATH, STANDARD_REVISE, "/swiggy/basket/learning")
 
     internal fun swiggyHttpErrorReason(body: String): String? {
         val root = parseRoot(body)
@@ -1393,6 +1826,7 @@ object SwiggyMcpClient {
     }
 
     internal fun swiggyRetryable(path: String, code: Int): Boolean {
+        if (path == ShopperPreviewSession.PATH) return false
         return when {
             code == 429 -> !isCartMutationPath(path)
             code in 500..599 -> !isCartMutationPath(path)
@@ -1402,6 +1836,8 @@ object SwiggyMcpClient {
 
     internal fun swiggyUserMessageForHttpCode(path: String, code: Int, body: String): String {
         val reason = swiggyHttpErrorReason(body)
+        if (path == ShopperPreviewSession.PATH && code == 503 && reason == "intent_provider_unavailable")
+            return "Matching is temporarily unavailable. Your list is saved. Nothing was added."
         if (path.startsWith("/swiggy/checkout/")) {
             if (path == "/swiggy/checkout/review") return when (reason) {
                 "checkout_disabled" -> "Checkout in Beta is not enabled yet. No order was sent."
@@ -1633,7 +2069,9 @@ object SwiggyMcpClient {
             method = "POST",
             path = "/swiggy/intent",
             postWire = intentPreparationWire(instruction, provider, contract),
-            editHintInstruction = instruction.takeIf { contract == GroceryIntentContract.V1 },
+            editHintInstruction = instruction.takeIf {
+                contract == GroceryIntentContract.V1 || contract == GroceryIntentContract.INTERPRETED
+            },
             callback = callback,
             parser = { body ->
                 when (contract) {
@@ -1646,7 +2084,7 @@ object SwiggyMcpClient {
                     }
                     GroceryIntentContract.CONTEXT -> error("The context contract requires fetchIntentContextPreparation")
                     GroceryIntentContract.INTERPRETED -> GroceryIntentInterpretedResponse.parse(body, instruction)
-                        .prepareForReview()
+                        .prepareOrRequestEdit()
                 }
             },
             timeoutSeconds = 15,
@@ -1750,10 +2188,15 @@ object SwiggyMcpClient {
         return parts.joinToString(", ")
     }
 
+    private val sellerFactIdentifier = Regex("[A-Za-z0-9_-]{1,128}")
+
     private fun parseRecommendationCandidate(
         value: JsonValue.Obj,
         index: Int,
         requiredSellerAssessment: SellerPropertyRequirement? = null,
+        requiredQuantity: SwiggyQuantityRequirement? = null,
+        sellerFactsAllowed: Boolean = false,
+        checkoutDisabledProjection: Boolean = false,
     ): RecommendationCandidate {
         val label = normalizeLabel(
             firstString(
@@ -1777,6 +2220,16 @@ object SwiggyMcpClient {
             (value.members["spinId"] as? JsonValue.Str)?.value,
             (value.members["skuId"] as? JsonValue.Str)?.value, value.duplicateKeys)
         val limit = parseCataloguePurchaseLimit(value)
+        val brand = parseCatalogueBrandEvidence(value)
+        val money = SwiggyShelfUnitPrice.read(value)
+        val sellerFact = (value.members["catalogueSellerFact"] as? JsonValue.Str)?.value?.takeIf {
+            sellerFactsAllowed && money != null && isSwiggySellerFactToken(it) &&
+                listOf("spin_id", "sku_id", "id", "candidateId", "candidate_id", "value", "slug").none { alias ->
+                    alias in value.members
+                }
+        }
+        val listingIdentity = readCatalogueListingIdentity(value, sellerFact, money,
+            sellerFactsAllowed && checkoutDisabledProjection)
         val candidate = RecommendationCandidate(
             spinId = firstString(value, "spinId", "spin_id", "id", "candidateId", "candidate_id", "value", "slug")
                 ?: label.ifBlank { index.toString() },
@@ -1785,15 +2238,23 @@ object SwiggyMcpClient {
             variant = firstString(value, "variant", "pack", "packSize", "pack_size", "size", "quantityLabel"),
             subtitle = firstString(value, "subtitle", "description", "details"),
             suggested = isTruthy(value, "suggested", "isSuggested", "is_suggested", "recommended"),
-            catalogueBrand = parseCatalogueBrandEvidence(value),
+            catalogueBrand = brand,
+            catalogueBrandUncertain = "catalogueBrand" in value.members && brand == null,
             catalogueQuantity = catalogueQuantity,
             catalogueQuantityInvalid = "catalogueQuantity" in value.members && catalogueQuantity == null,
             catalogueIngredients = catalogueIngredients,
             catalogueIngredientsInvalid = "catalogueIngredients" in value.members && catalogueIngredients == null,
             cataloguePurchaseLimit = limit,
             cataloguePurchaseLimitInvalid = "cataloguePurchaseLimit" in value.members && limit == null,
+            catalogueUnitPrice = money,
+            catalogueSellerFact = sellerFact,
+            catalogueListingIdentity = listingIdentity.identity,
+            catalogueListingIdentityInvalid = listingIdentity.invalid,
+            saleDeclaration = SwiggySaleDeclaration.read(value, money),
+            explicitUnitRate = money?.takeIf { (value.members["catalogueUnitPrice"] as? JsonValue.Obj)
+                ?.members?.get("source") == JsonValue.Str("search_variation_explicit_unit_rate") },
         )
-        if (requiredSellerAssessment == null) return candidate
+        if (requiredSellerAssessment == null && requiredQuantity == null) return candidate
         require(value.duplicateKeys.isEmpty())
         require(value.members.keys.containsAll(setOf("spinId", "skuId", "label")))
         require(value.members.keys.none { it in setOf(
@@ -1802,13 +2263,71 @@ object SwiggyMcpClient {
             "sku_id", "pack", "packSize", "pack_size", "size", "quantityLabel",
             "description", "details",
         ) })
-        return candidate.copy(sellerAssessment = SwiggySellerAssessment.parse(
+        return candidate.copy(sellerAssessment = requiredSellerAssessment?.let { SwiggySellerAssessment.parse(
             raw = value.members["sellerAssessment"],
             rawCandidate = value,
             expected = requiredSellerAssessment,
             normalizedCandidate = candidate,
-        ))
+        ) }, quantityAssessment = requiredQuantity?.let { SwiggyQuantityAssessment.parse(
+            value.members["quantityAssessment"], value, it, candidate) }).also { checked ->
+            if (checked.sellerAssessment != null && checked.quantityAssessment != null)
+                require(checked.sellerAssessment.snapshotFingerprint == checked.quantityAssessment.snapshotFingerprint)
+        }
     }
+
+    private val listingIdentityKeys = setOf(
+        "version", "source", "spinId", "skuId", "sellerFact", "productTitle", "editionTitle",
+    )
+    private val listingIdentityCandidateKeys = setOf(
+        "catalogueListingIdentity", "spinId", "skuId", "catalogueSellerFact", "catalogueUnitPrice",
+    )
+
+    /** Direct object only. A flattened label is not an original parent title. */
+    internal fun readCatalogueListingIdentity(
+        offer: JsonValue.Obj,
+        sellerFact: String?,
+        price: SwiggyShelfUnitPrice?,
+        allowed: Boolean,
+    ): CatalogueListingIdentityRead {
+        if (!allowed || "catalogueListingIdentity" !in offer.members) return CatalogueListingIdentityRead(null, false)
+        val raw = offer.members["catalogueListingIdentity"]
+        if (raw == JsonValue.Null) return CatalogueListingIdentityRead(null, false)
+        fun reject() = CatalogueListingIdentityRead(null, true)
+        val body = raw as? JsonValue.Obj ?: return reject()
+        if (sellerFact == null || !isSwiggySellerFactToken(sellerFact) || price == null ||
+            offer.duplicateKeys.any { it in listingIdentityCandidateKeys } || body.duplicateKeys.isNotEmpty() ||
+            body.members.keys != listingIdentityKeys ||
+            (body.members["version"] as? JsonValue.Num)?.raw != "1" ||
+            (body.members["source"] as? JsonValue.Str)?.value != "search_parent_display_v1") return reject()
+        fun text(key: String) = (body.members[key] as? JsonValue.Str)?.value
+        val spin = text("spinId") ?: return reject()
+        val sku = text("skuId") ?: return reject()
+        val fact = text("sellerFact") ?: return reject()
+        val product = text("productTitle") ?: return reject()
+        val edition = text("editionTitle") ?: return reject()
+        val suppliedSpin = (offer.members["spinId"] as? JsonValue.Str)?.value ?: return reject()
+        val suppliedSku = (offer.members["skuId"] as? JsonValue.Str)?.value ?: return reject()
+        if (spin != suppliedSpin || sku != suppliedSku || spin != price.spinId || sku != price.skuId || fact != sellerFact ||
+            listOf("spin_id", "sku_id", "id", "candidateId", "candidate_id", "value", "slug").any { it in offer.members } ||
+            !privateParentText(product) || !privateParentText(edition)) return reject()
+        return CatalogueListingIdentityRead(CatalogueListingIdentity(spin, sku, fact, product, edition), false)
+    }
+
+    private fun privateParentText(value: String): Boolean {
+        if (value.isBlank() || value != value.trim() || '·' in value) return false
+        val count = value.codePointCount(0, value.length)
+        if (count !in 1..160) return false
+        return value.codePoints().noneMatch { cp ->
+            val type = Character.getType(cp)
+            Character.isISOControl(cp) || type in privateParentHidden || Character.isWhitespace(cp) && cp != ' '.code
+        }
+    }
+
+    private val privateParentHidden = setOf(
+        Character.FORMAT.toInt(), Character.SURROGATE.toInt(), Character.LINE_SEPARATOR.toInt(),
+        Character.PARAGRAPH_SEPARATOR.toInt(), Character.PRIVATE_USE.toInt(), Character.UNASSIGNED.toInt(),
+        Character.CONTROL.toInt(),
+    )
 
     private fun parseCataloguePurchaseLimit(candidate: JsonValue.Obj): CataloguePurchaseLimit? {
         val obj = candidate.members["cataloguePurchaseLimit"] as? JsonValue.Obj ?: return null
@@ -1823,6 +2342,7 @@ object SwiggyMcpClient {
 
     private fun parseCatalogueBrandEvidence(candidate: JsonValue.Obj): CatalogueBrandEvidence? {
         val evidence = candidate.members["catalogueBrand"] as? JsonValue.Obj ?: return null
+        if (candidate.duplicateKeys.any { it in setOf("catalogueBrand", "spinId", "skuId") } || evidence.duplicateKeys.isNotEmpty()) return null
         val fields = evidence.members
         if (fields.keys != setOf("name", "spinId", "skuId", "source")) return null
         val name = (fields["name"] as? JsonValue.Str)?.value ?: return null

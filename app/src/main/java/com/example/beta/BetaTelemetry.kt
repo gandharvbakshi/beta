@@ -60,6 +60,12 @@ class BetaTelemetry(
         return true
     }
 
+    internal fun logReviewEdit(kind: ReviewEditKind, didChange: Boolean) {
+        confirmedEditKind(kind, didChange)?.let {
+            logEvent("review_edit_committed", mapOf("edit_kind" to it.wire))
+        }
+    }
+
     fun logOrderRequestSubmitted(source: String, instruction: String) {
         logEvent(
             "order_request_submitted",
@@ -303,6 +309,7 @@ internal object TelemetryPolicy {
         "address_selected",
         "product_discovery_completed",
         "cart_review_viewed",
+        "review_edit_committed",
         "cart_apply_started",
         "cart_update_verified",
         "cart_update_failed",
@@ -334,6 +341,7 @@ internal object TelemetryPolicy {
         "activation_timestamp_known",
         "consent_delayed",
         "selection_reason",
+        "edit_kind",
     )
     private val forbiddenText = listOf(
         Regex("[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}"),
@@ -350,7 +358,8 @@ internal object TelemetryPolicy {
             "oauth_callback",
             "provider_unverified",
         ),
-        "category" to setOf("verified_cart", "retention_1", "retention_5"),
+        "category" to FeedbackMoment.entries.map { it.wire }.toSet() + "manual",
+        "edit_kind" to ReviewEditKind.entries.map { it.wire }.toSet(),
         "outcome" to setOf("granted", "denied", "success", "failed"),
         "permission" to setOf("microphone", "location"),
         "consent_kind" to setOf("analytics"),
@@ -376,6 +385,11 @@ internal object TelemetryPolicy {
         }
         val output = linkedMapOf<String, Any>()
         params.forEach { (key, value) ->
+            if (name == "review_edit_committed" && key != "edit_kind" ||
+                key == "edit_kind" && name != "review_edit_committed") {
+                problems += key
+                return@forEach
+            }
             if (key !in allowedKeys || value == null) {
                 if (key !in allowedKeys) problems += key
                 return@forEach

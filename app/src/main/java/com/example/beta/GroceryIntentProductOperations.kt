@@ -178,7 +178,9 @@ internal fun groceryIntentParserClauseScopeProven(
             intentV2HasCorrectionCue(clause) || groceryIntentHasNominalClausePredicate(clause) ||
                 groceryIntentWholeProperty(clause) != null || propertyHasUnprovedNegation(clause) ||
                 groceryIntentUncertainScope.containsMatchIn(clause) ||
-                groceryIntentPurchaseScopeContextRanges(clause).isNotEmpty() ||
+                groceryIntentPurchaseScopeContextRanges(clause).let { markers ->
+                    markers.isNotEmpty() && markers != listOf(standardRetailSlots(clause)?.perOuterMarker)
+                } ||
                 (groceryIntentContainsNumericAtom(clause) && identity.isEmpty()) ||
                 (identity.isNotEmpty() && identity.all(::sourceNominalHasRelation))
         } || !clauses.containsAll(representedClauses)) return false
@@ -188,8 +190,17 @@ internal fun groceryIntentParserClauseScopeProven(
     // Input coverage is not output conservation. Only emitted rows own their
     // clauses; discarded amounts must not disappear behind successful parsing.
     val represented = quotes.filter { it.text in representedClauses }
-    return groceryIntentOwnedContextComplete(instruction, represented, represented)
+    if (represented.size == quotes.size && standardAffirmativeRetailList(instruction, represented.map { it.text }) != null) return true
+    // Connectors are structure only between two represented clauses. In particular,
+    // Hindi "aur" can also mean "more"; never make it a globally disposable word.
+    val links = represented.zipWithNext().mapNotNull { (left, right) ->
+        val gap = instruction.substring(left.endUtf16, right.startUtf16)
+        if (sourceListLink.matches(gap)) quoteAt(instruction, left.endUtf16, right.startUtf16) else null
+    }
+    return groceryIntentOwnedContextComplete(instruction, represented + links, represented)
 }
+
+private val sourceListLink = Regex("[ \\t]+(?:and|aur)[ \\t]+", RegexOption.IGNORE_CASE)
 
 /** Fail closed before legacy parsing, which cannot preserve a replacement receipt. */
 internal fun hasExplicitGroceryIntentProductOperationCue(instruction: String): Boolean =

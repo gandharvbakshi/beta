@@ -3,6 +3,19 @@ package com.example.beta
 import com.example.beta.automation.ProductLexicon
 import java.util.Locale
 
+/** A view for Standard's two consumers. Only a complete, already enforceable restriction
+ * owns its operand; the remaining source span may then be a speech act. Never edit the row. */
+internal fun standardIngredientStatement(source: String): String {
+    val edge = terminalGroceryDiscourse(source) ?: return source
+    val statement = source.substring(0, edge.first)
+    val relation = ingredientPredicateClause(statement) ?: return source
+    val tail = statement.substring(relation.selector.length).trimStart()
+    if (!tail.startsWith("without ", ignoreCase = true) || tail.any(Char::isUpperCase) ||
+        source.substring(edge).any(Char::isUpperCase) || relation.issueCode != null ||
+        relation.predicates.isEmpty() || relation.predicates.any { literalSellerExclusion(it.literalExclusion()) != it }) return source
+    return statement
+}
+
 /** Complete literal relation only; target membership and retained fields need separate proof. */
 internal data class IngredientPredicateClause(
     val selector: String,

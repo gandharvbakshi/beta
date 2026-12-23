@@ -2,6 +2,9 @@ package com.example.beta
 
 import java.text.Normalizer
 import java.util.Locale
+import java.math.BigDecimal
+import com.example.beta.automation.ParsedItem
+import com.example.beta.automation.Quantity
 
 // A small vocabulary of complete produce categories, not a SKU, variety, form or stock
 // dictionary. These pairs appear in the parallel APEDA Fresh Fruits & Vegetables pages:
@@ -36,6 +39,41 @@ internal class MeasuredProduceTerm(val sourceNoun: String, val category: String)
         nounKey(name).let { it == nounKey(sourceNoun) || measuredProduceExactName(it) == category }
 }
 
+/** The complete local noun (no translation) must independently name the very same offer.
+ * This classifies the merchandise only. The caller must already have a sale weight for its SKU. */
+internal fun ParsedItem.sourceNamesSameMeasuredProduce(title: String): Boolean {
+    if (nounKey(title) !in measuredProduceCategories || nounKey(query) != nounKey(title)) return false
+    return originalMeasuredProduceTerm()?.let { nounKey(it.sourceNoun) == nounKey(title) } == true
+}
+
+internal fun ParsedItem.boundMeasuredProduceCategory(): String? = measuredProduceSubject?.takeIf {
+    it == query && it == strictMatchPhrase && it == originalMeasuredProduceTerm()?.category
+}
+
+private fun ParsedItem.originalMeasuredProduceTerm(): MeasuredProduceTerm? {
+    val grams = (quantity as? Quantity.Weight)?.grams?.takeIf { it > 0 }?.toBigDecimal() ?: return null
+    // Standard physical rows need not cache a numeric receipt. Bind the ORIGINAL measure
+    // afresh; a change of amount, unit, script, role or noun cannot manufacture a match.
+    return listOfNotNull(directMeasuredProduceTerm(rawText, grams, "g"),
+        directMeasuredProduceTerm(rawText, grams.movePointLeft(3), "kg")).singleOrNull()
+}
+
+private fun directMeasuredProduceTerm(source: String, value: BigDecimal, unitName: String): MeasuredProduceTerm? {
+    val amount = sourceLocalAmount(source, value, unitName) ?: return null
+    val unit = GroceryIntentPhysicalUnitMatcher.after(source, amount.endUtf16, unitName) ?: return null
+    // Do not consume signs, controls, another clause or unrelated words.
+    if (source.substring(amount.endUtf16, unit.start).any { it != ' ' && it != '\t' }) return null
+    val before = source.substring(0, amount.startUtf16)
+    val after = source.substring(unit.end)
+    val noun = when {
+        before.isEmpty() && after.firstOrNull() in listOf(' ', '\t') -> after
+        after.isEmpty() && before.lastOrNull() in listOf(' ', '\t') -> before
+        else -> return null
+    }
+    val category = measuredProduceCategories[nounKey(noun)] ?: return null
+    return MeasuredProduceTerm(noun.trim(' ', '\t'), category)
+}
+
 internal fun compileMeasuredProduceList(instruction: String, items: List<GroceryIntentItem>): List<MeasuredProduceTerm>? {
     if (items.size !in 1..50 || instruction.length !in 1..6000 ||
         instruction.any { Character.getType(it) == Character.FORMAT.toInt() || it.isISOControl() && it != '\t' } ||
@@ -56,22 +94,8 @@ internal fun compileMeasuredProduceList(instruction: String, items: List<Grocery
         }
         if (item.quantityUnit != "g" && item.quantityUnit != "kg") return null
         val value = item.quantity?.takeIf { it.signum() > 0 } ?: return null
-        val amount = sourceLocalAmount(source, value, item.quantityUnit) ?: return null
-        val unit = GroceryIntentPhysicalUnitMatcher.after(source, amount.endUtf16, item.quantityUnit) ?: return null
-        // The shared unit matcher accepts more separators for ordinary quantities. This
-        // affirmative receipt must not silently consume signs, controls or line boundaries.
-        if (source.substring(amount.endUtf16, unit.start).any { it != ' ' && it != '\t' }) return null
-        val before = source.substring(0, amount.startUtf16)
-        val after = source.substring(unit.end)
-        val noun = when {
-            before.isEmpty() && after.firstOrNull() in listOf(' ', '\t') -> after
-            after.isEmpty() && before.lastOrNull() in listOf(' ', '\t') -> before
-            else -> return null
-        }
-        val literal = nounKey(noun)
-        val category = measuredProduceCategories[literal] ?: return null
-        val term = MeasuredProduceTerm(noun.trim(' ', '\t'), category)
-        if (!term.namesSameCommodity(item.name) || terms.any { it.category == category }) return null
+        val term = directMeasuredProduceTerm(source, value, item.quantityUnit) ?: return null
+        if (!term.namesSameCommodity(item.name) || terms.any { it.category == term.category }) return null
         terms += term
         end = span.endUtf16
     }

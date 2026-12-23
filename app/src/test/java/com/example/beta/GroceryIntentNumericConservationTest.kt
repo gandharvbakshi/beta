@@ -266,10 +266,14 @@ class GroceryIntentNumericConservationTest {
         assertEquals("2 lemons", proof.primaryText)
         assertEquals(Quantity.Count(2), enriched.quantity)
 
-        val candidate = RecommendationCandidate("synthetic-fresh-lemons", "Fresh Lemons 500 g")
+        val weighed = formSeller("weighed", "Fresh Lemons", "500 g")
+        val weighedCheck = assessSwiggyIntentQuantity(enriched, Recommendations(listOf(weighed)))
+        assertFalse(resolveSwiggyCartQuantity(weighedCheck, weighed) is SwiggyCartQuantityResolution.Exact)
+        val candidate = formSeller("one-lemon", "Fresh Lemons", "1 piece")
         val checked = assessSwiggyIntentQuantity(enriched, Recommendations(listOf(candidate)))
         assertNull(checked.intentQuantityCatalogueCheck?.issue)
-        assertTrue(resolveSwiggyCartQuantity(checked, candidate) !is SwiggyCartQuantityResolution.Held)
+        assertTrue(swiggyCountResolutionDiagnostic(checked, candidate),
+            resolveSwiggyCartQuantity(checked, candidate) !is SwiggyCartQuantityResolution.Held)
 
         val changedAmount = checked.copy(quantity = Quantity.Count(3))
         assertTrue(resolveSwiggyCartQuantity(changedAmount, candidate) is SwiggyCartQuantityResolution.Held)
@@ -305,13 +309,24 @@ class GroceryIntentNumericConservationTest {
         assertEquals("500 g atta", proof.primaryText)
         assertEquals(Quantity.Weight(500), enriched.quantity)
 
-        val candidate = RecommendationCandidate("synthetic-whole-wheat", "Whole Wheat Atta 500 g")
+        val spin = "synthetic-whole-wheat"
+        val sku = "whole-wheat-500"
+        val candidate = RecommendationCandidate(spin, "Whole Wheat Atta · 500 g", skuId = sku, variant = "500 g",
+            merchandiseEvidenceRequested = true,
+            catalogueQuantity = CatalogueQuantityEvidence(1, "search_variation", spin, sku,
+                CatalogueQuantityFields(variantName = "500 g", quantityDescription = "Net weight: 500 g")),
+            catalogueIngredients = sellerTitleFixture(spin, sku, "Whole Wheat Atta", "500 g", detail = "Net weight: 500 g"))
         val checked = assessSwiggyIntentQuantity(enriched, Recommendations(listOf(candidate)))
         assertNull(checked.intentQuantityCatalogueCheck?.issue)
-        assertTrue(resolveSwiggyCartQuantity(checked, candidate) !is SwiggyCartQuantityResolution.Held)
+        assertTrue(swiggyCountResolutionDiagnostic(checked,candidate),
+            resolveSwiggyCartQuantity(checked, candidate) !is SwiggyCartQuantityResolution.Held)
 
         val changedAmount = checked.copy(quantity = Quantity.Weight(750))
         assertTrue(resolveSwiggyCartQuantity(changedAmount, candidate) is SwiggyCartQuantityResolution.Held)
+        for (unproven in listOf(candidate.copy(catalogueQuantity = null), candidate.copy(skuId = "another-sku"))) {
+            val reassessed = assessSwiggyIntentQuantity(enriched, Recommendations(listOf(unproven)))
+            assertTrue(resolveSwiggyCartQuantity(reassessed, unproven) is SwiggyCartQuantityResolution.Held)
+        }
     }
 
     @Test

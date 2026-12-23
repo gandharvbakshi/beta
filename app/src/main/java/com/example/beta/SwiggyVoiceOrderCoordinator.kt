@@ -3,6 +3,14 @@ package com.example.beta
 import android.app.Activity
 import android.os.SystemClock
 import android.util.Log
+import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import com.example.beta.SwiggyMcpClient.RecommendationCandidate
 import com.example.beta.SwiggyMcpClient.Recommendations
 import com.example.beta.SwiggyMcpClient.RequestedItem
@@ -24,14 +32,29 @@ private const val WHOLE_EDIT_PROMPT = "Your whole message is in the box. Move to
 internal fun prepareSwiggyMcpItems(
     instruction: String,
     lookup: (String) -> Preference?,
-): List<ParsedItem> {
+): List<ParsedItem> = prepareOwnedStandardList(instruction, lookup).orEmpty()
+
+/** Null is a basket-level hold, never an item the shopper can skip. Standard has no
+ * ownership receipt for a separate property clause (e.g. "the milk must be low fat"). */
+private fun prepareOwnedStandardList(
+    instruction: String,
+    lookup: (String) -> Preference?,
+): List<ParsedItem>? {
     if (hasExplicitGroceryIntentProductOperationCue(instruction)) return emptyList()
     val sanitized = CommerceProviderRouter.sanitizeOrderInstruction(instruction)
-    return InstructionParser.applyPreferences(
-        InstructionParser.parse(sanitized),
-        lookup = lookup,
-    )
+    val parsed = InstructionParser.parseShoppingList(sanitized)
+    val rows = if (hasTerminalGratitudeRow(instruction, parsed.map { it.rawText })) parsed.dropLast(1) else parsed
+    if (rows.size > 1 && possibleGreetingWasEmitted(instruction, rows.first().rawText)) return null
+    if (standardListHasUnownedRequirement(rows, instruction)) return null
+    return InstructionParser.applyPreferences(rows, lookup = lookup)
 }
+
+/** A private priced review needs the edition and price for every nonempty batch,
+ * even if a neighbouring row is edited or falls in a different batch. */
+@JvmOverloads
+internal fun standardMerchandiseEvidenceNeeded(items: List<ParsedItem>, privatePricedReview: Boolean = false): Boolean =
+    (privatePricedReview && items.isNotEmpty()) || items.any { it.quantity is Quantity.Weight || it.quantity is Quantity.Volume || it.avoidPhrases.isNotEmpty() ||
+        it.validNamedRetailReceipt() != null || it.bareRetailNameAlternative() != null || it.bareProduceSubject() != null }
 
 internal fun swiggyMcpItemValidationMessage(
     instruction: String,
@@ -305,6 +328,18 @@ internal fun swiggyRecommendationQuery(item: ParsedItem): String {
     }
 }
 
+/** Discovery searches the actual product noun, not the seller's outer-unit
+ * field. The original ParsedItem, including its strict pack contract, remains
+ * unchanged for candidate assessment and final review. */
+internal fun swiggyCatalogueLookup(item: ParsedItem): Pair<String, String?> {
+    if (item.bareRetailNameAlternative() != null) return item.query to item.strictMatchPhrase
+    if (!item.hasAuditedIntent()) item.validNamedRetailReceipt()?.let { receipt ->
+        val search = receipt.literalQuery(includeOuter = false)
+        return search to search
+    }
+    return swiggyRecommendationQuery(item) to item.strictMatchPhrase
+}
+
 private const val candidatePieceUnits = "(?:pieces?|pcs?|eggs?)"
 private val candidatePieceUnitRegex = Regex("\\b$candidatePieceUnits\\b", RegexOption.IGNORE_CASE)
 private val candidatePieceCountRegex = Regex(
@@ -515,8 +550,11 @@ private fun resolveSwiggyCartQuantityRules(
         if (!isSwiggyCandidateAllowed(item, candidate)) return held("packet_offer_identity_not_proven")
         // Preserve the existing physical-size proposal/acknowledgement contract;
         // typed contents add support for piece-count offers, not a new exact path.
-        val contents = swiggyRetailProposalPackSize(candidate)?.let(SwiggyRetailOfferContents::DisplayOnly)
+        val contents = swiggyRetailProposalPackSize(item, candidate)?.let(SwiggyRetailOfferContents::DisplayOnly)
             ?: swiggyProvenRetailOfferContents(candidate, item.rawText.substring(syntax.identity))
+            ?: candidate.saleDeclaration?.takeIf { it.matches(candidate) && it.printed == "1 " + syntax.packaging &&
+                (" " + it.title).endsWith(" " + item.rawText.substring(syntax.identity), ignoreCase = true) }
+                ?.let { SwiggyRetailOfferContents.DisplayOnly(it.printed) }
             ?: return held("packet_offer_contents_not_proven")
         return SwiggyCartQuantityResolution.RetailProposal(syntax.count.value.intValueExact(), contents)
     }
@@ -530,18 +568,9 @@ private fun resolveSwiggyCartQuantityRules(
         // Retrieval may be loose; one-SKU finalization may not discard a
         // remaining variant measure just because no strict marker was set.
         // Typed physical totals use the separate conversion path below.
-        if (!isSwiggyCandidateAllowed(item, candidate) ||
-            !swiggyStrictPackMatches(item.query, swiggyCandidateLabel(candidate), candidate))
+        if (!isSwiggyCandidateAllowed(item, candidate))
             return held("default_identity_not_proven")
-        // A default cart count means one SKU, not an unspecified physical size.
-        // Display text can rule a size out, but only this SKU's own quantity
-        // evidence can establish the requested weight/volume. Do not infer a
-        // divisible purchase total, or apply this to a nutrient claim.
-        val sizes = (groceryPackMeasures(item.query) + groceryPackMeasures(item.strictMatchPhrase.orEmpty()))
-            .filter { it.dimension == GroceryPackDimension.WEIGHT || it.dimension == GroceryPackDimension.VOLUME }
-        if (sizes.isNotEmpty() && (sizes.size != 1 || swiggyCatalogueSourcePhysicalMeasure(candidate, defaultVariant = true) != sizes.single()))
-            return held("default_physical_size_not_proven")
-        return if (swiggySingleSkuDefaultAllowed(candidate)) exact(1) else held("default_bundle_not_proven")
+        return swiggyDefaultSaleUnitIssue(item,candidate)?.let(::held) ?: exact(1)
     }
     item.validContainerContentsProof()?.takeIf { it.container in setOf("pack", "packet") }?.let { source ->
         val literal = item.containerContentsLiteralIdentity()
@@ -564,7 +593,21 @@ private fun resolveSwiggyCartQuantityRules(
     }
     swiggyCatalogueRetailCartQuantity(item, candidate)?.let { return exact(it) }
     if (item.quantity is Quantity.Weight || item.quantity is Quantity.Volume) {
-        return exact(swiggyMeasuredPackQuantity(item, candidate))
+        val units = swiggyMeasuredPackQuantity(item, candidate) ?: return held("quantity_not_proven")
+        val total = when (val amount = item.quantity) {
+            is Quantity.Weight -> GroceryPackMeasure.of(amount.grams.toBigDecimal(), "g")
+            is Quantity.Volume -> GroceryPackMeasure.of(amount.ml.toBigDecimal(), "ml")
+            else -> return held("quantity_not_proven")
+        }
+        // The divisor above already required one exact integral physical size. Its
+        // role still has to be sale contents, not capacity, strength or prepared yield.
+        val size = GroceryPackMeasure.of(total.baseValue.divide(units.toBigDecimal()),
+            if (total.dimension == GroceryPackDimension.WEIGHT) "g" else "ml")
+        if (!candidate.standardPhysicalContentsProven(item,size,units)) return held("physical_contents_unproven")
+        return exact(units)
+    }
+    item.validNamedRetailReceipt()?.let { receipt ->
+        if (candidate.isPricedSingleOuter(receipt) && isSwiggyCandidateAllowed(item, candidate)) return exact(1)
     }
     if (swiggyRetailMultipackCount(candidate, true) == 0) return held("bundle_not_proven")
     val requested = item.quantity as? Quantity.Count ?: return held("quantity_not_proven")
@@ -587,7 +630,7 @@ private fun resolveSwiggyCartQuantityRules(
     // Explicit retail-pack requests are handled separately from individual food.
     if (!swiggyPreparedPieceOfferMatches(item, candidate)) return held("prepared_piece_not_proven")
     if (item.logicalPieceCount) return exact(swiggyLogicalPieceCartQuantity(item, candidate))
-    val offer = swiggyOrdinaryRetailOfferContents(candidate)
+    val offer = swiggyOrdinaryRetailOfferContents(item, candidate)
     return if (requested.n in 1..20 && offer != null && isSwiggyCandidateAllowed(item, candidate))
         SwiggyCartQuantityResolution.RetailProposal(requested.n, offer)
     else held("retail_offer_not_proven")
@@ -605,6 +648,27 @@ internal fun swiggySingleSkuDefaultAllowed(candidate: RecommendationCandidate): 
     return swiggyRetailMultipackCount(candidate, false).let { it == null || it == 1 }
 }
 
+/** Deny-only pack checks. These do not prove product identity or authorize a cart unit. */
+internal fun swiggyDefaultSaleUnitIssue(item: ParsedItem, c: RecommendationCandidate): String? {
+    if (item.quantity != Quantity.Default || !swiggyStrictPackMatches(item.query,swiggyCandidateLabel(c),c))
+        return "default_identity_not_proven"
+    val sizes = (groceryPackMeasures(item.query) + groceryPackMeasures(item.strictMatchPhrase.orEmpty()))
+        .filter { it.dimension == GroceryPackDimension.WEIGHT || it.dimension == GroceryPackDimension.VOLUME }
+    if (sizes.isNotEmpty() && (sizes.size != 1 || swiggyCatalogueSourcePhysicalMeasure(c, defaultVariant = true) != sizes.single()))
+        return "default_physical_size_not_proven"
+    if (swiggySingleSkuDefaultAllowed(c)) return null
+    val declared = c.saleDeclaration ?: return "default_bundle_not_proven"
+    // Only an unmodified, ordinary product noun; never reuse this as an audited or explicit count.
+    val literal = item.rawText.trim().trimEnd('.', '!', '?', '।').trimEnd()
+    val noun = declared.printed.substringAfter(' ')
+    return if (!item.hasAuditedIntent() && item.cartQuantityMode == IntentCartQuantityMode.TARGET &&
+        !item.retailPackCount && !item.logicalPieceCount && item.quantitySignal == null && !item.unprovenIdentityScope &&
+        item.avoidPhrases.isEmpty() && item.sourceLiteralExclusions.isEmpty() && item.ingredientProvenance == null &&
+        item.sellingFormContrast == null && literal.equals(item.query, true) && literal.equals(declared.title, true) &&
+        declared.printed.substringBefore(' ').toIntOrNull() in 2..999 && noun.endsWith("s", true) &&
+        declared.title.substringAfterLast(' ').equals(noun, true) && declared.matches(c)) null else "default_bundle_not_proven"
+}
+
 /** Shared existing prepared-piece veto; never infers a product-specific count. */
 internal fun swiggyPreparedPieceOfferMatches(item: ParsedItem, candidate: RecommendationCandidate): Boolean {
     if ("samosa" !in swiggyIdentityTokens(item.query)) return true
@@ -614,9 +678,10 @@ internal fun swiggyPreparedPieceOfferMatches(item: ParsedItem, candidate: Recomm
             swiggyRetailMultipackCount(candidate, item.requiresIntentQuantityProof) != null)
 }
 
-/** Concrete SKU contents only. This pure fact never establishes how the user
- * meant their count, authorises a divisor, or returns an executable quantity. */
-internal fun swiggyOrdinaryRetailOfferContents(candidate: RecommendationCandidate): SwiggyRetailOfferContents? {
+/** An ordinary pack can still be proposed for review, but not for a different
+ * merchandise noun. Neither the absence of a conflict nor the displayed size proves a count role. */
+internal fun swiggyOrdinaryRetailOfferContents(item: ParsedItem, candidate: RecommendationCandidate): SwiggyRetailOfferContents? {
+    if (swiggyBareCountMerchandiseConflict(item, candidate)) return null
     if (swiggyCatalogueQuantityConflict(candidate) || swiggyRetailMultipackCount(candidate, true) == 0) return null
     // Exactly one proven piece per SKU conserves N for either interpretation
     // of a bare count. This is still an offer, never proof of a source count role.
@@ -630,7 +695,7 @@ internal fun swiggyOrdinaryRetailOfferContents(candidate: RecommendationCandidat
     // No product-name inference: a bare count is not proof of what one SKU
     // contains. Keep a concrete ordinary retail offer for an explicit review,
     // but never let the exact/action conversion below return its quantity.
-    return swiggyRetailProposalPackSize(candidate)?.let(SwiggyRetailOfferContents::DisplayOnly)
+    return swiggyRetailProposalPackSize(item, candidate)?.let(SwiggyRetailOfferContents::DisplayOnly)
 }
 
 /** An offer needs one ordinary, directly stated pack measure. No estimates,
@@ -657,8 +722,14 @@ private fun swiggyHasAffirmativePhysicalMeasures(
     } }
 }
 
-private fun swiggyRetailProposalPackSize(candidate: RecommendationCandidate): String? {
-    val fields = swiggyRawCatalogueFields(candidate)
+/** Only omit the verified independent statement. Keep sizes, titles and conflicting words verbatim. */
+private fun RecommendationCandidate.physicalFieldsFor(item: ParsedItem): List<String> {
+    val fields = swiggyRawCatalogueFields(this)
+    return if (excludedProcessingForm(item) == null) fields else fields.filterNot { it == subtitle }
+}
+
+private fun swiggyRetailProposalPackSize(item: ParsedItem, candidate: RecommendationCandidate): String? {
+    val fields = candidate.physicalFieldsFor(item)
     val evidence = fields.map(::nutritionMeasureEvidence)
     if (evidence.any { it.unsupported } || nutritionClaimsConflict(evidence.flatMap { it.claims }.toSet())) return null
     if (!swiggyHasAffirmativePhysicalMeasures(fields, evidence)) return null
@@ -687,15 +758,28 @@ internal fun swiggyRequestedCartQuantity(
 
 /** Exact, divisible measures only. An unknown or mixed multipack is not guessed. */
 internal fun swiggyMeasuredPackQuantity(item: ParsedItem, candidate: RecommendationCandidate): Int? {
-    val fields = swiggyRawCatalogueFields(candidate)
+    val fields = candidate.physicalFieldsFor(item)
     val evidence = fields.map(::nutritionMeasureEvidence)
-    if (!swiggyHasAffirmativePhysicalMeasures(fields, evidence)) return null
+    // A colon is not general pack syntax. Only a bound complete net declaration can
+    // own that punctuation; all the other raw fields still run through every check.
+    val affirmative = evidence.filterIndexed { i, _ ->
+        literalNetMetric(fields[i])?.let(candidate::hasExplicitNetMetric) != true
+    }
+    if (!swiggyHasAffirmativePhysicalMeasures(fields, affirmative)) return null
     if (evidence.any { it.unsupported }) return null
     if (nutritionClaimsConflict(evidence.flatMap { it.claims }.toSet())) return null
     val text = evidence.joinToString(" ") { it.physicalText }
     // Joining independent provider fields may reveal a fragmented nutrition
     // claim. Such a join supplies negative evidence only, never a pack size.
-    val combinedEvidence = nutritionMeasureEvidence(text)
+    // Adjacent byte-identical copies of the SKU's scalar packSize are one
+    // measure for this veto, not separate claims. Preserve every distinct
+    // neighbour, and keep the original text for multipack and divisor checks.
+    val boundSize = candidate.catalogueQuantityFields()?.firstOrNull { it.first == "packSize" }?.second
+        ?.takeIf(groceryPackMeasurePattern::matches)
+    val nutritionText = if (boundSize == null) text else evidence.filterIndexed { i, _ ->
+        i == 0 || fields[i] != boundSize || fields[i - 1] != boundSize
+    }.joinToString(" ") { it.physicalText }
+    val combinedEvidence = nutritionMeasureEvidence(nutritionText)
     if (combinedEvidence.unsupported || combinedEvidence.claims.isNotEmpty()) return null
     // This path converts physical totals only. Incidental inner pieces are
     // neither the divisor nor outer packages, regardless of producer/proof.
@@ -786,12 +870,25 @@ internal fun swiggyPreviewItemFromParsedItem(candidate: RecommendationCandidate,
 
 internal const val SWIGGY_MAX_CANDIDATES = 5
 
-internal fun swiggyUsableCandidates(item: ParsedItem, recommendation: Recommendations): List<RecommendationCandidate> {
+internal class SwiggyDisplayOffer(val offer: RecommendationCandidate, val units: Int)
+
+internal fun swiggyEligibleDisplayOffers(item: ParsedItem, recommendation: Recommendations,
+    limit: Int, checkpoint: () -> Unit = {}): List<SwiggyDisplayOffer> {
     if (swiggyIntentQuantityIssue(item, recommendation) != null || swiggyNeedsExactHealthProduct(item)) return emptyList()
-    return recommendation.candidates.filter {
-        it.spinId.isNotBlank() && resolveSwiggyCartQuantity(item, it) !is SwiggyCartQuantityResolution.Held && isSwiggyCandidateAllowed(item, it)
-    }.take(SWIGGY_MAX_CANDIDATES)
+    return recommendation.candidates.mapNotNull { offer ->
+        checkpoint()
+        if (offer.spinId.isBlank()) return@mapNotNull null
+        val units = when (val quantity = resolveSwiggyCartQuantity(item, offer)) {
+            is SwiggyCartQuantityResolution.Exact -> quantity.cartUnits
+            is SwiggyCartQuantityResolution.RetailProposal -> quantity.cartUnits
+            is SwiggyCartQuantityResolution.Held -> return@mapNotNull null
+        }
+        if (isSwiggyCandidateAllowed(item, offer)) SwiggyDisplayOffer(offer, units) else null
+    }.take(limit)
 }
+
+internal fun swiggyUsableCandidates(item: ParsedItem, recommendation: Recommendations, limit: Int = SWIGGY_MAX_CANDIDATES) =
+    swiggyEligibleDisplayOffers(item, recommendation, limit).map { it.offer }
 
 internal fun swiggyQuantityProposalBinding(
     rowIndex: Int, item: ParsedItem, candidate: RecommendationCandidate,
@@ -802,6 +899,8 @@ internal fun swiggyQuantityProposalBinding(
         is SwiggyRetailOfferContents.DisplayOnly -> "retail-offer-v1"
         is SwiggyRetailOfferContents.Proven -> "retail-offer-v2"
         is SwiggyRetailOfferContents.ProvenComposite -> "retail-offer-v3"
+        is SwiggyRetailOfferContents.NamedUnits -> "retail-offer-named-units-v1"
+        is SwiggyRetailOfferContents.SellingSizeLabel -> "retail-offer-selling-size-v1"
     }
     val evidence = SwiggyQuantityProposalEvidence.snapshot(item, candidate, version, proposal.packSize, proposal.contents)
     return SwiggyQuantityProposalBinding(rowIndex, swiggyIntentQuantitySource(item) ?: item.rawText,
@@ -846,20 +945,20 @@ internal fun swiggyOrderedCartReviewRows(
         badge = "Not verified", tone = SwiggyStepTone.AMBER,
         action = SwiggyStepAction("Change ${item.query}") { onChange(index) },
     ) else null
-    val change = changes.singleOrNull { it.spinId == candidate.spinId }
-    val from = change?.fromQuantity ?: 0
-    val to = change?.toQuantity ?: from
     val sharedLine = candidates.entries.count { it.key !in skipped && it.value.spinId == candidate.spinId } > 1
-    val cartChange = if (change == null) "No quantity change shown in this plan"
-        else (if (sharedLine) "Combined cart line: " else "Cart line: ") + "$from → $to packs"
+    val cartChange = swiggyCartLineChange(candidate.spinId, changes, sharedLine)
+    val shownChange = swiggyShownQuantityChange(cartChange)
     val action = SwiggyStepAction("Change ${item.query}") { onChange(index) }
     when (val resolution = resolve(index, item, candidate)) {
         is SwiggyCartQuantityResolution.RetailProposal ->
-            swiggyQuantityProposalReviewRow(item, candidate, resolution, cartChange).copy(action = action)
+            swiggyQuantityProposalReviewRow(item, candidate, resolution,
+                swiggyPackPriceLine(resolution.cartUnits, candidate, swiggyOfferedPackMeasure(item, candidate)) + "\n" + cartChange).copy(action = action)
         is SwiggyCartQuantityResolution.Exact -> SwiggyStepRow(
             title = swiggyCandidateLabel(candidate),
-            detail = "You asked: ${item.rawText}\n$cartChange" + swiggyDefaultQuantityReviewNote(listOf(item)),
-            badge = if (change == null) "No change shown" else "$from → $to packs",
+            detail = "You asked: ${item.rawText}\n" +
+                swiggyPackPriceLine(resolution.cartUnits, candidate, swiggyOfferedPackMeasure(item, candidate)) +
+                "\n$cartChange" + swiggyDefaultQuantityReviewNote(listOf(item)),
+            badge = shownChange ?: if (cartChange == "No quantity change shown in this plan") "No change shown" else "Not verified",
             action = action,
         )
         is SwiggyCartQuantityResolution.Held -> SwiggyStepRow(
@@ -901,50 +1000,82 @@ internal fun isSwiggyCandidateAllowed(item: ParsedItem, candidate: Recommendatio
 
 /** Pure product/form/exclusion comparison. This is not quantity or execution
  * authority; the ordinary wrapper above retains those independent checks. */
-internal fun swiggyCatalogueContentMatches(item: ParsedItem, candidate: RecommendationCandidate): Boolean {
+internal fun swiggyCatalogueContentMatches(item: ParsedItem, candidate: RecommendationCandidate): Boolean =
+    swiggyCatalogueContentHold(item, candidate) == null
+
+/** First failed check only (not all possible failures). No SKU, phrase or customer data. */
+internal enum class SwiggyContentHold(val isProductIdentity: Boolean = false) {
+    RESTRICTION, IDENTITY_CLAIM_ONLY(true), IDENTITY_SOURCE_RETAIL(true), IDENTITY_FINAL_MATCH(true),
+    SELLER_REQUIREMENT, PACK_EVIDENCE, PRODUCT_FORM, UNVERIFIED_PRODUCE_KIND(true);
+
+    // Preserve the original aggregate alongside the first predicate that actually failed.
+    val broadCategory: String get() = if (isProductIdentity) "PRODUCT_IDENTITY" else name
+}
+
+internal fun swiggyCatalogueContentHold(item: ParsedItem, candidate: RecommendationCandidate): SwiggyContentHold? =
+    catalogueContentHold(item, candidate, item)
+
+/** A shopper can review a seller's packaging for a generic pack request. Only
+ * the final name comparator consumes the original source noun without its pack
+ * and amount. All dietary, source, form and pack-conflict checks use the intact
+ * original row; this comparison supplies neither units nor cart authority. */
+internal fun swiggyGenericPackContentsMatch(item: ParsedItem, candidate: RecommendationCandidate): Boolean {
+    val source = item.validNamedRetailReceipt()?.takeIf { it.packaging == "pack" && it.size != null } ?: return false
+    val noun = source.productNoun()
+    val merchandise = ParsedItem(rawText = noun, query = noun, strictMatchPhrase = noun)
+    return catalogueContentHold(item,candidate,merchandise) == null && swiggyIntentProduceConstraintMatches(item,candidate) &&
+        swiggyIntentNumericCodeMatches(item,candidate)
+}
+
+private fun catalogueContentHold(item: ParsedItem, candidate: RecommendationCandidate, merchandise: ParsedItem): SwiggyContentHold? {
+    if (!item.avoidPhrases.containsAll(item.sourceLiteralExclusions)) return SwiggyContentHold.RESTRICTION
+    val contrast = item.sellingFormContrast
+    if (item.intentQuantityProvenance?.let { it.sellingFormContrast != contrast } == true) return SwiggyContentHold.PRODUCT_FORM
+    if (contrast != null && (!contrast.owns(item) || candidate.catalogueIngredients?.showsSellingForm(contrast, candidate) != true))
+        return SwiggyContentHold.PRODUCT_FORM
     // Undo only our exact name/variant display join. Raw fields remain separate
     // when interpreting claims; all other constraints still use original text.
     val primaryIdentity = candidate.variant?.takeIf { it.isNotBlank() }
         ?.let { candidate.label.removeSuffix(" · $it") } ?: candidate.label
-    if (!swiggyDietaryFormsAgree(item, candidate, primaryIdentity)) return false
+    if (!swiggyDietaryFormsAgree(item, candidate, primaryIdentity)) return SwiggyContentHold.RESTRICTION
     if (listOf(item.query, item.strictMatchPhrase.orEmpty()).any {
             swiggyClaimOnlyIdentityConflict(it, primaryIdentity)
-        }) return false
-    if (!swiggySourceRetailIdentityMatches(item, candidate)) return false
-    if (!swiggyTypedIngredientsMatch(item, candidate)) return false
+        }) return SwiggyContentHold.IDENTITY_CLAIM_ONLY
+    if (!swiggySourceRetailIdentityMatches(item, candidate)) return SwiggyContentHold.IDENTITY_SOURCE_RETAIL
+    if (!swiggyTypedIngredientsMatch(item, candidate)) return SwiggyContentHold.RESTRICTION
     val sellerProperties = validatedSellerPropertyRequirement(item)
     if (sellerProperties != null) {
-        if (candidate.sellerAssessment?.matches(sellerProperties, candidate) != true) return false
+        if (candidate.sellerAssessment?.matches(sellerProperties, candidate) != true) return SwiggyContentHold.SELLER_REQUIREMENT
     }
-    if (swiggyCatalogueQuantityConflict(candidate)) return false
-    if (swiggyCatalogueHasUnresolvedBundle(swiggyRawCatalogueFields(candidate))) return false
+    if (swiggyCatalogueQuantityConflict(candidate)) return SwiggyContentHold.PACK_EVIDENCE
+    if (swiggyCatalogueHasUnresolvedBundle(swiggyRawCatalogueFields(candidate))) return SwiggyContentHold.PACK_EVIDENCE
     // Inspect raw fields before display de-duplication can hide an exact form
     // word that is only a substring of a brand in another field.
+    val excludedForm = candidate.excludedProcessingForm(item)
+    val fields = if (excludedForm == null) swiggyRawCatalogueFields(candidate)
+        else listOfNotNull(candidate.label, candidate.variant)
+    val identityLabel = if (excludedForm == null) swiggyCandidateLabel(candidate) else candidate.label
     if (!swiggyProductFormsAllowed(listOf(item.query, item.strictMatchPhrase.orEmpty()), item.avoidPhrases,
-            swiggyRawCatalogueFields(candidate))) return false
-    if (!swiggyMatchesProductIdentity(item, swiggyCandidateLabel(candidate),
-            listOf(primaryIdentity) + swiggyRawCatalogueFields(candidate).drop(1), candidate)) return false
-    val rawLabel = swiggyCandidateLabel(candidate)
-    val label = rawLabel.lowercase().replace(Regex("[^\\p{L}\\p{N}]+"), " ")
-    return item.avoidPhrases.none { phrase ->
-        val words = phrase.lowercase().trim().replace(Regex("[^\\p{L}\\p{N}]+"), " ")
-        // This exact source-owned restriction was checked against raw SKU fields above.
-        if (validatedIngredientPredicates(item)?.any { it.literalExclusion() == words } == true) return@none false
-        if (words == "sugar") {
-            val evidence = swiggyIdentityTokens(rawLabel)
-            return@none evidence.none { it in setOf("unsweetened", "sugarfree") } ||
-                swiggyHasSugarContradiction(rawLabel) || !swiggyHasExplicitIngredientAbsence(rawLabel, "sugar")
-        }
-        val predicate = IngredientPredicate.fromProtectedExclusion(words)
-        if (predicate != null) {
-            return@none !swiggyHasIngredientPredicate(rawLabel, predicate)
-        }
-        // Explicit "lactose free" / "sugar free" is not the excluded ingredient.
-        // Do not infer ingredient safety from an otherwise silent catalog label.
-        val unnegated = label.replace(Regex("\\b${Regex.escape(words)} free\\b"), " ")
-        words.isNotBlank() && Regex("(?:^| )${Regex.escape(words)}(?: |$)").containsMatchIn(unnegated)
+            fields)) return SwiggyContentHold.PRODUCT_FORM
+    if (!swiggyMatchesProductIdentity(merchandise, identityLabel,
+            listOf(primaryIdentity) + fields.drop(1), candidate)) return SwiggyContentHold.IDENTITY_FINAL_MATCH
+    if (item.avoidPhrases.isEmpty()) return bareProduceHold(item, candidate)
+    val checked = validatedIngredientPredicates(item)?.map { it.literalExclusion() } ?: return SwiggyContentHold.RESTRICTION
+    val pending = item.avoidPhrases.filterNot { it == excludedForm || it in checked || it == contrast?.excludedPhrase }.map { phrase ->
+        literalSellerExclusion(phrase) ?: return SwiggyContentHold.RESTRICTION
     }
+    // A title not mentioning the ingredient is not a claim of its absence.
+    return if (candidate.provesSellerExclusions(pending)) bareProduceHold(item, candidate) else SwiggyContentHold.RESTRICTION
 }
+
+private fun bareProduceHold(item: ParsedItem, candidate: RecommendationCandidate): SwiggyContentHold? =
+    if (item.bareProduceSubject()?.let { !candidate.provesBareProduce(it,item.auditedIntent(),
+            item.sellingFormContrast?.takeIf { form -> form.owns(item) },item.boundMeasuredProduceCategory(),
+            item.rawText.takeIf { source -> source == item.query && source == item.strictMatchPhrase },
+            sourceItem = item,
+            ordinarySource = item.rawText.takeIf { source -> item.quantity == Quantity.Default &&
+                source == item.query && (item.strictMatchPhrase == null || source == item.strictMatchPhrase) }) } == true)
+        SwiggyContentHold.UNVERIFIED_PRODUCE_KIND else null
 
 /** Recomputed from source at discovery AND final resolution; editable query
  * copies cannot remove the obligation. This cannot grant a quantity role. */
@@ -958,7 +1089,10 @@ private fun swiggySourceRetailIdentityMatches(item: ParsedItem, candidate: Recom
     if (groceryIntentTerminalExcludedPropertyMatch(item.rawText) != null &&
         (groceryIntentRetainedTerminalPropertyView(item.rawText, positive, item.avoidPhrases) == null ||
             !groceryIntentTerminalPropertyScopeProven(item.rawText, item.rawText))) return false
-    val sourceForms = groceryIntentPositiveSourceFormTokens(item.rawText, positive, item.avoidPhrases) ?: run {
+    val literalProduct = item.validNamedRetailReceipt()?.takeIf { it.attachedIngredient != null }?.let {
+        it.source.substring(0, it.identity.last + 1)
+    } ?: item.rawText
+    val sourceForms = groceryIntentPositiveSourceFormTokens(literalProduct, positive, item.avoidPhrases) ?: run {
         // A verified V2 correction can change amount/size while leaving form
         // unchanged. Reuse its bound primary, not the appended review prose.
         // All source forms must survive; quantity proof never supplies a form.
@@ -1000,6 +1134,48 @@ internal fun swiggyProviderAddedMessage(message: String?): String? {
     return normalized.takeIf { describesFreeProviderItem }
 }
 
+// This enables a terminal review surface only; it grants no permission to plan or change a cart.
+internal fun swiggyListedSaleUnitPreviewBuild(debug: Boolean, checkoutEnabled: Boolean, endpoint: String?): Boolean =
+    debug && !checkoutEnabled && endpoint == "https://units-qa---beta-backend-staging-kvuem5t7mq-el.a.run.app"
+
+/** One confirmed address continues into the legacy catalogue or one server receipt. */
+internal sealed class AddressNext {
+    internal class Plan private constructor(val words: String, private val binding: GroceryIntentSelection,
+        val shopper: GroceryIntentSelection.Enabled? = null) : AddressNext() {
+        fun isCurrent(selection: GroceryIntentSelection): Boolean = binding == selection
+        fun revised(words: String): Plan {
+            check(shopper == null)
+            return Plan(words, binding)
+        }
+
+        companion object {
+            fun preview(words: String, grant: GroceryIntentSelection.Enabled): Plan? =
+                if (grant.shopperPreview && grant.contract == GroceryIntentContract.INTERPRETED && grant.revision > 0)
+                    Plan(words, grant, grant) else null
+
+            fun start(words: String, flag: Boolean, current: GroceryIntentSelection,
+                      explicitChoice: GroceryIntentSelection? = null): Plan? {
+                val allowed = if (explicitChoice == null) StandardCartReceipt.enabledFor(flag, current)
+                    else flag && explicitChoice == current && current != GroceryIntentSelection.Unavailable
+                return if (allowed) Plan(words, current) else null
+            }
+        }
+    }
+    internal class Standard(val flow: StandardServerReviewFlow) : AddressNext()
+    internal class Parsed(val items: List<ParsedItem>) : AddressNext()
+    internal class Server(
+        val originalInstruction: String,
+        val selection: GroceryIntentSelection.Enabled,
+    ) : AddressNext()
+}
+
+internal fun interface SwiggyShelfReader {
+    fun read(context: android.content.Context, addressId: String, queries: List<String>, strictMatchPhrases: List<String?>,
+        ingredientProofs: List<IntentIngredientProvenance?>, sourceItems: List<ParsedItem>?,
+        sellerAssessmentProvider: GroceryIntentProvider?, sourceOffset: Int?, standardPhysicalEvidence: Boolean,
+        callback: SwiggyCallback<List<Recommendations>>)
+}
+
 /** Coordinates the user-visible, no-checkout Swiggy voice flow. */
 class SwiggyVoiceOrderCoordinator internal constructor(
     private val activity: Activity,
@@ -1020,8 +1196,64 @@ class SwiggyVoiceOrderCoordinator internal constructor(
     private val checkReviewedCart: (String, (SwiggyMcpResult<Boolean>) -> Unit) -> Unit = { token, callback ->
         SwiggyMcpClient.checkCartPlan(activity, token, callback)
     },
+    private val listedSaleUnitPreview: Boolean = swiggyListedSaleUnitPreviewBuild(BuildConfig.DEBUG,
+        BuildConfig.BETA_SWIGGY_CHECKOUT_ENABLED, runCatching { AppConfig.backendBaseUrl }.getOrNull()),
     private val readIntentSelection: () -> GroceryIntentSelection = { GroceryIntentPreferences.getSelection(activity) },
+    private val beforeStandardShelfProjection: () -> Unit = {},
+    private val serverBasketReviewEnabled: Boolean = BuildConfig.BETA_SERVER_BASKET_REVIEW,
+    private val serverBasketContract: String = SwiggyBasketReview.SCOPED_CONTRACT,
+    private val reviewBasketRequest: (
+        flight: SwiggyServerBasketFlight,
+        callback: SwiggyCallback<SwiggyBasketReview>,
+    ) -> Unit = { flight, callback ->
+        SwiggyMcpClient.reviewBasket(activity, flight, callback)
+    },
+    private val monotonicNow: () -> Long = { SystemClock.elapsedRealtime() },
+    private val standardFirstPrivatePreview: Boolean = SwiggyPrivateShelfWindow.enabled(
+        BuildConfig.DEBUG, BuildConfig.BETA_SWIGGY_CHECKOUT_ENABLED,
+        runCatching { AppConfig.backendBaseUrl }.getOrNull(), serverBasketContract),
+    private val readShelfBatch: SwiggyShelfReader = SwiggyShelfReader(SwiggyMcpClient::fetchRecommendationBatch),
+    private val standardServerReviewEnabled: Boolean = BuildConfig.BETA_STANDARD_SERVER_REVIEW,
+    private val standardCartPlanEnabled: Boolean = BuildConfig.BETA_STANDARD_CART_PLAN_ENABLED,
+    private val fetchStandardPlan: ((String, String, String, SwiggyCallback<StandardCartReceipt>) -> Unit)? = null,
+    private val onMatchingChoiceRequired: (() -> Unit)? = null,
 ) {
+    private var learningBasket=BasketLearning.uuid()
+    private class BasketEdit(val basket:String,val review:String,val source:String,val address:String)
+    private var manualReturn:BasketEdit?=null
+    private var manualBase:String?=null
+    internal var checkoutBasket:String?=null
+        private set
+    private var learningApply:Pair<String,String>?=null
+    private val shopperSession = ShopperPreviewSession()
+    private var standardPlanNext: AddressNext.Plan? = null
+    private var standardPlanFlight: String? = null
+    private var standardPlanReviewId: String? = null
+    private var standardPlanReceipt: StandardCartReceipt? = null
+    private var standardPlanSent = 0L
+    private var standardPlanAddress: String? = null
+    private var standardServerFlow: StandardServerReviewFlow? = null
+    private var privateShelfWindow: SwiggyPrivateShelfWindow? = null
+    private var standardShelfJob: Job? = null
+    /** Same-session display evidence only. Never used by cart planning or mutation validation. */
+    private class StandardShelf(
+        val catalogue: List<Recommendations>, val rows: List<ParsedItem>,
+        val offers: List<List<RecommendationCandidate>>, val listed: Map<Int, List<RecommendationCandidate>>,
+        val ambiguous: Set<Int>, val lines: List<SwiggyPackReviewLine>,
+        val addressTime: Long,
+        val selection: GroceryIntentSelection.Enabled?,
+        val mayRequestPreview: Boolean = false,
+        val ordinaryLines: List<SwiggyPackReviewLine> = lines,
+    ) {
+        private var planRows: List<ParsedItem>? = null
+        fun owns(source: List<ParsedItem>) = rows === source || planRows === source
+
+        /** The plan builder just detached these exact source rows. Never bind an equal-looking list on tap. */
+        fun notePlan(source: List<ParsedItem>, request: SwiggyCartReviewRequest) {
+            planRows = if (owns(source)) (request.origin as? SwiggyCartReviewOrigin.Parsed)?.items else null
+        }
+    }
+    private var standardShelf: StandardShelf? = null
     private var running = false
     private var operationGeneration = 0L
     private var mutationInFlight = false
@@ -1033,6 +1265,7 @@ class SwiggyVoiceOrderCoordinator internal constructor(
     private var preparationInterrupted = false
     private var waitingForExistingRequest = false
     private val stepDialog = SwiggyOrderStepDialog(activity)
+    private var countedShelfFlow: CountedShelfFlow? = null
     private val addressIntelligence = SwiggyAddressIntelligence(activity.applicationContext)
     private var addressSuggestionReasons: Map<String, String> = emptyMap()
     private var addressLocationAssessments: Map<String, SwiggyLocationAssessment> = emptyMap()
@@ -1042,10 +1275,15 @@ class SwiggyVoiceOrderCoordinator internal constructor(
     private val draftCandidates = mutableMapOf<Int, RecommendationCandidate>()
     private val draftSkipped = mutableSetOf<Int>()
     private var draftRecommendations: List<Recommendations> = emptyList()
+    private var previewOnlyShelf: List<Recommendations>? = null
     private val intentReviewGate = GroceryIntentReviewGate()
     private val quantityProposalGate = SwiggyQuantityProposalGate()
     private val cartPlanRefresh = SwiggyCartPlanRefresh()
     private var reviewedRequest: SwiggyCartReviewRequest? = null
+    private var serverFlightSerial = 0L
+    private var serverFlight: SwiggyServerBasketFlight? = null
+    private var serverReceipt: SwiggyServerBasketReceipt? = null
+    private var serverInstruction: String? = null
     // Interpretation survives an address change; catalogue evidence and consent do not.
     private var contextPreparation: GroceryIntentContextPreparation? = null
     private var contextHeldDraft: GroceryIntentContextAssessment.Held? = null
@@ -1097,16 +1335,34 @@ class SwiggyVoiceOrderCoordinator internal constructor(
     }
 
     private fun clearDraft() {
+        shopperSession.invalidate()
+        standardPlanNext = null
+        standardPlanFlight = null
+        standardPlanReviewId = null
+        standardPlanReceipt = null
+        standardPlanAddress = null
+        standardServerFlow = null
+        privateShelfWindow = null
+        invalidateServerBasketCall()
+        countedShelfFlow?.invalidate()
+        countedShelfFlow = null
+        standardShelfJob?.cancel()
+        standardShelfJob = null
+        standardShelf = null
         cartPlanRefresh.invalidate()
         reviewedRequest = null
         quantityProposalGate.clear()
         draftCandidates.clear()
         draftSkipped.clear()
         draftRecommendations = emptyList()
+        previewOnlyShelf = null
         contextBasket = null
     }
 
     private fun clearInterpretation() {
+        privateShelfWindow = null
+        invalidateServerBasketCall()
+        serverInstruction = null
         auditedBasket = null
         contextPreparation = null
         contextHeldDraft = null
@@ -1131,6 +1387,38 @@ class SwiggyVoiceOrderCoordinator internal constructor(
             announce("Beta is already working on your Swiggy cart.")
             return
         }
+        if (!BuildConfig.BETA_SHOPPER_PREVIEW_ENABLED &&
+            !((standardServerReviewEnabled || standardCartPlanEnabled) && readIntentSelection() == GroceryIntentSelection.Disabled) &&
+            CountedShelfReview.enabled(BuildConfig.DEBUG, BuildConfig.BETA_SWIGGY_CHECKOUT_ENABLED,
+                runCatching { AppConfig.backendBaseUrl }.getOrNull()) &&
+            explicitServerSelection(readIntentSelection()) == null) {
+            if (!hostResumed) return
+            val consent = readIntentSelection()
+            if (consent == GroceryIntentSelection.Disabled) {
+                running = true
+                val id = ++operationGeneration
+                val items = prepareSwiggyMcpItems(instruction) { PreferenceStore.lookup(activity,it) }
+                val local = items.takeIf { swiggyMcpItemValidationMessage(instruction,it) == null }.orEmpty()
+                stepDialog.show(CountedShelfReview.localScreen(local.map(::displayItem)) {
+                    completeAndDismiss(id,"Preview closed. Your Swiggy cart was not changed.")
+                })
+                return
+            }
+            val provider = CountedShelfReview.explicitProvider(consent)
+            if (provider == null) {
+                announce("Please choose a provider in matching settings before using this private shelf preview. Nothing was sent.")
+                return
+            }
+            running = true
+            val id = ++operationGeneration
+            val reader = CountedShelfGateway({ SwiggyInstallationIdentity.installationToken(activity) })
+            countedShelfFlow = CountedShelfFlow(activity, stepDialog, provider,
+                getAddresses={ SwiggyMcpClient.parseAddresses(reader.addresses()) }, getPreview={ source,address -> reader.preview(source,address,provider) },
+                currentConsent={ isCurrent(id) && hostResumed && readIntentSelection() == consent },
+                close={ completeAndDismiss(id,"Preview closed. Your Swiggy cart was not changed.") })
+            countedShelfFlow?.start(instruction)
+            return
+        }
         val provider = GroceryIntentPreferences.getMode(activity).providerOrNull()
         val saved = recoveryStore.loadRecovery()?.takeIf { it.instruction == instruction && it.dirty != null }
         if (saved != null) {
@@ -1145,7 +1433,9 @@ class SwiggyVoiceOrderCoordinator internal constructor(
         startIntentPreparation(instruction)
     }
 
-    private fun startStandardPreparation(instruction: String) {
+    private fun startStandardPreparation(instruction: String) = startStandardPreparation(instruction, null)
+
+    private fun startStandardPreparation(instruction: String, explicitChoice: GroceryIntentSelection?) {
         clearPausedRecovery()
         clearScopedRecovery()
         recoverySession?.invalidate()
@@ -1156,14 +1446,24 @@ class SwiggyVoiceOrderCoordinator internal constructor(
         clearDraft()
         clearInterpretation()
         val operationId = ++operationGeneration
+        if (standardServerReviewEnabled) {
+            beginStandardServerReview(operationId, instruction)
+            return
+        }
+        if (standardCartPlanEnabled) {
+            val next = AddressNext.Plan.start(instruction, standardCartPlanEnabled, readIntentSelection(), explicitChoice)
+            if (next != null) beginStandardCartPlan(operationId, next)
+            else cancelAndDismiss(operationId, "Matching settings changed. Please review your list again.")
+            return
+        }
         if (hasExplicitGroceryIntentProductOperationCue(instruction)) {
             completeAndDismiss(operationId, "This list includes a product replacement. Standard matching cannot safely preserve which item replaces which, so edit the list or use enhanced understanding. Nothing was added.", retainStatus = true)
             return
         }
-        val items = prepareSwiggyMcpItems(
+        val items = prepareOwnedStandardList(
             instruction = instruction,
             lookup = { PreferenceStore.lookup(activity, it) },
-        )
+        ) ?: return showIntentRecovery(operationId, instruction, ambiguous = true)
         if (items.isEmpty()) {
             completeAndDismiss(operationId, "I could not find a grocery item in that request. Please try again.", retainStatus = true)
             return
@@ -1190,6 +1490,15 @@ class SwiggyVoiceOrderCoordinator internal constructor(
         // Every explicit retry/save gets a fresh selection. A retained editor's
         // provider label is not permission to send a new request to that provider.
         val selection = readIntentSelection()
+        if (selection == GroceryIntentSelection.Unavailable && standardCartPlanEnabled &&
+            onMatchingChoiceRequired != null && hostResumed && !mutationInFlight &&
+            !activity.isFinishing && !activity.isDestroyed) {
+            // The composer was persisted on submission. Never turn an obsolete permission
+            // into a network retry or silently carry it into another provider.
+            cancelInternal(preservePausedRecovery = true)
+            onMatchingChoiceRequired.invoke()
+            return
+        }
         if (selection == GroceryIntentSelection.Disabled) {
             startStandardPreparation(instruction)
             return
@@ -1210,11 +1519,24 @@ class SwiggyVoiceOrderCoordinator internal constructor(
             showIntentRecovery(operationId, instruction, ambiguous = false)
             return
         }
+        if (selection.shopperPreview || BuildConfig.BETA_SHOPPER_PREVIEW_ENABLED) {
+            val next = AddressNext.Plan.preview(instruction, selection)
+            if (BuildConfig.BETA_SHOPPER_PREVIEW_ENABLED && standardCartPlanEnabled && next != null)
+                beginStandardCartPlan(operationId, next)
+            else cancelAndDismiss(operationId, "Matching settings changed. Please review your list again.")
+            return
+        }
         activeIntentSelection = selection
+        val serverSelection = explicitServerSelection(selection)
+        if (serverSelection != null) {
+            beginServerBasketAddress(operationId, instruction, serverSelection)
+            return
+        }
         val provider = selection.provider
         val started = SystemClock.elapsedRealtime()
         val contract = selection.contract
-        val editHintBase = if (contract == GroceryIntentContract.V1) recoveryStore.editHintGeneration() else null
+        val editHintBase = if (contract == GroceryIntentContract.V1 || contract == GroceryIntentContract.INTERPRETED)
+            recoveryStore.editHintGeneration() else null
         val revisionBinding = recoveryStore.loadRecovery()?.takeIf { it.instruction == instruction }
         fun revisionStillCurrent(): Boolean = revisionBinding == null || recoveryStore.loadRecovery()?.let {
             it.requestId == revisionBinding.requestId && it.revision == revisionBinding.revision && it.instruction == instruction
@@ -1350,14 +1672,27 @@ class SwiggyVoiceOrderCoordinator internal constructor(
                             if (result.intentUnavailable && contract.disablesProviderOnUnavailable())
                                 GroceryIntentPreferences.setMode(activity, GroceryIntentPreferences.Mode.OFF)
                             if (result.intentNeedsReview) {
-                                val quotes = if (contract == GroceryIntentContract.V1 && editHintBase != null)
+                                val quotes = if (editHintBase != null)
                                     GroceryIntentEditHints.fromRanges(instruction, result.intentEditRanges) else emptyList()
-                                if (quotes.isEmpty()) showIntentEditor(operationId, instruction, provider)
+                                if (quotes.isEmpty() && contract != GroceryIntentContract.INTERPRETED)
+                                    showIntentEditor(operationId, instruction, provider)
                                 else {
-                                    val record = recoveryStore.openEditHintRecovery(instruction, requireNotNull(editHintBase))
-                                    if (record != null && GroceryIntentPreferences.getMode(activity).providerOrNull() == provider)
-                                        showScopedRecoveryRecord(record, provider, quotes)
-                                    else cancelAndDismiss(operationId, "Your draft changed. Nothing was added.")
+                                    val record = editHintBase?.let { recoveryStore.openEditHintRecovery(instruction, it) }
+                                    if (record == null) {
+                                        // A local save/migration problem is not evidence that the user edited.
+                                        // Offer the original editor only for an unhinted, unchanged clean base.
+                                        val canEditOriginal = quotes.isEmpty() && recoveryStore.withStoreLock {
+                                            val latest = recoveryStore.editHintGeneration()
+                                            (editHintBase?.contentEquals(latest) ?: (latest == null)) &&
+                                                recoveryStore.loadRecovery()?.dirty == null &&
+                                                recoveryStore.loadIncludingEmpty()?.let { it == instruction } != false
+                                        }
+                                        if (canEditOriginal) showIntentEditor(operationId, instruction, provider)
+                                        else cancelAndDismiss(operationId, "Your draft changed. Nothing was added.")
+                                    } else if (quotes.isEmpty()) showWholeMessageRecovery(record, provider)
+                                    else showScopedRecoveryRecord(record, provider, quotes, readBack = result.intentReadBackRanges.map { range ->
+                                        GroceryIntentReviewV2Quote(instruction.substring(range), range.first, range.last + 1)
+                                    })
                                 }
                             }
                             else showIntentRecovery(operationId, instruction, ambiguous = false,
@@ -1388,8 +1723,8 @@ class SwiggyVoiceOrderCoordinator internal constructor(
             return
         }
         val quotes = issues.mapNotNull { it.source }.distinct().filter { record.withDirty(it, it.text) != null }
-            .ifEmpty { listOf(GroceryIntentReviewV2Quote(instruction, 0, instruction.length)) }
-        showScopedRecoveryRecord(record, provider, quotes)
+        if (quotes.isEmpty()) showWholeMessageRecovery(record, provider)
+        else showScopedRecoveryRecord(record, provider, quotes)
     }
 
     /** Corrections are source edits, never a waiver for an unresolved obligation. */
@@ -1403,6 +1738,7 @@ class SwiggyVoiceOrderCoordinator internal constructor(
         kind: GroceryIntentEditKind = GroceryIntentEditKind.PHRASE,
         legacyOrigin: GroceryIntentRecoverySnapshot? = null,
         returnFocus: Pair<GroceryIntentEditKind, GroceryIntentReviewV2Quote>? = null,
+        readBack: List<GroceryIntentReviewV2Quote> = emptyList(),
     ) {
         val currentQuotes = (quotes + listOfNotNull(record.dirty?.takeIf { it.kind == GroceryIntentEditKind.PHRASE }?.quote)).distinct()
         val editingQuote = if (selected == null) null else record.dirty?.quote ?: selected
@@ -1456,7 +1792,7 @@ class SwiggyVoiceOrderCoordinator internal constructor(
                 showIntentEditor(recoveryId, base.instruction, provider, legacyOrigin, returnFromWhole = true)
             } else {
                 showScopedRecoveryRecord(base, provider, currentQuotes, legacyOrigin = legacyOrigin,
-                    returnFocus = editingQuote?.let { editingKind to it })
+                    returnFocus = editingQuote?.let { editingKind to it }, readBack = readBack)
             }
         }
         fun discardEdit() {
@@ -1476,7 +1812,7 @@ class SwiggyVoiceOrderCoordinator internal constructor(
             if (session != null && !session.checkpoint()) { reportFailure(); return }
             val base = session?.record ?: record
             fun open(next: GroceryIntentRecoveryRecord, q: GroceryIntentReviewV2Quote, k: GroceryIntentEditKind) {
-                showScopedRecoveryRecord(next, provider, currentQuotes, q, kind = k, legacyOrigin = legacyOrigin)
+                showScopedRecoveryRecord(next, provider, currentQuotes, q, kind = k, legacyOrigin = legacyOrigin, readBack = readBack)
                 announce(if (k == GroceryIntentEditKind.WHOLE_MESSAGE) WHOLE_EDIT_PROMPT
                     else "Change your words. Your words: '${q.text}'. Say the new words, then say save.")
             }
@@ -1494,6 +1830,7 @@ class SwiggyVoiceOrderCoordinator internal constructor(
         view = stepDialog.showScopedRecovery(
             originalInstruction = record.originalInstruction, currentInstruction = record.instruction,
             changedRanges = record.changedRanges, quotes = currentQuotes, selectedQuote = editingQuote,
+            readBack = if (editingQuote == null && record.dirty == null) readBack else emptyList(),
             editorText = session?.text, restored = restored, pendingQuote = record.dirty?.quote,
             editKind = editingKind, pendingEditKind = record.dirty?.kind ?: GroceryIntentEditKind.PHRASE,
             focusEditorOnOpen = editingQuote != null && editingKind == GroceryIntentEditKind.WHOLE_MESSAGE,
@@ -1543,22 +1880,20 @@ class SwiggyVoiceOrderCoordinator internal constructor(
         returnFocus?.let { (k, q) -> view.post { if (isCurrent(recoveryId)) view.focusOrigin(k, q) } }
     }
 
-    private fun showContextQuestion(
-        operationId: Long, preparation: GroceryIntentContextPreparation, proposalIndex: Int?,
-        address: SwiggyAddress, items: List<ParsedItem>, selected: List<RequestedItem>,
-    ) = showInterpretationQuestion(operationId, preparation.instruction, preparation.proposals, proposalIndex,
-        address, items, selected, { contextPreparation === preparation }, { contextPreparation = preparation.disputeBackground(it) })
-
-    private fun showAuditedQuestion(
-        operationId: Long, basket: AuditedIntentBasket, proposalIndex: Int?,
-        address: SwiggyAddress, items: List<ParsedItem>, selected: List<RequestedItem>,
-    ) = showInterpretationQuestion(operationId, basket.instruction, basket.backgroundProposals, proposalIndex,
-        address, items, selected, { auditedBasket === basket }, { auditedBasket = null })
+    private fun interpretationReviewRows(operationId: Long, returnToReview: (Long) -> Unit): List<SwiggyStepRow> {
+        fun rows(instruction: String, proposals: List<GroceryIntentContextProposal>, current: () -> Boolean, dispute: (Int) -> Unit): List<SwiggyStepRow> {
+            fun show(index: Int?) = showInterpretationQuestion(operationId, instruction, proposals, index, current, dispute, returnToReview)
+            return groceryIntentContextReviewRows(proposals, ::show) { show(null) }
+        }
+        return contextPreparation?.let { prep -> rows(prep.instruction, prep.proposals, { contextPreparation === prep }) {
+            contextPreparation = prep.disputeBackground(it)
+        } } ?: auditedBasket?.let { basket -> rows(basket.instruction, basket.backgroundProposals,
+            { auditedBasket === basket }) { auditedBasket = null } }.orEmpty()
+    }
 
     private fun showInterpretationQuestion(
         operationId: Long, instruction: String, proposals: List<GroceryIntentContextProposal>, proposalIndex: Int?,
-        address: SwiggyAddress, items: List<ParsedItem>, selected: List<RequestedItem>,
-        sameInterpretation: () -> Boolean, disputeBackground: (Int) -> Unit,
+        sameInterpretation: () -> Boolean, disputeBackground: (Int) -> Unit, returnToReview: (Long) -> Unit,
     ) {
         if (!isCurrent(operationId) || mutationInFlight || !sameInterpretation()) return
         val proposal = proposalIndex?.let { proposals.getOrNull(it) }
@@ -1586,12 +1921,19 @@ class SwiggyVoiceOrderCoordinator internal constructor(
             },
             secondary = SwiggyStepAction(if (originalOnly) "Back to review" else "It's fine as background") {
                 if (isCurrent(questionId) && sameInterpretation())
-                    planCart(questionId, address, items, selected)
+                    returnToReview(questionId)
             },
             cancel = { cancelAndDismiss(questionId, "Your list is saved. Nothing was changed.") },
         ))
         announce(if (originalOnly) "Your original request. Nothing has been added." else
             "Does this change an item? ${proposal?.source?.text}")
+    }
+
+    /** No verified phrase: dictation edits the original at the cursor rather than replacing it. */
+    private fun showWholeMessageRecovery(record: GroceryIntentRecoveryRecord, provider: GroceryIntentProvider) {
+        val quote = GroceryIntentReviewV2Quote(record.instruction, 0, record.instruction.length)
+        showScopedRecoveryRecord(record, provider, emptyList(), quote, kind = GroceryIntentEditKind.WHOLE_MESSAGE)
+        if (record.dirty == null) announce(WHOLE_EDIT_PROMPT)
     }
 
     private fun showIntentEditor(
@@ -1608,10 +1950,7 @@ class SwiggyVoiceOrderCoordinator internal constructor(
             recoveryStore.loadRecovery()?.instruction == instruction)) {
             val record = recoveryStore.openRecovery(instruction)
             if (record == null) cancelAndDismiss(operationId, GroceryIntentScopedRecoverySession.FAILED_SAVE)
-            else {
-                val quote = GroceryIntentReviewV2Quote(instruction, 0, instruction.length)
-                showScopedRecoveryRecord(record, provider, listOf(quote), quote)
-            }
+            else showWholeMessageRecovery(record, provider)
             return
         }
         clearScopedRecovery() // A cancelled whole editor must not reappear on the next host resume.
@@ -1719,6 +2058,17 @@ class SwiggyVoiceOrderCoordinator internal constructor(
         operationGeneration += 1
         val recoveryId = operationGeneration
         val named = activeIntentSelection?.takeIf { !ambiguous && it.contract == GroceryIntentContract.INTERPRETED }?.provider
+        // Bind this one-list choice before dismissal clears the failed interpretation.
+        val signedChoice = if (!ambiguous && standardCartPlanEnabled && !standardServerReviewEnabled) {
+            val failed = activeIntentSelection
+            when {
+                failed == null -> GroceryIntentSelection.Unavailable
+                unavailableForInstallation && failed.contract.disablesProviderOnUnavailable() ->
+                    if (readIntentSelection() == GroceryIntentSelection.Disabled) GroceryIntentSelection.Disabled
+                    else GroceryIntentSelection.Unavailable
+                else -> failed
+            }
+        } else null
         val message = if (ambiguous) {
             "I could not safely understand the whole list. Please check the item names and amounts together. Your list is saved; nothing was added."
         } else if (named != null) {
@@ -1743,9 +2093,13 @@ class SwiggyVoiceOrderCoordinator internal constructor(
                 }
             },
             secondary = if (ambiguous) null else SwiggyStepAction(if (named != null) "Use standard matching for this list" else "Try standard matching") {
-                if (isCurrent(recoveryId)) {
+                if (isCurrent(recoveryId) && hostResumed && !mutationInFlight && !activity.isFinishing && !activity.isDestroyed) {
+                    if (signedChoice != null && (signedChoice == GroceryIntentSelection.Unavailable || readIntentSelection() != signedChoice)) {
+                        cancelAndDismiss(recoveryId, "Matching settings changed. Please review your list again.")
+                        return@SwiggyStepAction
+                    }
                     cancelAndDismiss(recoveryId, "Using standard matching. Please check every suggestion.")
-                    startStandardPreparation(instruction)
+                    startStandardPreparation(instruction, signedChoice)
                 }
             },
             cancel = { cancelAndDismiss(recoveryId, "Your list is saved. Nothing was changed.") },
@@ -1814,15 +2168,21 @@ class SwiggyVoiceOrderCoordinator internal constructor(
 
     fun clearRememberedAddress(): Boolean {
         if (mutationInFlight) return false
+        if (countedShelfFlow != null || standardServerFlow != null || standardPlanNext != null) cancel()
+        forgetAddressForSelection()
+        return true
+    }
+
+    private fun forgetAddressForSelection() {
         selectedAddressId = null
         selectedAddressAtElapsedRealtime = 0L
         selectedAddressNeedsRevalidation = false
         onAddressChanged(null)
-        return true
     }
 
     /** Keep the local choice through auth/network recovery, never treat it as fresh consent. */
     fun requireRememberedAddressRevalidation() {
+        if (!mutationInFlight && (countedShelfFlow != null || standardServerFlow != null || standardPlanNext != null)) cancel()
         if (selectedAddressId != null) selectedAddressNeedsRevalidation = true
     }
 
@@ -1832,6 +2192,7 @@ class SwiggyVoiceOrderCoordinator internal constructor(
 
     /** Detects Beta leaving the foreground, not which other app the user opened. */
     fun onHostPaused() {
+        invalidateServerBasketCall()
         cartPlanRefresh.invalidate()
         reviewedRequest = null
         quantityProposalGate.clear()
@@ -2010,9 +2371,16 @@ class SwiggyVoiceOrderCoordinator internal constructor(
         operationId: Long,
         addresses: List<SwiggyAddress>,
         items: List<ParsedItem>,
+    ) = rankAndChooseAddress(operationId, addresses, AddressNext.Parsed(items))
+
+    private fun rankAndChooseAddress(
+        operationId: Long,
+        addresses: List<SwiggyAddress>,
+        next: AddressNext,
     ) {
         SwiggyMcpClient.fetchRecentAddressIds(activity) { result ->
             onUi(operationId) {
+                if (next is AddressNext.Plan && !standardPlanCurrent(operationId, next)) return@onUi
                 val recentAddressIds = (result as? SwiggyMcpResult.Success)?.value.orEmpty()
                 addressIntelligence.rank(addresses, recentAddressIds) { ranked ->
                     onUi(operationId) {
@@ -2020,7 +2388,7 @@ class SwiggyVoiceOrderCoordinator internal constructor(
                             .mapNotNull { entry -> entry.reason?.let { entry.address.id to it } }
                             .toMap()
                         addressLocationAssessments = ranked.associate { it.address.id to it.locationAssessment }
-                        chooseAddress(operationId, ranked.map(RankedSwiggyAddress::address), items)
+                        presentAddressChoice(operationId, ranked.map(RankedSwiggyAddress::address), next)
                     }
                 }
             }
@@ -2056,7 +2424,19 @@ class SwiggyVoiceOrderCoordinator internal constructor(
         pageIndex: Int = 0,
         allowRememberedAddress: Boolean = true,
         showAllAddresses: Boolean = false,
+    ) = presentAddressChoice(
+        operationId, addresses, AddressNext.Parsed(items), pageIndex, allowRememberedAddress, showAllAddresses,
+    )
+
+    private fun presentAddressChoice(
+        operationId: Long,
+        addresses: List<SwiggyAddress>,
+        next: AddressNext,
+        pageIndex: Int = 0,
+        allowRememberedAddress: Boolean = true,
+        showAllAddresses: Boolean = false,
     ) {
+        if (next is AddressNext.Plan && (!standardPlanCurrent(operationId, next) || standardPlanAddress != null)) return
         val usable = addresses.filter { it.id.isNotBlank() }.distinctBy { it.id }.take(MAX_ADDRESSES)
         if (usable.isEmpty()) {
             finish(operationId, "No saved Swiggy delivery address was found. Add an address in Swiggy, then try again.")
@@ -2090,13 +2470,10 @@ class SwiggyVoiceOrderCoordinator internal constructor(
                             )
                         ),
                         primary = SwiggyStepAction("Deliver here") {
-                            if (isCurrent(operationId)) {
-                                rememberAddress(remembered)
-                                collectRecommendations(operationId, remembered, items)
-                            }
+                            if (isCurrent(operationId)) continueFromAddress(operationId, remembered, next)
                         },
                         secondary = SwiggyStepAction("Change address") {
-                            if (isCurrent(operationId)) chooseAddress(operationId, usable, items, allowRememberedAddress = false, showAllAddresses = true)
+                            if (isCurrent(operationId)) presentAddressChoice(operationId, usable, next, allowRememberedAddress = false, showAllAddresses = true)
                         },
                         tertiary = SwiggyStepAction(activity.getString(R.string.swiggy_step_cancel_list)) {
                             cancelAndDismiss(operationId, "Swiggy cart changes cancelled.")
@@ -2108,7 +2485,8 @@ class SwiggyVoiceOrderCoordinator internal constructor(
                 return
             }
         }
-        clearRememberedAddress()
+        // Internal address selection must not cancel its own still-unsubmitted plan.
+        if (next is AddressNext.Plan) forgetAddressForSelection() else clearRememberedAddress()
 
         // Make the safe default a single, readable recommendation.  Elderly
         // users should be able to accept the address we ranked from current
@@ -2135,17 +2513,14 @@ class SwiggyVoiceOrderCoordinator internal constructor(
                         )
                     ),
                     primary = SwiggyStepAction("Deliver here") {
-                        if (isCurrent(operationId)) {
-                            rememberAddress(suggestedAddress)
-                            collectRecommendations(operationId, suggestedAddress, items)
-                        }
+                        if (isCurrent(operationId)) continueFromAddress(operationId, suggestedAddress, next)
                     },
                     secondary = SwiggyStepAction("Change address") {
                         if (isCurrent(operationId)) {
-                            chooseAddress(
+                            presentAddressChoice(
                                 operationId,
                                 usable,
-                                items,
+                                next,
                                 pageIndex = 0,
                                 allowRememberedAddress = false,
                                 showAllAddresses = true,
@@ -2186,20 +2561,17 @@ class SwiggyVoiceOrderCoordinator internal constructor(
                             swiggyAddressSuggestionDetail(usable[index], index, addressSuggestionReasons) +
                             if (addressLocationAssessments[usable[index].id] == SwiggyLocationAssessment.NOT_MATCHED) " · Not matched to your current area" else "",
                         onClick = {
-                            if (isCurrent(operationId)) {
-                                rememberAddress(usable[index])
-                                collectRecommendations(operationId, usable[index], items)
-                            }
+                            if (isCurrent(operationId)) continueFromAddress(operationId, usable[index], next)
                         },
                     )
                 },
                 primary = if (pageEnd < usable.size) {
                     SwiggyStepAction("Show next ${minOf(SWIGGY_ADDRESS_PAGE_SIZE, usable.size - pageEnd)} addresses") {
                         if (isCurrent(operationId)) {
-                            chooseAddress(
+                            presentAddressChoice(
                                 operationId,
                                 usable,
-                                items,
+                                next,
                                 pageIndex = safePageIndex + 1,
                                 allowRememberedAddress = false,
                                 showAllAddresses = true,
@@ -2210,10 +2582,10 @@ class SwiggyVoiceOrderCoordinator internal constructor(
                 secondary = if (safePageIndex > 0) {
                     SwiggyStepAction("Show previous addresses") {
                         if (isCurrent(operationId)) {
-                            chooseAddress(
+                            presentAddressChoice(
                                 operationId,
                                 usable,
-                                items,
+                                next,
                                 pageIndex = safePageIndex - 1,
                                 allowRememberedAddress = false,
                                 showAllAddresses = true,
@@ -2234,14 +2606,17 @@ class SwiggyVoiceOrderCoordinator internal constructor(
         operationId: Long,
         address: SwiggyAddress,
         items: List<ParsedItem>,
+        privateWindow: SwiggyPrivateShelfWindow? = null,
     ) {
         // A retained semantic hold is not an empty context or permission to
         // fall through to caller-supplied legacy rows, even from a stale UI.
         if (!isCurrent(operationId) || contextHeldDraft != null) return
         clearDraft()
+        privateShelfWindow = privateWindow
         val sourceItems = contextPreparation?.legacyPreparation?.items ?: items
-        val queries = sourceItems.map(::swiggyRecommendationQuery)
-        val strictMatchPhrases = sourceItems.map { it.strictMatchPhrase }
+        val lookup = sourceItems.map(::swiggyCatalogueLookup)
+        val queries = lookup.map { it.first }
+        val strictMatchPhrases = lookup.map { it.second }
         showRecommendationProgress(operationId, address, sourceItems, completedCount = 0)
         fetchRecommendationChunk(
             operationId = operationId,
@@ -2251,6 +2626,7 @@ class SwiggyVoiceOrderCoordinator internal constructor(
             strictMatchPhrases = strictMatchPhrases,
             offset = 0,
             accumulated = mutableListOf(),
+            privateWindow = privateWindow,
         )
     }
 
@@ -2312,8 +2688,10 @@ class SwiggyVoiceOrderCoordinator internal constructor(
         strictMatchPhrases: List<String?>,
         offset: Int,
         accumulated: MutableList<Recommendations>,
+        privateWindow: SwiggyPrivateShelfWindow?,
     ) {
         if (!isCurrent(operationId)) return
+        if (privateWindow != null && !keepPrivateShelf(operationId, privateWindow)) return
         val catalogueSelection = activeIntentSelection
         val interpreted = items.any { it.hasAuditedIntent() }
         if (interpreted && (catalogueSelection == null || !auditedIntentBasketMatches(items))) {
@@ -2330,6 +2708,17 @@ class SwiggyVoiceOrderCoordinator internal constructor(
             draftRecommendations = catalogue
             announce("Preparing one suggested basket for you to review.")
             val preparation = contextPreparation
+            // An opted-in trial must never fall through to the normal cart/plan branch.
+            if (privateWindow != null) {
+                if (preparation != null || interpreted || activity !is LifecycleOwner) {
+                    cancelAndDismiss(operationId, "Your list is saved. Nothing was changed.")
+                } else prepareStandardShelf(operationId, address, items, catalogue, catalogueSelection, privateWindow)
+                return
+            }
+            if (preparation == null && !interpreted && activity is LifecycleOwner) {
+                prepareStandardShelf(operationId, address, items, catalogue, catalogueSelection)
+                return
+            }
             val assessedItems = if (preparation != null) {
                 val basket = GroceryIntentContextBasket.create(preparation, catalogue)
                 if (basket == null) {
@@ -2347,13 +2736,14 @@ class SwiggyVoiceOrderCoordinator internal constructor(
         }
         val end = minOf(offset + SWIGGY_RECOMMENDATION_BATCH_SIZE, queries.size)
         val batchQueries = queries.subList(offset, end)
-        SwiggyMcpClient.fetchRecommendationBatch(
+        readShelfBatch.read(
             context = activity,
             addressId = address.id,
             queries = batchQueries,
             strictMatchPhrases = strictMatchPhrases.subList(offset, end),
             ingredientProofs = items.subList(offset, end).map { it.ingredientProvenance },
-            sourceItems = items.takeIf { interpreted },
+            sourceItems = if (interpreted) items else standardShelfSourceWindow(items.subList(offset, end),privateWindow != null),
+            standardPhysicalEvidence = !interpreted && standardMerchandiseEvidenceNeeded(items.subList(offset, end), privateWindow != null),
             sourceOffset = offset.takeIf { interpreted && (offset > 0 || end < items.size) },
             sellerAssessmentProvider = contextProvider,
         ) { result ->
@@ -2373,11 +2763,107 @@ class SwiggyVoiceOrderCoordinator internal constructor(
                                 strictMatchPhrases,
                                 offset = end,
                                 accumulated = accumulated,
+                                privateWindow = privateWindow,
                             )
                         }
                     }
                     is SwiggyMcpResult.Failure -> fail(operationId, result)
                 }
+            }
+        }
+    }
+
+    /** CPU-only projection. A delayed result never owns the cart or revives a stopped shopping session. */
+    private fun prepareStandardShelf(operationId: Long, address: SwiggyAddress, items: List<ParsedItem>,
+        catalogue: List<Recommendations>, selection: GroceryIntentSelection.Enabled?) =
+        prepareStandardShelf(operationId, address, items, catalogue, selection, null)
+
+    private fun prepareStandardShelf(operationId: Long, address: SwiggyAddress, items: List<ParsedItem>,
+        catalogue: List<Recommendations>, selection: GroceryIntentSelection.Enabled?, privateWindow: SwiggyPrivateShelfWindow?) {
+        val host = activity as LifecycleOwner
+        val rows = items.toList()
+        val window = catalogue.map { it.copy(candidates = it.candidates.toList()) }
+        val skipped = draftSkipped.toSet()
+        val remembered = selectedAddressId
+        val addressTime = selectedAddressAtElapsedRealtime
+        val needsRecheck = selectedAddressNeedsRevalidation
+        if (!hostResumed || remembered != address.id || needsRecheck) {
+            cancelAndDismiss(operationId, "Your list is saved. Nothing was changed.")
+            return
+        }
+        cartPlanRefresh.invalidate()
+        reviewedRequest = null
+        quantityProposalGate.clear()
+        standardShelf = null
+        standardShelfJob?.cancel()
+        fun mayPublish(): Boolean {
+            if (!isCurrent(operationId) || !hostResumed || activity.isFinishing || activity.isDestroyed || mutationInFlight) return false
+            if (!hasCurrentIntentConsent(operationId, selection)) return false
+            if (draftRecommendations === catalogue && skipped == draftSkipped && selectedAddressId == remembered &&
+                selectedAddressAtElapsedRealtime == addressTime && selectedAddressNeedsRevalidation == needsRecheck &&
+                contextPreparation == null) return true
+            cancelAndDismiss(operationId, "Your list is saved. Nothing was changed.")
+            return false
+        }
+        standardShelfJob = host.lifecycleScope.launch {
+            try {
+                val prepared = withContext(Dispatchers.Default) {
+                    beforeStandardShelfProjection()
+                    val checked = rows.mapIndexed { i, row -> ensureActive(); assessSwiggyIntentQuantity(row, window[i]) }
+                    val decisions = checked.mapIndexed { i, row ->
+                        swiggyEligibleDisplayOffers(row, window[i], Int.MAX_VALUE) { ensureActive() }
+                    }
+                    val offers = decisions.map { row -> row.map { it.offer } }
+                    val held = rows.indices.filter { it !in skipped && offers[it].isEmpty() }
+                    val listed = held.associateWith { i -> ensureActive(); swiggySaleUnitReviewOffers(checked[i], window[i]) }
+                        .filterValues { it.isNotEmpty() }
+                    val display = if (privateWindow != null)
+                        privateStandardReviewLines(checked, packReviewLines(checked, window, offers, listed, emptyMap(), skipped,
+                            { i, offer -> decisions[i].first { it.offer === offer }.units }, { ensureActive() }))
+                    else if (listedSaleUnitPreview || offers.any { it.size > 1 })
+                        packReviewLines(checked, window, offers, listed, emptyMap(), skipped,
+                            { i, offer -> decisions[i].first { it.offer === offer }.units }, { ensureActive() }) else emptyList()
+                    val ambiguous = display.filter { !it.saleUnitOnly && it.offers.size > 1 && it.selected == null }.map { it.index }.toSet()
+                    val editionMetrics = BuildConfig.BETA_NAMED_METRIC_PREVIEW && BuildConfig.BETA_SHARED_SELLER_FACT_PREVIEW
+                    val mayRequest = privateWindow?.next != null && (if (display.any { it.needsChoice })
+                        SwiggyStandardFirstPreview.canSupplement(checked, catalogue, display, BuildConfig.BETA_NAMED_METRIC_PREVIEW,editionMetrics)
+                    else SwiggyStandardFirstPreview.shouldRequest(checked, catalogue, display, BuildConfig.BETA_NAMED_METRIC_PREVIEW,editionMetrics))
+                    val ordinary = if (privateWindow != null) privateListedAlternatives(checked,window,display) else display
+                    if (BuildConfig.DEBUG && privateWindow != null) {
+                        window.forEachIndexed { i, shelf ->
+                            val found = shelf.candidates
+                            val shape = if (BuildConfig.BETA_NAMED_METRIC_PREVIEW && BuildConfig.BETA_SHARED_SELLER_FACT_PREVIEW &&
+                                !BuildConfig.BETA_SWIGGY_CHECKOUT_ENABLED)
+                                try { privateShelfShapeCounts(checked[i],shelf).entries.joinToString(" ") { (key,n) -> "$key=$n" } }
+                                catch (_: RuntimeException) { "shape_unavailable=1" }
+                                else ""
+                            Log.i("BetaAgent", "PRIVATE_SHELF_SHAPE row=$i found=${found.size}" +
+                                " priced=${found.count { it.catalogueUnitPrice?.belongsTo(it) == true }}" +
+                                " identity=${found.count { it.catalogueListingIdentity != null }}" +
+                                " quantity=${found.count { !it.catalogueQuantityFields().isNullOrEmpty() }}" +
+                                " eligible=${offers[i].size} visible=${ordinary[i].offers.size}" +
+                                " searchUnavailable=${shelf.searchProductsUnavailable} unverified=${shelf.catalogueMatchUnverified} $shape")
+                        }
+                    }
+                    StandardShelf(catalogue, checked, offers, listed, ambiguous, if (mayRequest) display else ordinary,
+                        addressTime, selection, mayRequest, ordinary)
+                }
+                if (!mayPublish()) return@launch
+                standardShelf = prepared
+                if (privateWindow != null) {
+                    if (!keepPrivateShelf(operationId, privateWindow)) return@launch
+                    previewOnlyShelf = catalogue
+                    if (prepared.mayRequestPreview && privateWindow.next != null && privateWindow.takeLookup(monotonicNow())) {
+                        requestServerBasket(operationId, address, privateWindow.next, prepared, privateWindow)
+                    } else showPrivateStandardShelf(operationId, privateWindow, prepared)
+                    return@launch
+                }
+                chooseCandidate(operationId, address, prepared.rows, catalogue, 0, mutableListOf(), eligible = prepared.offers)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                if (mayPublish())
+                    finish(operationId, "Beta could not match these choices to your request. Nothing was changed.")
             }
         }
     }
@@ -2390,22 +2876,58 @@ class SwiggyVoiceOrderCoordinator internal constructor(
         index: Int,
         selected: MutableList<RequestedItem>,
         forceQuestion: Boolean = false,
+        eligible: List<List<RecommendationCandidate>>? = null,
     ) {
         if (!isCurrent(operationId)) return
         cartPlanRefresh.invalidate()
         reviewedRequest = null
         quantityProposalGate.clear()
+        // Decide across the complete basket before rank, a held row or a previous
+        // default can silently settle a choice between different sale sizes.
+        val prepared = standardShelf?.takeIf { it.catalogue === recommendations && it.owns(items) }
+        if (prepared != null && !hasCurrentIntentConsent(operationId, prepared.selection)) return
+        if (prepared != null && (draftRecommendations !== recommendations || selectedAddressId != address.id ||
+                selectedAddressAtElapsedRealtime != prepared.addressTime || selectedAddressNeedsRevalidation || !hostResumed ||
+                mutationInFlight || contextPreparation != null || activity.isFinishing || activity.isDestroyed)) {
+            cancelAndDismiss(operationId, "Your list is saved. Nothing was changed.")
+            return
+        }
+        val shelf = prepared?.offers ?: eligible ?: items.mapIndexed { i, row -> usableCandidates(i, row, recommendations[i], Int.MAX_VALUE) }
+        if (index == 0 && !forceQuestion) {
+            val listed = prepared?.listed?.filterKeys { it !in draftSkipped } ?: if (contextPreparation != null) emptyMap() else items.indices
+                .filter { it !in draftSkipped && shelf[it].isEmpty() }
+                .associateWith { swiggySaleUnitReviewOffers(items[it], recommendations[it]) }.filterValues { it.isNotEmpty() }
+            if (listed.isNotEmpty() && !listedSaleUnitPreview) {
+                // The shopper must explicitly omit held rows. Recompute the remaining shelf after that choice.
+                showNoSubstitution(operationId, address, items, recommendations)
+                return
+            }
+            val completePrivateShelf = listedSaleUnitPreview && items.indices.all { it in draftSkipped || shelf[it].isNotEmpty() }
+            // These offers are proposals for the shopper, never eligible candidates for planning.
+            // Keep even an empty row so a failed match cannot disappear from the basket review.
+            val readings = if (!listedSaleUnitPreview || contextPreparation != null) emptyMap() else items.indices
+                .filter { it !in draftSkipped && shelf[it].isEmpty() && items[it].auditedIntent() != null }
+                .associateWith { swiggyProductReadingReviewOffers(items[it], recommendations[it]) }
+            val ambiguous = prepared?.ambiguous?.any { it !in draftSkipped } ?: items.indices.any { i -> i !in draftSkipped && shelf[i].size > 1 &&
+                    swiggyAutomaticPackChoice(items[i], shelf[i], recommendations[i].suggested) == null }
+            if (completePrivateShelf || readings.isNotEmpty() || listed.isNotEmpty() || ambiguous) {
+                previewOnlyShelf = recommendations
+                showInlinePackReview(operationId, items, prepared?.lines?.filter { it.index !in draftSkipped }
+                    ?: packReviewLines(items, recommendations, shelf, listed, readings))
+                return
+            }
+        }
         if (index >= items.size) {
             planCart(operationId, address, items, selected)
             return
         }
         if (index in draftSkipped) {
-            chooseCandidate(operationId, address, items, recommendations, index + 1, selected)
+            chooseCandidate(operationId, address, items, recommendations, index + 1, selected, eligible = shelf)
             return
         }
         val item = items[index]
         val recommendation = recommendations[index]
-        val usable = usableCandidates(index, item, recommendation)
+        val usable = shelf[index].take(SWIGGY_MAX_CANDIDATES)
         if (usable.isEmpty()) {
             showNoSubstitution(
                 operationId = operationId,
@@ -2427,11 +2949,12 @@ class SwiggyVoiceOrderCoordinator internal constructor(
                 return
             }
             selected += preview
-            chooseCandidate(operationId, address, items, recommendations, index + 1, selected)
+            chooseCandidate(operationId, address, items, recommendations, index + 1, selected, eligible = shelf)
             return
         }
 
         val preferred = swiggyDefaultSuggestion(item, usable, recommendation.suggested)
+        val displayed = prepared?.lines?.firstOrNull { it.index == index && !it.saleUnitOnly }
         val caption = "Which ${item.query} do you want?"
         stepDialog.show(
             SwiggyStepScreen(
@@ -2439,13 +2962,21 @@ class SwiggyVoiceOrderCoordinator internal constructor(
                 title = caption,
                 message = "Choose a replacement, or keep the suggestion. Your other items stay the same; nothing is added until you confirm the whole basket.",
                 caption = caption,
-                choices = usable.map { candidate ->
+                choices = usable.mapIndexed { position, candidate ->
+                    val packDetail = if (item.quantity is Quantity.Weight || item.quantity is Quantity.Volume) {
+                        val n = displayed?.takeIf { it.offers.getOrNull(position) === candidate }?.quantities?.getOrNull(position)
+                            ?: swiggyRequestedCartQuantity(item, candidate)
+                        "${n} pack(s) for your requested amount"
+                    } else null
                     SwiggyStepChoice(
                         title = candidate.label,
-                        detail = listOfNotNull(swiggyCandidateDetail(candidate), if (item.quantity is Quantity.Weight || item.quantity is Quantity.Volume) "${swiggyRequestedCartQuantity(item, candidate)} pack(s) for your requested amount" else null).joinToString(" · ").ifBlank { null },
+                        detail = listOfNotNull(swiggyCandidateDetail(candidate), packDetail).joinToString(" · ").ifBlank { null },
                         badge = if (candidate === preferred) "Suggested" else null,
                         onClick = {
                             if (isCurrent(operationId)) {
+                                val previous = draftCandidates[index] ?: preferred
+                                BetaTelemetry.instance?.logReviewEdit(ReviewEditKind.PRODUCT,
+                                    previous.spinId != candidate.spinId || previous.skuId != candidate.skuId)
                                 draftCandidates[index] = candidate
                                 chooseCandidate(++operationGeneration, address, items, recommendations, 0, mutableListOf())
                             }
@@ -2457,6 +2988,9 @@ class SwiggyVoiceOrderCoordinator internal constructor(
                 } else null,
                 secondary = SwiggyStepAction("Keep the suggestion") {
                     if (isCurrent(operationId)) {
+                        val previous = draftCandidates[index] ?: preferred
+                        BetaTelemetry.instance?.logReviewEdit(ReviewEditKind.PRODUCT,
+                            previous.spinId != preferred.spinId || previous.skuId != preferred.skuId)
                         draftCandidates[index] = preferred
                         chooseCandidate(++operationGeneration, address, items, recommendations, 0, mutableListOf())
                     }
@@ -2468,6 +3002,1006 @@ class SwiggyVoiceOrderCoordinator internal constructor(
             )
         )
         announce(caption)
+    }
+
+    // A preview is deliberately terminal with respect to cart planning. Tapping and
+    // speaking both replace the same immutable selection against the same shelf.
+    private fun packReviewLines(
+        items: List<ParsedItem>, recommendations: List<Recommendations>, shelf: List<List<RecommendationCandidate>>,
+        listed: Map<Int, List<RecommendationCandidate>>,
+        readings: Map<Int, List<SwiggyProductReadingOffer>>,
+        skipped: Set<Int> = draftSkipped,
+        previewUnits: (Int, RecommendationCandidate) -> Int? = { i, offer ->
+            if (contextPreparation != null) contextBasket?.preview(i, offer)?.quantity
+            else runCatching { swiggyPreviewItemFromParsedItem(offer, items[i]).quantity }.getOrNull()
+        },
+        checkpoint: () -> Unit = {},
+    ): List<SwiggyPackReviewLine> = items.indices.filterNot(skipped::contains).map { i ->
+            checkpoint()
+            val item = items[i]
+            val saleUnitOnly = i in listed
+            val reading = readings[i]
+            val offers = reading?.map { it.candidate } ?: listed[i] ?: shelf[i]
+            val automatic = if (saleUnitOnly || reading != null) null else swiggyAutomaticPackChoice(item, offers, recommendations[i].suggested)
+            val quantities = reading?.map { it.units } ?: offers.map { offer ->
+                if (saleUnitOnly) 1 else previewUnits(i,offer)
+            }
+            SwiggyPackReviewLine(i, displayItem(item), offers, automatic, reading != null || saleUnitOnly || offers.size > 1,
+                offers.mapIndexed { j, offer ->
+                    val units = quantities[j]
+                    val description = listOfNotNull(offer.label, offer.variant?.takeIf { it.isNotBlank() && !offer.label.endsWith(it) }).joinToString(" · ")
+                    val price = if (units == null) "Quantity not verified."
+                        else swiggyPackPriceLine(units, offer, swiggyOfferedPackMeasure(item, offer))
+                    "$description — $price"
+                }, quantities, saleUnitOnly = saleUnitOnly, originalProductRequest = reading?.let { item.rawText },
+                productReadings = reading.orEmpty())
+        }
+
+    private fun showInlinePackReview(
+        operationId: Long, items: List<ParsedItem>, lines: List<SwiggyPackReviewLine>, notice: String? = null,
+        announceScreen: Boolean = true,
+        privateWindow: SwiggyPrivateShelfWindow? = null,
+    ) {
+        if (!isCurrent(operationId)) return
+        if (privateWindow != null && !keepPrivateShelf(operationId, privateWindow)) return
+        if (lines.isEmpty()) {
+            finish(operationId, "All items removed from this preview. Your Swiggy cart was not changed.")
+            return
+        }
+        fun choose(expectedId: Long, index: Int, candidate: RecommendationCandidate?) {
+            if (!isCurrent(expectedId)) return
+            if (privateWindow != null && !keepPrivateShelf(expectedId, privateWindow)) return
+            val row = lines.singleOrNull { it.index == index } ?: return
+            if (candidate != null && (!row.needsChoice || row.offers.count {
+                    if (privateWindow == null) it == candidate else it === candidate } != 1)) return
+            if (candidate != null && row.originalProductRequest != null) {
+                val i = row.offers.indexOf(candidate)
+                val receipt = row.productReadings.singleOrNull { it.belongsTo(items[index], candidate) } ?: return
+                if (!row.canChooseIdentityOffer(i) || receipt.units != row.quantities[i] ||
+                    previewOnlyShelf !== draftRecommendations) return
+            }
+            if (candidate == null) BetaTelemetry.instance?.logReviewEdit(ReviewEditKind.REMOVAL, true)
+            else if (row.selected != null) BetaTelemetry.instance?.logReviewEdit(ReviewEditKind.PRODUCT,
+                row.selected.spinId != candidate.spinId || row.selected.skuId != candidate.skuId)
+            val next = if (candidate == null) lines.filterNot { it.index == index }
+                else lines.map { if (it.index == index) it.copy(selected = candidate) else it }
+            val echo = if (candidate == null) "${row.label} removed from the preview."
+                else if (row.saleUnitOnly) "${row.label}: one sale unit selected. The physical container count is not confirmed."
+                else "${row.label}: ${row.optionLabels[row.offers.indexOf(candidate)]} selected."
+            showInlinePackReview(++operationGeneration, items, next, echo, privateWindow = privateWindow)
+        }
+        val screen = swiggyInlinePackReviewScreen(lines, { index, candidate -> choose(operationId, index, candidate) }, onSpeak = {
+            if (isCurrent(operationId) && (privateWindow == null || keepPrivateShelf(operationId, privateWindow))) {
+                // Starting the microphone consumes the old dialog action. Open a new interactive
+                // preview so a tap can supersede the pending transcript, without reading over it.
+                val listeningId = ++operationGeneration
+                showInlinePackReview(listeningId, items, lines, notice, announceScreen = false, privateWindow = privateWindow)
+                onScopedVoiceRequested voiceReply@{ text ->
+                    if (!isCurrent(listeningId) || privateWindow != null && !keepPrivateShelf(listeningId, privateWindow)) return@voiceReply
+                    val spoken = text?.let { swiggySpokenReviewChoice(it, lines, lines.associate { row ->
+                        row.index to items[row.index].query
+                    }) }
+                    if (spoken != null) choose(listeningId, spoken.first, spoken.second)
+                    else showInlinePackReview(++operationGeneration, items, lines,
+                        "No item changed. Tap a size or say the item name and size.", privateWindow = privateWindow)
+                }
+            }
+        }, onCancel = { cancelAndDismiss(operationId, "Your Swiggy cart was not changed.") }, notice = notice,
+            onEdit = { editOriginalList(operationId) }, showPricedSubtotal = privateWindow != null)
+        val edit = { editOriginalList(operationId) }
+        val sourceRows = interpretationReviewRows(operationId) { id -> showInlinePackReview(id, items, lines, notice, privateWindow = privateWindow) }
+        stepDialog.show(screen.copy(rows = sourceRows + reviewNotes(edit) + screen.rows))
+        if (announceScreen) announce(notice ?: screen.caption)
+    }
+
+    private fun editOriginalList(operationId: Long) {
+        if (isCurrent(operationId) && !mutationInFlight) {
+            cancelAndDismiss(operationId, "Your list is ready to edit. Nothing was changed.")
+            onEditRequest()
+        }
+    }
+
+    private fun reviewNotes(edit: () -> Unit): List<SwiggyStepRow> =
+        groceryIntentFulfillmentReviewRows(intentReviewGate.fulfillmentConstraints) + intentReviewGate.sharedGroupNotes.map { note ->
+            SwiggyStepRow(title = "Shared request", detail = note, badge = "Check with the items below")
+        } + intentReviewGate.unresolvedText.map { text ->
+            SwiggyStepRow(title = text,
+                detail = "Beta could not verify how these words were used. Check them against the items below. If anything is missing or wrong, edit your list.",
+                badge = "Please check this wording", tone = SwiggyStepTone.AMBER, action = SwiggyStepAction("Edit your list", edit))
+        } + groceryIntentExcludedReviewRows(intentReviewGate.excludedText, edit)
+
+    private fun explicitServerSelection(selection: GroceryIntentSelection): GroceryIntentSelection.Enabled? {
+        if (!serverBasketReviewEnabled) return null
+        val enabled = selection as? GroceryIntentSelection.Enabled ?: return null
+        if (enabled.shopperPreview || enabled.contract != GroceryIntentContract.INTERPRETED) return null
+        if (enabled.provider.requestValue !in SWIGGY_SERVER_BASKET_PROVIDERS) return null
+        return enabled
+    }
+
+    private fun invalidateServerBasketCall() {
+        serverFlight = null
+        serverReceipt = null
+    }
+
+    private fun nextServerFlightId(): Long {
+        serverFlightSerial = Math.addExact(serverFlightSerial, 1L)
+        return serverFlightSerial
+    }
+
+    private fun serverCallAuthorized(flight: SwiggyServerBasketFlight): Boolean {
+        if (!isCurrent(flight.operationId) || !hostResumed || mutationInFlight) return false
+        if (activity.isFinishing || activity.isDestroyed) return false
+        if (serverInstruction != flight.instruction || selectedAddressId != flight.addressId) return false
+        privateShelfWindow?.let { window ->
+            val permission = window.next ?: return false
+            if (selectedAddressNeedsRevalidation || selectedAddressAtElapsedRealtime != window.addressTime ||
+                window.address != flight.addressId || permission.originalInstruction != flight.instruction ||
+                permission.selection != flight.selection || !window.fresh(monotonicNow())) return false
+        }
+        val selection = explicitServerSelection(readIntentSelection()) ?: return false
+        return selection == flight.selection && activeIntentSelection == selection
+    }
+
+    private fun serverReceiptAuthorized(receipt: SwiggyServerBasketReceipt): Boolean {
+        if (serverFlight != null || serverReceipt !== receipt) return false
+        if (!serverCallAuthorized(receipt.flight)) return false
+        return SwiggyServerBasketBinding.responseMatches(receipt.flight, receipt.review) &&
+            SwiggyServerBasketBinding.withinTtl(
+                receipt.flight.sentAtElapsedRealtime, receipt.review.expiresInSeconds, monotonicNow(),
+            )
+    }
+
+    /** Changing the composer invalidates the submitted revision even when its replacement is later undone. */
+    internal fun onStandardDraftChanged(words: String) {
+        if (!mutationInFlight && (standardServerFlow?.let { it.words != words } == true ||
+                standardPlanNext?.let { it.words != words } == true)) {
+            cancelAndDismiss(operationGeneration, "Your list changed. Review it again when you're ready.")
+        }
+    }
+
+    private fun standardPlanCurrent(id: Long, next: AddressNext.Plan): Boolean {
+        if (!isCurrent(id) || !hostResumed || mutationInFlight || activity.isFinishing || activity.isDestroyed ||
+            standardPlanNext !== next) return false
+        if (next.isCurrent(readIntentSelection())) return true
+        cancelAndDismiss(id, "Matching settings changed. Please review your list again.")
+        return false
+    }
+
+    private fun currentStandardReceipt(id: Long, address: String, token: String): StandardCartReceipt? {
+        val next = standardPlanNext ?: return null
+        val receipt = standardPlanReceipt ?: return null
+        val reviewId = standardPlanReviewId ?: return null
+        return receipt.takeIf { standardPlanCurrent(id,next) && standardPlanFlight == null &&
+            selectedAddressId == address && standardPlanAddress == address && !selectedAddressNeedsRevalidation &&
+            isRememberedSwiggyAddressFresh(selectedAddressAtElapsedRealtime,monotonicNow(),ADDRESS_CONFIRMATION_TTL_MS) &&
+            it.permitsApply(next.words,address,reviewId,token,standardPlanSent,monotonicNow(),System.currentTimeMillis()/1000) }
+    }
+
+    private fun beginStandardCartPlan(id: Long, next: AddressNext.Plan) {
+        if (!StandardCartReceipt.reviewableWords(next.words)) {
+            cancelAndDismiss(id,"Please edit your list so every item can be read clearly. Nothing was added.")
+            return
+        }
+        standardPlanNext = next
+        if (!standardPlanCurrent(id, next)) return
+        val cancel = { cancelAndDismiss(id,"Your list is saved. Nothing was added.") }
+        stepDialog.show(SwiggyStepScreen("Your list","Checking your delivery address","Nothing has been added.","",cancel=cancel))
+        SwiggyMcpClient.fetchAddresses(activity) { result -> onUi(id) {
+            if (!standardPlanCurrent(id,next)) return@onUi
+            when (result) {
+                is SwiggyMcpResult.Success -> rankAndChooseAddress(id,result.value,next)
+                is SwiggyMcpResult.Failure -> fail(id,result)
+            }
+        } }
+    }
+
+    private fun fetchShopperPreview(id: Long, address: SwiggyAddress, next: AddressNext.Plan, grant: GroceryIntentSelection.Enabled) {
+        if (!standardPlanCurrent(id, next) || !grant.shopperPreview) return
+        val cancel = { cancelAndDismiss(id, "Your list is saved. Nothing was added.") }
+        val consentVersion = grant.shopperConsentVersion ?: return cancel()
+        val request = shopperSession.begin(next.words, address.id, grant.provider.requestValue,
+            consentVersion, grant.revision, monotonicNow()) ?: return cancel()
+        standardPlanAddress = address.id
+        stepDialog.show(SwiggyStepScreen("Your list", "Finding your items", "Nothing will be added.", "", cancel = cancel))
+        SwiggyMcpClient.shopperPreview(activity, request) { result ->
+            onUi(id) {
+                val now = monotonicNow()
+                if (!standardPlanCurrent(id, next)) return@onUi
+                val current = readIntentSelection() as? GroceryIntentSelection.Enabled
+                if (current?.shopperPreview != true || !shopperSession.take(request, next.words, selectedAddressId.orEmpty(),
+                        current.provider.requestValue, current.shopperConsentVersion, current.revision, now) ||
+                    selectedAddressNeedsRevalidation || !isRememberedSwiggyAddressFresh(
+                        selectedAddressAtElapsedRealtime, now, ADDRESS_CONFIRMATION_TTL_MS)) {
+                    cancel()
+                    return@onUi
+                }
+                if (result is SwiggyMcpResult.Failure) fail(id, result)
+                else presentShopperPreview(id, address, next, (result as SwiggyMcpResult.Success).value)
+            }
+        }
+    }
+
+    private fun presentShopperPreview(id: Long, address: SwiggyAddress, next: AddressNext.Plan,
+                                      receipt: ShopperPreviewReceipt) {
+        if (!standardPlanCurrent(id, next) || next.shopper == null) return
+        val close = { completeAndDismiss(id, "Preview closed. Your Swiggy cart was not changed.") }
+        val screen = shopperPreviewScreen(receipt, swiggySpokenAddressConfirmation(address), close)
+        stepDialog.show(screen)
+        announce(screen.standardReviewAnnouncement())
+    }
+
+    private fun fetchStandardCartPlan(id: Long, address: SwiggyAddress, next: AddressNext.Plan) {
+        if (!standardPlanCurrent(id, next)) return
+        val flight = java.util.UUID.randomUUID().toString()
+        standardPlanFlight = flight
+        standardPlanReviewId = null
+        standardPlanReceipt = null
+        standardPlanSent = monotonicNow()
+        standardPlanAddress = address.id
+        val returning=manualReturn
+        manualReturn=null
+        learningBasket=returning?.takeIf{it.address==address.id}?.basket ?: BasketLearning.uuid()
+        manualBase=returning?.takeIf{it.address==address.id && it.source!=next.words}?.review
+        val cancel = { cancelAndDismiss(id,"Your list is saved. Nothing was added.") }
+        stepDialog.show(SwiggyStepScreen("Your list","Checking the exact cart changes",
+            "Beta is checking your list and your current Swiggy cart. Nothing has been added.","",cancel=cancel))
+        val receive:SwiggyCallback<StandardCartReceipt> = { result -> onUi(id) {
+            if (standardPlanFlight != flight) return@onUi
+            standardPlanFlight = null
+            if (!standardPlanCurrent(id,next) || standardPlanAddress != address.id || selectedAddressId != address.id ||
+                selectedAddressNeedsRevalidation || !isRememberedSwiggyAddressFresh(selectedAddressAtElapsedRealtime,
+                    monotonicNow(),ADDRESS_CONFIRMATION_TTL_MS) || !SwiggyServerBasketBinding.withinTtl(standardPlanSent,90,monotonicNow())) {
+                cancel(); return@onUi
+            }
+            if (result is SwiggyMcpResult.Failure) { fail(id,result); return@onUi }
+            val receipt = (result as SwiggyMcpResult.Success).value
+            if (!receipt.belongsTo(next.words,address.id,flight)) {
+                cancelAndDismiss(id,"This review did not match your submitted list and delivery address. Nothing was added.")
+                return@onUi
+            }
+            val plan = receipt.plan
+            if (plan != null && !receipt.fresh(standardPlanSent,monotonicNow(),System.currentTimeMillis()/1000)) {
+                cancel(); return@onUi
+            }
+            val base=manualBase; manualBase=null
+            BasketLearning.send(activity,BasketEvent.review(learningBasket,flight,base))
+            presentStandardReceipt(id,address,next,flight,receipt)
+        } }
+        if(fetchStandardPlan!=null)fetchStandardPlan.invoke(next.words,address.id,flight,receive)
+        else SwiggyMcpClient.standardCartPlan(activity,next.words,address.id,flight,receive,learningBasket)
+    }
+
+    private fun presentStandardReceipt(id:Long,address:SwiggyAddress,next:AddressNext.Plan,flight:String,receipt:StandardCartReceipt) {
+            if (!standardPlanCurrent(id, next)) return
+            standardPlanReceipt=receipt
+            standardPlanReviewId=flight
+            val plan=receipt.plan
+            val cancel = { cancelAndDismiss(id,"Your list is saved. Nothing was added.") }
+            fun validReview()=standardPlanCurrent(id,next) && selectedAddressId==address.id &&
+                !selectedAddressNeedsRevalidation && standardPlanReceipt===receipt && standardPlanReviewId==flight && standardPlanFlight==null
+            val edit = {
+                if(validReview()){
+                    manualReturn=BasketEdit(learningBasket,flight,next.words,address.id)
+                    editOriginalList(id)
+                }
+            }
+            val instructionRow=SwiggyStepRow("Change something (optional)","Type or speak a change, then choose Show changes.",
+                changeField=BasketChangeField(onScopedVoiceRequested) { instruction ->
+                    if(validReview()) reviseStandardReceipt(id,address,next,flight,receipt,instruction)
+                })
+            val itemRows=receipt.itemReviewRows().mapIndexed { i,row ->
+                if(receipt.rows[i].offer==null) row else row.copy(reportField=BasketReportField(receipt.rows[i].offer!!.name){reason->
+                        if(validReview()) BasketLearning.send(activity,BasketEvent.wrong(learningBasket,flight,i,reason),true){ok->
+                            onUi(id){ announce(if(ok)"Thank you. Your report was sent. Your cart is unchanged."
+                                else "The report was not delivered yet. Your cart is unchanged.") }
+                        }
+                })
+            }
+            val selectedRows = receipt.rows.filter { it.status == "selected" }
+            val rows = listOfNotNull(SwiggyStepRow(title="Delivery address",detail=address.label),
+                SwiggyStepRow(title="Your list",detail=next.words,action=SwiggyStepAction("Edit your list",edit)),
+                selectedRows.takeIf { it.isNotEmpty() }?.let { selected ->
+                    SwiggyStepRow(title="Estimated price of items to add",detail=showSwiggyRupees(selected
+                        .sumOf { it.offer!!.units * it.offer.price }) +
+                        " at the listed prices. This is not a checkout total or price guarantee.")
+                }) + itemRows + if(receipt.editProof!=null) listOf(instructionRow) else emptyList()
+            if (plan == null || !plan.cartMutationEnabled) {
+                val screen = SwiggyStepScreen("Your list","Your grocery list",
+                    if (plan == null) "No items selected. Nothing was added." else "Cart updates are disabled. This is a preview only.",
+                    "",rows=rows,primary=SwiggyStepAction("Edit your list",edit),secondary=SwiggyStepAction("Done",cancel),cancel=cancel)
+                stepDialog.show(screen); announce(screen.standardReviewAnnouncement()); return
+            }
+            standardPlanReceipt = receipt
+            standardPlanReviewId = flight
+            val request = SwiggyCartReviewRequest.fromStandardPlan(receipt)
+            // One grouped confirmation for the selected packs, prices and any omitted rows.
+            intentReviewGate.prepare(listOf("Review all pack amounts and any unselected items."))
+            showFinalCartReview(id,address,request,plan,rows,onChangeAddress={
+                if (validReview()) {
+                    val fresh = ++operationGeneration
+                    clearDraft()
+                    clearRememberedAddress()
+                    beginStandardCartPlan(fresh, next.revised(next.words))
+                }
+            },onApply={ token ->
+                if (currentStandardReceipt(id,address.id,token) !== receipt) {
+                    cancelAndDismiss(id,"This cart review expired or changed. Please review the list again. Nothing was added.")
+                } else {
+                    learningApply=token to learningBasket
+                    applyBoundPlan(id,token,address,request.requestedItems,
+                    resolve={ currentStandardReceipt(id,address.id,token)?.let(SwiggyCartReviewRequest::fromStandardPlan) },
+                    onAddressMismatch={ cancelAndDismiss(id,"Your delivery address changed. Please review your list again.") })
+                }
+            },onEditAmounts=edit)
+            announce("Please check your delivery address, each pack, quantity and price. Only selected items will be added after confirmation.")
+    }
+
+    private fun reviseStandardReceipt(id:Long,address:SwiggyAddress,previous:AddressNext.Plan,previousId:String,
+                                      receipt:StandardCartReceipt,instruction:String) {
+        val request=BasketLearning.uuid()
+        val sent=monotonicNow()
+        val priorSent=standardPlanSent
+        standardPlanFlight=request
+        BasketLearning.send(activity,BasketEvent.requested(learningBasket,request))
+        fun restoreOriginal(){
+            if(!standardPlanCurrent(id,previous))return
+            if(selectedAddressId!=address.id || selectedAddressNeedsRevalidation ||
+                !isRememberedSwiggyAddressFresh(selectedAddressAtElapsedRealtime,monotonicNow(),ADDRESS_CONFIRMATION_TTL_MS)) {
+                cancelAndDismiss(id,"Please review the address again. Your list is saved.");return
+            }
+            manualReturn=BasketEdit(learningBasket,previousId,previous.words,address.id)
+            fetchStandardCartPlan(id,address,previous)
+        }
+        stepDialog.show(SwiggyStepScreen("Your list","Updating your suggestions","Nothing has been added.","",
+            cancel={if(standardPlanFlight==request) cancelAndDismiss(id,"Your original list is saved. Review it again when ready.")}))
+        SwiggyMcpClient.reviseStandardCart(activity,previous.words,address.id,previousId,receipt,instruction,
+            request,learningBasket){result->onUi(id){
+            if(standardPlanFlight!=request)return@onUi
+            standardPlanFlight=null
+            if(!standardPlanCurrent(id,previous) || selectedAddressId!=address.id || selectedAddressNeedsRevalidation ||
+                !isRememberedSwiggyAddressFresh(selectedAddressAtElapsedRealtime,monotonicNow(),ADDRESS_CONFIRMATION_TTL_MS)) {
+                cancelAndDismiss(id,"Please review your saved list again. Nothing was added.");return@onUi
+            }
+            val revised=(result as? SwiggyMcpResult.Success)?.value
+            fun keep(){ standardPlanSent=priorSent;standardPlanReceipt=null;standardPlanReviewId=null
+                stepDialog.show(SwiggyStepScreen("Your list","Your original list is safe",
+                    "That change could not be verified. Nothing was added.","",
+                    primary=SwiggyStepAction("Review original list again",::restoreOriginal),
+                    secondary=SwiggyStepAction("Edit your list"){editOriginalList(id)},
+                    cancel={cancelAndDismiss(id,"Your original list is saved.")})) }
+            if(revised==null || !revised.second.belongsTo(revised.first,address.id,request) ||
+                !SwiggyServerBasketBinding.withinTtl(sent,90,monotonicNow()) ||
+                revised.second.plan!=null && !revised.second.fresh(sent,monotonicNow(),System.currentTimeMillis()/1000)) {
+                keep();return@onUi
+            }
+            // The service proposed a change. Do not replace the draft or record an accepted edit until the person chooses Apply.
+            val keepOld:()->Unit={ if(standardPlanFlight==request && standardPlanCurrent(id,previous)) {
+                standardPlanFlight=null;restoreOriginal()
+            } }
+            standardPlanFlight=request
+            stepDialog.show(SwiggyStepScreen("Suggested changes","Does this look right?",
+                "Only these suggestions would change. Nothing has been added to your cart.","",
+                rows=changedReviewRows(receipt.itemReviewRows(),revised.second.itemReviewRows()),
+                primary=SwiggyStepAction("Apply these changes"){
+                    if(standardPlanFlight!=request || !standardPlanCurrent(id,previous))return@SwiggyStepAction
+                    standardPlanFlight=null
+                    if(selectedAddressId!=address.id || selectedAddressNeedsRevalidation ||
+                        !isRememberedSwiggyAddressFresh(selectedAddressAtElapsedRealtime,monotonicNow(),ADDRESS_CONFIRMATION_TTL_MS) ||
+                        !SwiggyServerBasketBinding.withinTtl(sent,90,monotonicNow()) ||
+                        revised.second.plan!=null && !revised.second.fresh(sent,monotonicNow(),System.currentTimeMillis()/1000)){
+                        keep();return@SwiggyStepAction
+                    }
+                    val replacement=previous.revised(revised.first)
+                    // Bind before the composer's synchronous text-change notification.
+                    standardPlanNext=replacement
+                    if(revised.first!=previous.words && !onInstructionEdited(previous.words,revised.first)) {
+                        standardPlanNext=previous;keep();return@SwiggyStepAction
+                    }
+                    standardPlanSent=sent
+                    if(revised.first!=previous.words)BasketLearning.send(activity,BasketEvent.review(learningBasket,request,previousId))
+                    presentStandardReceipt(id,address,replacement,request,revised.second)
+                },secondary=SwiggyStepAction("Keep as it was",keepOld),cancel=keepOld))
+        }}
+    }
+
+    private fun beginStandardServerReview(id: Long, instruction: String) {
+        // Never send this preview to a public/unknown endpoint, or quietly try the old matcher.
+        if (!hostResumed || !standardFirstPrivatePreview || !serverInstructionSendable(instruction)) {
+            cancelAndDismiss(id, "This preview is unavailable. Your list is saved. Nothing was changed.")
+            return
+        }
+        val closed = { cancelAndDismiss(id, "Your list is saved. Nothing was added.") }
+        lateinit var flow: StandardServerReviewFlow
+        val current = { isCurrent(id) && hostResumed && !activity.isFinishing && !activity.isDestroyed &&
+            standardServerFlow === flow && readIntentSelection() == GroceryIntentSelection.Disabled }
+        flow = StandardServerReviewFlow(instruction, monotonicNow, current,
+            addressCurrent = { address -> selectedAddressId == address && !selectedAddressNeedsRevalidation &&
+                isRememberedSwiggyAddressFresh(selectedAddressAtElapsedRealtime, monotonicNow(), ADDRESS_CONFIRMATION_TTL_MS) },
+            fetch = { words, address, request, receive ->
+                SwiggyMcpClient.standardServerReview(activity, words, address, request) { result ->
+                    onUi(id) { if (current()) receive(result) else closed() }
+                }
+            },
+            show = { screen ->
+                stepDialog.show(screen)
+                announce(screen.standardReviewAnnouncement())
+            },
+            edit = { editOriginalList(id) }, close = closed,
+            reconnect = { closed(); onReconnectRequired() })
+        standardServerFlow = flow
+        val message = "Checking your delivery address. Nothing is being added."
+        stepDialog.show(SwiggyStepScreen("Your list", "Checking your delivery address", message, "", cancel = closed))
+        announce(message)
+        SwiggyMcpClient.fetchAddresses(activity) { result ->
+            onUi(id) {
+                if (!current()) { closed(); return@onUi }
+                when (result) {
+                    is SwiggyMcpResult.Success -> rankAndChooseAddress(id, result.value, AddressNext.Standard(flow))
+                    is SwiggyMcpResult.Failure -> fail(id, result)
+                }
+            }
+        }
+    }
+
+    private fun beginServerBasketAddress(
+        operationId: Long,
+        instruction: String,
+        selection: GroceryIntentSelection.Enabled,
+    ) {
+        if (instruction.isBlank()) {
+            cancelAndDismiss(operationId, "Your list is saved. Nothing was changed.")
+            return
+        }
+        serverInstruction = instruction
+        stepDialog.show(SwiggyStepScreen(
+            eyebrow = "Your list",
+            title = "Checking your delivery address",
+            message = "Nothing is being added.",
+            caption = "You can stop at any time. Your list will be kept.",
+            cancel = { cancelAndDismiss(operationId, "Your list is saved. Nothing was changed.") },
+        ))
+        announce("Checking your delivery address. Nothing is being added.")
+        SwiggyMcpClient.fetchAddresses(activity) { result ->
+            onUi(operationId) {
+                if (!hasCurrentIntentConsent(operationId, selection)) return@onUi
+                if (serverInstruction != instruction) return@onUi
+                when (result) {
+                    is SwiggyMcpResult.Success -> rankAndChooseAddress(
+                        operationId, result.value, AddressNext.Server(instruction, selection),
+                    )
+                    is SwiggyMcpResult.Failure -> fail(operationId, result)
+                }
+            }
+        }
+    }
+
+    private fun continueFromAddress(operationId: Long, address: SwiggyAddress, next: AddressNext) {
+        if (!isCurrent(operationId)) return
+        if (next is AddressNext.Plan && (!standardPlanCurrent(operationId,next) || standardPlanAddress != null)) return
+        if (next is AddressNext.Standard && (!hostResumed || standardServerFlow !== next.flow ||
+                readIntentSelection() != GroceryIntentSelection.Disabled)) return
+        if (next is AddressNext.Server && (privateShelfWindow != null || serverFlight != null || serverReceipt != null)) return
+        rememberAddress(address)
+        when (next) {
+            is AddressNext.Plan -> if (next.shopper != null) fetchShopperPreview(operationId,address,next,next.shopper)
+                else fetchStandardCartPlan(operationId,address,next)
+            is AddressNext.Standard -> next.flow.choose(address.id, swiggySpokenAddressConfirmation(address))
+            is AddressNext.Parsed -> {
+                val catalogueOnly = standardFirstPrivatePreview && BuildConfig.BETA_NAMED_METRIC_PREVIEW &&
+                    BuildConfig.BETA_SHARED_SELLER_FACT_PREVIEW && activity is LifecycleOwner &&
+                    activeIntentSelection == null && readIntentSelection() == GroceryIntentSelection.Disabled &&
+                    contextPreparation == null
+                val window = if (catalogueOnly) SwiggyPrivateShelfWindow(null, address.id,
+                    selectedAddressAtElapsedRealtime, monotonicNow()) else null
+                collectRecommendations(operationId, address, next.items, window)
+            }
+            is AddressNext.Server -> {
+                // An already consented server-v3 review uses that exact provider; the
+                // new Standard endpoint never supplies consent or triggers this branch.
+                val basic = if (useLegacyShelfBeforeConsentedReview(standardFirstPrivatePreview, standardServerReviewEnabled, serverBasketContract) &&
+                    activity is LifecycleOwner && explicitServerSelection(readIntentSelection()) == next.selection &&
+                    activeIntentSelection == next.selection && serverInstruction == next.originalInstruction)
+                    prepareOwnedStandardList(next.originalInstruction) { PreferenceStore.lookup(activity, it) }?.takeIf {
+                        swiggyMcpItemValidationMessage(next.originalInstruction, it) == null &&
+                            SwiggyStandardFirstPreview.canStartWithCatalogue(next.originalInstruction, it)
+                    } else null
+                if (basic == null) requestServerBasket(operationId, address, next)
+                else collectRecommendations(operationId, address, basic, SwiggyPrivateShelfWindow(
+                    next, address.id, selectedAddressAtElapsedRealtime, monotonicNow()))
+            }
+        }
+    }
+
+    private fun keepPrivateShelf(id: Long, window: SwiggyPrivateShelfWindow): Boolean {
+        if (!isCurrent(id)) return false
+        val permission = window.next
+        val modeStillMatches = if (permission == null)
+            activeIntentSelection == null && readIntentSelection() == GroceryIntentSelection.Disabled && serverInstruction == null
+        else serverInstruction == permission.originalInstruction && activeIntentSelection == permission.selection &&
+            explicitServerSelection(readIntentSelection()) == permission.selection
+        if (privateShelfWindow === window && hostResumed && !activity.isFinishing && !activity.isDestroyed &&
+            !mutationInFlight && !selectedAddressNeedsRevalidation && selectedAddressId == window.address &&
+            selectedAddressAtElapsedRealtime == window.addressTime && modeStillMatches &&
+            window.fresh(monotonicNow())) return true
+        cancelAndDismiss(id, "Your list is saved. Nothing was changed.")
+        return false
+    }
+
+    private fun showPrivateStandardShelf(id: Long, window: SwiggyPrivateShelfWindow, prior: StandardShelf, rejectedReview: Boolean = false) {
+        if (!keepPrivateShelf(id, window)) return
+        if (standardShelf !== prior || prior.catalogue !== draftRecommendations || previewOnlyShelf !== prior.catalogue) {
+            cancelAndDismiss(id, "Your list is saved. Nothing was changed.")
+            return
+        }
+        showInlinePackReview(id, prior.rows, prior.ordinaryLines, notice = if (rejectedReview)
+            "Beta could not use that review. Nothing was added." else null, privateWindow = window)
+    }
+
+    private fun requestServerBasket(operationId: Long, address: SwiggyAddress, next: AddressNext.Server,
+        prior: StandardShelf? = null, window: SwiggyPrivateShelfWindow? = null) {
+        if (!isCurrent(operationId) || !hostResumed || mutationInFlight || activity.isFinishing || activity.isDestroyed) return
+        if ((prior == null) != (window == null) || window != null && !keepPrivateShelf(operationId, window)) return
+        val selection = explicitServerSelection(readIntentSelection())
+        if (selection == null || selection != next.selection || selection != activeIntentSelection ||
+            !serverInstructionSendable(next.originalInstruction) || next.originalInstruction != serverInstruction ||
+            address.id.isBlank() || selection.provider.requestValue.isBlank() || selectedAddressId != address.id) {
+            cancelAndDismiss(operationId, "Your list is saved. Nothing was changed.")
+            return
+        }
+        if (prior == null) clearDraft()
+        val privatePreview = SwiggyPrivateShelfWindow.enabled(BuildConfig.DEBUG, BuildConfig.BETA_SWIGGY_CHECKOUT_ENABLED,
+            runCatching { AppConfig.backendBaseUrl }.getOrNull(), serverBasketContract)
+        val namedMetrics = prior != null && privatePreview && BuildConfig.BETA_NAMED_METRIC_PREVIEW
+        val flight = SwiggyServerBasketFlight(
+            id = nextServerFlightId(),
+            operationId = operationId,
+            instruction = next.originalInstruction,
+            addressId = address.id,
+            selection = selection,
+            sentAtElapsedRealtime = monotonicNow(),
+            contractVersion = serverBasketContract,
+            packetReadings = !namedMetrics && privatePreview && BuildConfig.BETA_PACKET_READING_PREVIEW,
+            namedMetrics = namedMetrics,
+            editionMetrics = namedMetrics && BuildConfig.BETA_SHARED_SELLER_FACT_PREVIEW,
+        )
+        serverFlight = flight
+        val provider = selection.provider
+        stepDialog.show(SwiggyStepScreen(
+            eyebrow = "Your list",
+            title = "Understanding your whole list",
+            message = "Checking your items and saved delivery addresses together. Nothing is being added.",
+            caption = "You can stop at any time. Your list will be kept.",
+            cancel = { cancelAndDismiss(operationId,
+                "Stopped. We can’t recall anything already sent, and we won’t use ${provider.displayName}’s results for this list.") },
+        ))
+        announce("Understanding your list. Nothing is being added.")
+        try {
+            reviewBasketRequest(flight) { result ->
+                activity.runOnUiThread {
+                    if (serverFlight !== flight) return@runOnUiThread
+                    serverFlight = null
+                    if (window != null && !keepPrivateShelf(flight.operationId, window)) return@runOnUiThread
+                    val authorized = serverCallAuthorized(flight)
+                    val timely = SwiggyServerBasketBinding.callStillTimely(flight.sentAtElapsedRealtime, monotonicNow())
+                    if (!authorized || !timely) {
+                        serverReceipt = null
+                        if (authorized && isCurrent(flight.operationId)) {
+                            finish(flight.operationId, "Beta could not use that review. Nothing was added.")
+                        } else if (isCurrent(flight.operationId) && hostResumed && !mutationInFlight &&
+                            !activity.isFinishing && !activity.isDestroyed) {
+                            cancelAndDismiss(flight.operationId, "Your list is saved. Nothing was changed.")
+                        }
+                        return@runOnUiThread
+                    }
+                    when (result) {
+                        is SwiggyMcpResult.Success -> {
+                            val review = result.value
+                            if (!SwiggyServerBasketBinding.responseMatches(flight, review) ||
+                                !SwiggyServerBasketBinding.withinTtl(
+                                    flight.sentAtElapsedRealtime, review.expiresInSeconds, monotonicNow(),
+                                )) {
+                                serverReceipt = null
+                                if (prior != null && window != null) {
+                                    showPrivateStandardShelf(flight.operationId, window, prior, rejectedReview = true)
+                                } else if (isCurrent(flight.operationId)) {
+                                    finish(flight.operationId, "Beta could not use that review. Nothing was added.")
+                                }
+                                return@runOnUiThread
+                            }
+                            if (prior != null && window != null) {
+                                (activity as LifecycleOwner).lifecycleScope.launch {
+                                    val (accepted, supplement) = withContext(Dispatchers.Default) {
+                                        try {
+                                            val validated = if (prior.lines.any { it.needsChoice }) {
+                                                val mixed = SwiggyStandardFirstPreview.supplement(prior.rows, prior.catalogue,
+                                                    prior.lines, review, flight.namedMetrics, flight.editionMetrics)
+                                                (mixed != null) to mixed
+                                            } else SwiggyStandardFirstPreview.accepts(prior.rows, prior.catalogue, prior.lines, review,
+                                                namedMetrics = flight.namedMetrics, editionMetrics = flight.editionMetrics) to null
+                                            // A valid second read may fill gaps, not erase choices already earned on the same shelf.
+                                            if (validated.first && prior.ordinaryLines.indices.any { prior.ordinaryLines[it] !== prior.lines[it] })
+                                                true to SwiggyStandardFirstPreview.displayGains(prior.catalogue, prior.ordinaryLines, review)
+                                            else validated
+                                        } catch (cancelled: CancellationException) {
+                                            throw cancelled
+                                        } catch (_: RuntimeException) {
+                                            false to null
+                                        }
+                                    }
+                                    if (!keepPrivateShelf(flight.operationId, window)) return@launch
+                                    if (standardShelf !== prior || prior.catalogue !== draftRecommendations || previewOnlyShelf !== prior.catalogue || !accepted ||
+                                        !SwiggyServerBasketBinding.withinTtl(flight.sentAtElapsedRealtime, review.expiresInSeconds, monotonicNow())) {
+                                        showPrivateStandardShelf(flight.operationId, window, prior, rejectedReview = true)
+                                    } else if (supplement != null) {
+                                        serverReceipt = null // Mixed evidence is for this inline preview only.
+                                        if (window.bindSupplement(flight.sentAtElapsedRealtime, review.expiresInSeconds, monotonicNow())) {
+                                            showInlinePackReview(flight.operationId, prior.rows, supplement, privateWindow = window)
+                                            // A shopper can leave the price on screen without tapping. Only dismiss the
+                                            // same private shelf; a new list or address has its own window.
+                                            while (privateShelfWindow === window && standardShelf === prior && hostResumed) {
+                                                val remaining = window.remainingMillis(monotonicNow())
+                                                if (remaining <= 0) {
+                                                    keepPrivateShelf(operationGeneration, window)
+                                                    break
+                                                }
+                                                kotlinx.coroutines.delay(remaining)
+                                            }
+                                        } else showPrivateStandardShelf(flight.operationId, window, prior, rejectedReview = true)
+                                    } else {
+                                        serverReceipt = SwiggyServerBasketReceipt(flight, review)
+                                        openServerBasket(flight.operationId, address, review)
+                                    }
+                                }
+                                return@runOnUiThread
+                            }
+                            serverReceipt = SwiggyServerBasketReceipt(flight, review)
+                            openServerBasket(flight.operationId, address, review)
+                        }
+                        is SwiggyMcpResult.Failure -> if (prior != null && window != null &&
+                            !result.reconnectRequired && result.httpCode !in setOf(401, 403)) {
+                            showPrivateStandardShelf(flight.operationId, window, prior, rejectedReview = true)
+                        } else if (isCurrent(flight.operationId)) fail(flight.operationId, result)
+                    }
+                }
+            }
+        } catch (_: IllegalArgumentException) {
+            if (serverFlight !== flight) return
+            serverFlight = null
+            if (prior != null && window != null) showPrivateStandardShelf(operationId, window, prior, rejectedReview = true)
+            else if (isCurrent(operationId)) cancelAndDismiss(operationId, "Your list is saved. Nothing was changed.")
+        }
+    }
+
+    private fun serverInstructionSendable(instruction: String): Boolean =
+        instruction.isNotBlank() && instruction.length <= 6_000 &&
+            instruction.codePoints().noneMatch { it in 0xD800..0xDFFF }
+
+    private fun rememberServerReviewText(review: SwiggyBasketReview) {
+        val text = review.toReviewText()
+        val omitted = review.rows.filter { it.selected == null }.map { it.source.text }
+        val excluded = (text.excluded + omitted).filter { it.isNotBlank() }.distinct()
+        intentReviewGate.prepare(text.unresolved, excluded, text.sharedGroups, text.fulfillment)
+    }
+
+    private fun openServerBasket(operationId: Long, address: SwiggyAddress, review: SwiggyBasketReview) {
+        if (!isCurrent(operationId) || !hostResumed || mutationInFlight) return
+        val receipt = serverReceipt
+        if (receipt == null || receipt.review !== review || !serverReceiptAuthorized(receipt)) {
+            finish(operationId, "Beta could not use that review. Nothing was added.")
+            return
+        }
+        rememberServerReviewText(review)
+        val request = SwiggyCartReviewRequest.buildServer(review)
+        if (request == null || request.requestedItems.isEmpty()) {
+            showServerReceipt(
+                operationId, address, review, request, plan = null,
+                blockedDetail = swiggyServerRequestBlockedDetail(review, request),
+            )
+            return
+        }
+        cartPlanRefresh.invalidate()
+        reviewedRequest = null
+        quantityProposalGate.clear()
+        submitCartPlan(operationId, address, request, request.requestedItems.size)
+    }
+
+    private fun serverRestartNext(review: SwiggyBasketReview): AddressNext.Server? {
+        val instruction = serverInstruction ?: return null
+        if (review.instruction != instruction || serverReceipt?.review !== review || serverFlight != null) return null
+        val selection = explicitServerSelection(readIntentSelection()) ?: return null
+        if (selection != activeIntentSelection) return null
+        return AddressNext.Server(instruction, selection)
+    }
+
+    private fun restartServerAddressSelection(operationId: Long, next: AddressNext.Server) {
+        if (!isCurrent(operationId)) return
+        val selection = explicitServerSelection(readIntentSelection())
+        if (selection == null || selection != next.selection || selection != activeIntentSelection ||
+            next.originalInstruction.isBlank() || next.originalInstruction != serverInstruction) {
+            cancelAndDismiss(operationId, "Your list is saved. Nothing was changed.")
+            return
+        }
+        val nextOperationId = ++operationGeneration
+        clearDraft()
+        clearRememberedAddress()
+        announce("Choose a different Swiggy address. Beta will check this list again for that address.")
+        SwiggyMcpClient.fetchAddresses(activity) { result ->
+            onUi(nextOperationId) {
+                if (!hasCurrentIntentConsent(nextOperationId, selection)) return@onUi
+                if (serverInstruction != next.originalInstruction) return@onUi
+                when (result) {
+                    is SwiggyMcpResult.Success -> rankAndChooseAddress(
+                        nextOperationId, result.value, AddressNext.Server(next.originalInstruction, selection),
+                    )
+                    is SwiggyMcpResult.Failure -> fail(nextOperationId, result)
+                }
+            }
+        }
+    }
+
+    private fun showServerReceipt(
+        operationId: Long,
+        address: SwiggyAddress,
+        review: SwiggyBasketReview,
+        request: SwiggyCartReviewRequest?,
+        plan: SwiggyMcpClient.CartPlan?,
+        blockedDetail: String? = null,
+        packetChoices: MutableSet<SwiggyBasketReview.PacketReading> = mutableSetOf(),
+    ) {
+        val receipt = serverReceipt
+        if (!isCurrent(operationId) || receipt == null || receipt.review !== review || !serverReceiptAuthorized(receipt)) {
+            finish(operationId, "Beta could not match this review to your current list. Nothing was changed.")
+            return
+        }
+        if (request != null && currentReviewRequest(SwiggyCartReviewOrigin.Server(review)) != request) {
+            finish(operationId, "Beta could not match this review to your current list. Nothing was changed.")
+            return
+        }
+        val proposals = request?.quantityProposals.orEmpty()
+        val token = plan?.confirmationToken?.takeIf { it.isNotBlank() }
+        val allowApply = plan != null && request != null && token != null && plan.cartMutationEnabled &&
+            plan.changes.isNotEmpty() && request.requestedItems.isNotEmpty() &&
+            isSafeSwiggyCartPlan(plan, request.requestedItems) &&
+            currentReviewRequest(SwiggyCartReviewOrigin.Server(review)) == request
+        val edit = { editOriginalList(operationId) }
+        val addressConfirmation = swiggySpokenAddressConfirmation(address)
+        val changeAddress = {
+            if (isCurrent(operationId) && !mutationInFlight) {
+                val next = serverRestartNext(review)
+                if (next == null) cancelAndDismiss(operationId, "Your list is saved. Nothing was changed.")
+                else restartServerAddressSelection(operationId, next)
+            }
+        }
+        val rows = listOf(
+            SwiggyStepRow(
+                title = "Delivery address · ${address.categoryLabel}",
+                detail = address.label,
+                badge = "Please check",
+                tone = SwiggyStepTone.AMBER,
+                action = SwiggyStepAction("Change address", changeAddress),
+            ),
+            SwiggyStepRow(title = "Your list", detail = review.instruction, badge = "Please check", tone = SwiggyStepTone.AMBER),
+        ) + serverBasketNoteRows(review, edit) + swiggyServerBasketRows(review, request, plan, edit, packetChoices) { reading ->
+            if (isCurrent(operationId) && serverReceipt === receipt && receipt.flight.packetReadings &&
+                request == null && plan == null && review.rows.any { it.packetReading === reading }) {
+                if (!serverReceiptAuthorized(receipt)) {
+                    finish(operationId, "This preview is no longer current. Please check your list again. Nothing was added.")
+                } else if (packetChoices.add(reading)) {
+                    showServerReceipt(operationId, address, review, request, plan, blockedDetail, packetChoices)
+                }
+            }
+        } +
+            serverAddedEstimateRows(review, plan)
+        val closedMessage = serverPlanClosedMessage(request, plan, blockedDetail)
+        reviewedRequest = if (allowApply) request else null
+        if (!allowApply || plan == null || request == null || token == null) {
+            val message = if (plan?.cartMutationEnabled == false) {
+                "$addressConfirmation Cart updates are not enabled on the Beta backend, so this is a preview only."
+            } else {
+                listOfNotNull("$addressConfirmation $closedMessage", swiggyScopedPreviewSubtotal(review)).joinToString("\n\n")
+            }
+            stepDialog.show(SwiggyStepScreen(
+                eyebrow = "Step 3 of 4 · Cart preview",
+                title = "Check these cart changes",
+                message = message,
+                caption = "Review everything together. Nothing has been added yet.",
+                rows = rows,
+                safetyNote = activity.getString(R.string.swiggy_step_no_checkout),
+                primary = SwiggyStepAction("Done") { completeAndDismiss(operationId, closedMessage) },
+                secondary = SwiggyStepAction("Change address", changeAddress),
+                tertiary = SwiggyStepAction("Edit your list", edit),
+                cancel = { completeAndDismiss(operationId, closedMessage) },
+            ))
+            intentReviewGate.beginReview()
+        } else {
+            showFinalCartReview(
+                operationId, address, request, plan, rows,
+                onChangeAddress = changeAddress,
+                onApply = { applyToken ->
+                    applyBoundPlan(
+                        operationId, applyToken, address, request.requestedItems,
+                        resolve = { currentReviewRequest(SwiggyCartReviewOrigin.Server(review)) },
+                        onAddressMismatch = { mismatch ->
+                            val next = serverRestartNext(review)
+                            if (next == null) cancelAndDismiss(operationId, "Your list is saved. Nothing was changed.")
+                            else showAddressMismatch(operationId, address, next, mismatch)
+                        },
+                    )
+                },
+                onEditAmounts = edit,
+            )
+        }
+        val fulfillmentNotice = if (intentReviewGate.fulfillmentConstraints.isEmpty()) "" else
+            " Your delivery request was: ${intentReviewGate.fulfillmentConstraints.joinToString(". ")}. $FULFILLMENT_LIMITATION"
+        val quantityNotice = if (!allowApply || proposals.isEmpty()) "" else
+            " ${proposals.size} requests use a pack amount I suggested. Tick the box when you've checked them. Nothing is added until you tap Add."
+        val omittedNotice = if (intentReviewGate.excludedText.isEmpty()) "" else
+            " Some parts will not be added. Confirm only if you want to leave them out."
+        announce(if (allowApply) {
+            "$addressConfirmation ${addressLocationNotice(address)}$omittedNotice$fulfillmentNotice$quantityNotice Review every item below. ${activity.getString(R.string.swiggy_keep_closed_warning)} Nothing is added until you confirm. No order will be placed."
+        } else {
+            "$addressConfirmation $closedMessage"
+        })
+    }
+
+    private fun serverBasketNoteRows(review: SwiggyBasketReview, edit: () -> Unit): List<SwiggyStepRow> {
+        val unresolvedTexts = swiggyNoteTextsOutsideScopedDisclosures(review, intentReviewGate.unresolvedText)
+        val notes = groceryIntentFulfillmentReviewRows(intentReviewGate.fulfillmentConstraints) +
+            intentReviewGate.sharedGroupNotes.map { note ->
+                SwiggyStepRow(title = "Shared request", detail = note, badge = "Check with the items below")
+            } + unresolvedTexts.map { text ->
+                SwiggyStepRow(
+                    title = text,
+                    detail = "Beta could not verify how these words were used. Check them against the items below. If anything is missing or wrong, edit your list.",
+                    badge = "Please check this wording",
+                    tone = SwiggyStepTone.AMBER,
+                    action = SwiggyStepAction("Edit your list", edit),
+                )
+            }
+        val shown = HashSet<String>()
+        shown.addAll(intentReviewGate.fulfillmentConstraints)
+        shown.addAll(unresolvedTexts)
+        shown.addAll(intentReviewGate.excludedText)
+        shown.addAll(intentReviewGate.sharedGroupNotes)
+        shown.addAll(review.rows.map { it.source.text })
+        val extra = review.disclosures.mapNotNull { disclosure ->
+            if (swiggyScopedDisclosureKey(review, disclosure) != null) return@mapNotNull null
+            val text = disclosure.source.text
+            if (text.isBlank() || !shown.add(text)) null
+            else SwiggyStepRow(title = text, detail = "Shown with your request.")
+        }
+        val warning = if (review.warnings.isEmpty()) emptyList() else listOf(
+            SwiggyStepRow(
+                title = "Some shop details were unavailable",
+                detail = "Check every item below. Nothing has been added yet.",
+                badge = "Please check",
+                tone = SwiggyStepTone.AMBER,
+            ),
+        )
+        return warning + notes + swiggyScopedDisclosureRows(review, edit) + extra
+    }
+
+    private fun serverAddedEstimateRows(
+        review: SwiggyBasketReview,
+        plan: SwiggyMcpClient.CartPlan?,
+    ): List<SwiggyStepRow> {
+        if (plan == null || !plan.cartMutationEnabled) return emptyList()
+        val paise = swiggyAddedItemEstimatePaise(review, plan) ?: return emptyList()
+        return listOf(SwiggyStepRow(title = "Estimated cost of items added", detail = showSwiggyRupees(paise)))
+    }
+
+    private fun serverPlanClosedMessage(
+        request: SwiggyCartReviewRequest?,
+        plan: SwiggyMcpClient.CartPlan?,
+        blockedDetail: String?,
+    ): String {
+        if (blockedDetail != null) return blockedDetail
+        if (plan?.cartMutationEnabled == false) return "Your Swiggy cart preview is ready. Nothing was changed."
+        if (plan != null && plan.changes.isNotEmpty()) {
+            return "Beta could not verify that the Swiggy cart plan only adds your selected items. Nothing was changed."
+        }
+        if (plan != null && request != null && request.quantityProposals.isNotEmpty()) {
+            return "Nothing was changed. Please edit your list to specify the pack amounts; Beta has not confirmed that your request is already in the cart."
+        }
+        if (plan != null && request != null && serverRequestedLinesAlreadyPresent(request, plan)) {
+            return "No Swiggy cart change is needed."
+        }
+        return if (plan != null) {
+            "Beta could not verify that the Swiggy cart plan only adds your selected items. Nothing was changed."
+        } else {
+            "Nothing was added."
+        }
+    }
+
+    private fun serverRequestedLinesAlreadyPresent(
+        request: SwiggyCartReviewRequest,
+        plan: SwiggyMcpClient.CartPlan,
+    ): Boolean {
+        if (request.quantityProposals.isNotEmpty() || request.requestedItems.isEmpty() || plan.changes.isNotEmpty()) return false
+        val snapshot = plan.snapshot ?: return false
+        fun rows(values: List<SwiggyMcpClient.CartPlanItem>): Map<String, SwiggyMcpClient.CartPlanItem>? {
+            if (values.any { it.spinId.isBlank() || it.spinId != it.spinId.trim() || it.quantity <= 0 ||
+                    it.skuId?.let { sku -> sku.isBlank() || sku != sku.trim() } == true } ||
+                values.map { it.spinId }.distinct().size != values.size) return null
+            return values.associateBy { it.spinId }
+        }
+        val existing = rows(snapshot.existingItems) ?: return false
+        val proposed = rows(snapshot.proposedItems) ?: return false
+        if (existing != proposed || plan.existingItemCount != null && plan.existingItemCount != existing.size) return false
+        return request.requestedItems.all { item ->
+            if (item.quantityMode != IntentCartQuantityMode.TARGET || item.quantity !in 1..20 ||
+                item.spinId.isBlank() || item.spinId != item.spinId.trim()) return@all false
+            val row = existing[item.spinId] ?: return@all false
+            item.skuId == row.skuId && row.quantity >= item.quantity
+        }
+    }
+
+    private fun showFinalCartReview(
+        operationId: Long,
+        address: SwiggyAddress,
+        request: SwiggyCartReviewRequest,
+        plan: SwiggyMcpClient.CartPlan,
+        rows: List<SwiggyStepRow>,
+        onChangeAddress: () -> Unit,
+        onApply: (String) -> Unit,
+        onEditAmounts: () -> Unit,
+    ) {
+        val token = plan.confirmationToken?.takeIf { it.isNotBlank() } ?: return
+        val proposals = request.quantityProposals
+        reviewedRequest = request
+        val addressConfirmation = swiggySpokenAddressConfirmation(address)
+        stepDialog.show(SwiggyStepScreen(
+            eyebrow = "Step 4 of 4 · Review",
+            title = "Please check these cart changes",
+            message = "$addressConfirmation ${addressLocationNotice(address)} " + activity.getString(
+                if (swiggyCartStartsEmpty(plan)) R.string.swiggy_step_review_empty else R.string.swiggy_step_review_existing,
+            ),
+            caption = if (proposals.isEmpty()) "Review everything together. Nothing has been added yet." else
+                "${proposals.size} requests use a pack amount Beta suggested — please check those. Nothing has been added yet.",
+            rows = rows,
+            safetyNote = "${activity.getString(R.string.swiggy_keep_closed_warning)} Check the suggested brands and packs together. Use Change only if needed. ${activity.getString(R.string.swiggy_step_no_checkout)}",
+            acknowledgement = if (intentReviewGate.unresolvedText.isEmpty() && intentReviewGate.fulfillmentConstraints.isEmpty()) null
+            else SwiggyStepAcknowledgement(
+                label = if (request.origin is SwiggyCartReviewOrigin.StandardPlan)
+                    "I checked the packs, prices and amounts. Add only the items marked To add."
+                else if (intentReviewGate.fulfillmentConstraints.isNotEmpty())
+                    "I checked my request and the items. Prepare this cart now; a delivery time is NOT arranged."
+                else "I checked the wording above against my basket. Add only the items shown below.",
+                onCheckedChange = { checked ->
+                    if (isCurrent(operationId) && !mutationInFlight) intentReviewGate.acknowledge(checked)
+                },
+            ),
+            quantityAcknowledgement = if (proposals.isEmpty()) null else SwiggyStepAcknowledgement(
+                label = "I checked the ${proposals.size} suggested pack amount(s) marked above.",
+                onCheckedChange = { checked ->
+                    if (isCurrent(operationId) && !mutationInFlight) {
+                        val current = currentReviewRequest(request.origin)
+                        val shown = reviewedRequest
+                        if (current == null || shown == null || current != shown) quantityProposalGate.clear()
+                        else quantityProposalGate.acknowledge(
+                            operationId, address.id, token, current.quantityProposals, checked,
+                        )
+                    }
+                },
+            ),
+            jumpToQuantityAcknowledgement = proposals.isNotEmpty() && request.requestedItems.size > 5,
+            primary = groceryIntentCartReviewAction(
+                ordinaryLabel = if (swiggyCartStartsEmpty(plan)) "Add ${plan.changes.size} lines to cart"
+                else "Apply ${plan.changes.size} cart changes",
+                gate = intentReviewGate,
+                isCurrent = { isCurrent(operationId) && !mutationInFlight },
+            ) { onApply(token) },
+            secondary = if (proposals.isNotEmpty()) SwiggyStepAction("Change amounts — edit my list", onEditAmounts)
+            else SwiggyStepAction("Change address", onChangeAddress),
+            tertiary = SwiggyStepAction("Cancel - change nothing") {
+                cancelAndDismiss(operationId, "Swiggy cart changes cancelled.")
+            },
+            cancel = { cancelAndDismiss(operationId, "Swiggy cart changes cancelled.") },
+        ))
+        intentReviewGate.beginReview()
+        // Showing a new screen resets the old screen's callbacks first. Bind the
+        // new consent only after that reset so stale callbacks cannot erase it.
+        quantityProposalGate.prepare(operationId, address.id, token, proposals)
     }
 
     private fun planCart(
@@ -2490,15 +4024,34 @@ class SwiggyVoiceOrderCoordinator internal constructor(
             finish(operationId, "Please reduce or clarify the combined quantity for repeated products. Nothing was changed.")
             return
         }
+        submitCartPlan(operationId, address, request, selected.size, items)
+    }
+
+    private fun submitCartPlan(
+        operationId: Long,
+        address: SwiggyAddress,
+        request: SwiggyCartReviewRequest,
+        reportedCount: Int,
+        shelfSource: List<ParsedItem>? = null,
+    ) {
+        if (!isCurrent(operationId) || !hostResumed || mutationInFlight) return
+        if (request.requestedItems.isEmpty()) return
+        if (request.origin is SwiggyCartReviewOrigin.Server && currentReviewRequest(request.origin) != request) {
+            finish(operationId, "Your list changed while the review was being prepared. Please check it again. Nothing was changed.")
+            return
+        }
         if (!fulfillmentStore.canAppend(intentReviewGate.fulfillmentConstraints)) {
             if (fulfillmentStore.read() == GroceryIntentConstraintStore.State.Unreadable)
                 showUnreadableFulfillmentRecovery(operationId)
             else finish(operationId, "Beta could not safely save your delivery request. Nothing was added. Please edit your list.")
             return
         }
+        shelfSource?.let { source ->
+            standardShelf?.takeIf { it.catalogue === draftRecommendations }?.notePlan(source, request)
+        }
         BetaTelemetry.instance?.logEvent(
             "product_discovery_completed",
-            mapOf("item_count" to selected.size),
+            mapOf("item_count" to reportedCount),
         )
         announce("Reading your current Swiggy cart and preparing the exact changes.")
         stepDialog.show(SwiggyStepScreen(
@@ -2533,16 +4086,31 @@ class SwiggyVoiceOrderCoordinator internal constructor(
                 if (!canRender) return@runOnUiThread
                 completion.next?.let(::requestCartPlan)
                 if (completion.current == null || !isCurrent(operationId)) return@runOnUiThread
-                val items = request.sourceItems
-                if (request != currentReviewRequest(items)) {
+                val origin = request.origin
+                if (request != currentReviewRequest(origin)) {
                     finish(operationId, "Your list changed while the review was being prepared. Please check it again. Nothing was changed.")
                     return@runOnUiThread
                 }
                 when (result) {
-                    is SwiggyMcpResult.Success -> reviewPlan(operationId, address, items, request.requestedItems, result.value)
+                    is SwiggyMcpResult.Success -> when (origin) {
+                        is SwiggyCartReviewOrigin.StandardPlan -> finish(operationId, "Please review your list again. Nothing was added.")
+                        is SwiggyCartReviewOrigin.Parsed ->
+                            reviewPlan(operationId, address, origin.items, request.requestedItems, result.value)
+                        is SwiggyCartReviewOrigin.Server ->
+                            showServerReceipt(operationId, address, origin.review, request, result.value)
+                    }
                     is SwiggyMcpResult.Failure -> {
                         if (isAddressMismatch(result.userMessage)) {
-                            showAddressMismatch(operationId, address, items, result.userMessage)
+                            when (origin) {
+                                is SwiggyCartReviewOrigin.StandardPlan -> finish(operationId, "Please review the delivery address again. Nothing was added.")
+                                is SwiggyCartReviewOrigin.Parsed ->
+                                    showAddressMismatch(operationId, address, origin.items, result.userMessage)
+                                is SwiggyCartReviewOrigin.Server -> {
+                                    val next = serverRestartNext(origin.review)
+                                    if (next == null) cancelAndDismiss(operationId, "Your list is saved. Nothing was changed.")
+                                    else showAddressMismatch(operationId, address, next, result.userMessage)
+                                }
+                            }
                         } else {
                             fail(operationId, result)
                         }
@@ -2581,7 +4149,6 @@ class SwiggyVoiceOrderCoordinator internal constructor(
         }
         reviewedRequest = request
         val cartStartsEmpty = swiggyCartStartsEmpty(plan)
-        intentReviewGate.beginReview()
         val unmatchedText = intentReviewGate.unresolvedText
         val excludedText = intentReviewGate.excludedText
         val fulfillmentConstraints = intentReviewGate.fulfillmentConstraints
@@ -2593,15 +4160,7 @@ class SwiggyVoiceOrderCoordinator internal constructor(
             ),
         )
         val preparation = contextPreparation
-        val interpretationRows = preparation?.let {
-            groceryIntentContextReviewRows(it,
-                onBackground = { index -> showContextQuestion(operationId, it, index, address, items, selected) },
-                onOriginal = { showContextQuestion(operationId, it, null, address, items, selected) })
-        } ?: auditedBasket?.let {
-            groceryIntentContextReviewRows(it.backgroundProposals,
-                onBackground = { index -> showAuditedQuestion(operationId, it, index, address, items, selected) },
-                onOriginal = { showAuditedQuestion(operationId, it, null, address, items, selected) })
-        }.orEmpty()
+        val interpretationRows = interpretationReviewRows(operationId) { id -> planCart(id, address, items, selected) }
         val rows = listOf(
             SwiggyStepRow(
                 title = "Delivery address · ${address.categoryLabel}",
@@ -2612,34 +4171,19 @@ class SwiggyVoiceOrderCoordinator internal constructor(
                     if (isCurrent(operationId) && !mutationInFlight) restartAddressSelection(operationId, items)
                 },
             )
-        ) + interpretationRows + groceryIntentFulfillmentReviewRows(fulfillmentConstraints) + intentReviewGate.sharedGroupNotes.map { note ->
-            SwiggyStepRow(title = "Shared request", detail = note, badge = "Check with the items below")
-        } + unmatchedText.map { text ->
-            SwiggyStepRow(
-                title = text,
-                detail = "Beta could not verify how these words were used. Check them against the items below. If anything is missing or wrong, edit your list.",
-                badge = "Please check this wording",
-                tone = SwiggyStepTone.AMBER,
-                action = SwiggyStepAction("Edit your list") {
-                    if (isCurrent(operationId) && !mutationInFlight) {
-                        cancelAndDismiss(operationId, "Your list is ready to edit. Nothing was changed.")
-                        onEditRequest()
-                    }
-                },
-            )
-        } + groceryIntentExcludedReviewRows(excludedText) {
-            if (isCurrent(operationId) && !mutationInFlight) {
-                cancelAndDismiss(operationId, "Your list is ready to edit. Nothing was changed.")
-                onEditRequest()
-            }
-        } + swiggyOrderedCartReviewRows(items, draftCandidates, draftSkipped, plan.changes,
+        ) + interpretationRows + reviewNotes { editOriginalList(operationId) } + swiggyOrderedCartReviewRows(items, draftCandidates, draftSkipped, plan.changes,
             resolve = { index, item, candidate ->
                 if (contextPreparation != null) contextBasket?.resolution(index, candidate)
                     ?: SwiggyCartQuantityResolution.Held("context_basket_missing")
                 else resolveSwiggyCartQuantity(item, candidate)
             }) { index ->
             if (isCurrent(operationId) && !mutationInFlight) {
-                chooseCandidate(++operationGeneration, address, items, draftRecommendations, index, mutableListOf(), forceQuestion = true)
+                val shelf = standardShelf
+                if (reviewedRequest !== request || shelf != null && (shelf.catalogue !== draftRecommendations || !shelf.owns(items))) {
+                    cancelAndDismiss(operationId, "Your list is saved. Nothing was changed.")
+                } else {
+                    chooseCandidate(++operationGeneration, address, items, draftRecommendations, index, mutableListOf(), forceQuestion = true)
+                }
             }
         }
         val caption = "Review everything together. Nothing has been added yet."
@@ -2663,64 +4207,22 @@ class SwiggyVoiceOrderCoordinator internal constructor(
                     cancel = { completeAndDismiss(operationId, "Your Swiggy cart preview is ready. Nothing was changed.") },
                 )
             )
+            intentReviewGate.beginReview()
             announce(addressConfirmation)
             return
         }
 
-        stepDialog.show(
-            SwiggyStepScreen(
-                eyebrow = "Step 4 of 4 · Review",
-                title = "Please check these cart changes",
-                message = "$addressConfirmation ${addressLocationNotice(address)} " + activity.getString(
-                    if (cartStartsEmpty) R.string.swiggy_step_review_empty else R.string.swiggy_step_review_existing
-                ),
-                caption = if (quantityProposals.isEmpty()) caption else
-                    "${quantityProposals.size} requests use a pack amount Beta suggested — please check those. Nothing has been added yet.",
-                rows = rows,
-                safetyNote = "${activity.getString(R.string.swiggy_keep_closed_warning)} Check the suggested brands and packs together. Use Change only if needed. ${activity.getString(R.string.swiggy_step_no_checkout)}",
-                acknowledgement = if (unmatchedText.isEmpty() && fulfillmentConstraints.isEmpty()) null else SwiggyStepAcknowledgement(
-                    label = if (fulfillmentConstraints.isNotEmpty())
-                        "I checked my request and the items. Prepare this cart now; a delivery time is NOT arranged."
-                    else "I checked the wording above against my basket. Add only the items shown below.",
-                    onCheckedChange = { checked ->
-                        if (isCurrent(operationId) && !mutationInFlight) intentReviewGate.acknowledge(checked)
-                    },
-                ),
-                quantityAcknowledgement = if (quantityProposals.isEmpty()) null else SwiggyStepAcknowledgement(
-                    label = "I checked the ${quantityProposals.size} suggested pack amount(s) marked above.",
-                    onCheckedChange = { checked ->
-                        if (isCurrent(operationId) && !mutationInFlight) {
-                            val current = currentReviewRequest(items)
-                            if (current == null || current != reviewedRequest) quantityProposalGate.clear()
-                            else quantityProposalGate.acknowledge(operationId, address.id, token, current.quantityProposals, checked)
-                        }
-                    },
-                ),
-                jumpToQuantityAcknowledgement = quantityProposals.isNotEmpty() && selected.size > 5,
-                primary = groceryIntentCartReviewAction(
-                    ordinaryLabel = if (cartStartsEmpty) "Add ${plan.changes.size} lines to cart" else "Apply ${plan.changes.size} cart changes",
-                    gate = intentReviewGate,
-                    isCurrent = { isCurrent(operationId) && !mutationInFlight },
-                ) {
-                    applyPlan(operationId, token, address, items, selected)
-                },
-                secondary = if (quantityProposals.isNotEmpty()) SwiggyStepAction("Change amounts — edit my list") {
-                    if (isCurrent(operationId) && !mutationInFlight) {
-                        cancelAndDismiss(operationId, "Your list is ready to edit. Nothing was changed.")
-                        onEditRequest()
-                    }
-                } else SwiggyStepAction("Change address") {
-                    if (isCurrent(operationId)) restartAddressSelection(operationId, items)
-                },
-                tertiary = SwiggyStepAction("Cancel - change nothing") {
-                    cancelAndDismiss(operationId, "Swiggy cart changes cancelled.")
-                },
-                cancel = { cancelAndDismiss(operationId, "Swiggy cart changes cancelled.") },
-            )
+        showFinalCartReview(
+            operationId, address, request, plan, rows,
+            onChangeAddress = { if (isCurrent(operationId)) restartAddressSelection(operationId, items) },
+            onApply = { applyToken -> applyPlan(operationId, applyToken, address, items, selected) },
+            onEditAmounts = {
+                if (isCurrent(operationId) && !mutationInFlight) {
+                    cancelAndDismiss(operationId, "Your list is ready to edit. Nothing was changed.")
+                    onEditRequest()
+                }
+            },
         )
-        // Showing a new screen resets the old screen's callbacks first. Bind the
-        // new consent only after that reset so stale callbacks cannot erase it.
-        quantityProposalGate.prepare(operationId, address.id, token, quantityProposals)
         val skippedNotice = if (draftSkipped.isEmpty()) "" else " ${draftSkipped.size} items you chose to skip are not included."
         val excludedNotice = if (excludedText.isEmpty()) "" else " These parts will not be added: ${excludedText.joinToString("; ")}. Confirm only if you want to leave them out."
         val defaultNotice = if (draftCandidates.keys.any { items[it].quantity is Quantity.Default })
@@ -2739,6 +4241,15 @@ class SwiggyVoiceOrderCoordinator internal constructor(
             " Beta used $backgroundCount phrases as background, not as items. Check how Beta understood your request above." else ""
         spokenContext = interpretation
         announce("$addressConfirmation ${addressLocationNotice(address)}$contextNotice$skippedNotice$excludedNotice$defaultNotice$groupNotice$unmatchedNotice$fulfillmentNotice$quantityNotice Review all ${selected.size} cart lines and the suggested brands and pack quantities together. ${activity.getString(R.string.swiggy_keep_closed_warning)} Nothing is added until you confirm. No order will be placed.")
+    }
+
+    private fun restartAddressSelection(operationId: Long, next: AddressNext) {
+        when (next) {
+            is AddressNext.Plan -> editOriginalList(operationId)
+            is AddressNext.Standard -> editOriginalList(operationId) // Preview has no cart/address mutation.
+            is AddressNext.Parsed -> restartAddressSelection(operationId, next.items)
+            is AddressNext.Server -> restartServerAddressSelection(operationId, next)
+        }
     }
 
     private fun restartAddressSelection(
@@ -2782,6 +4293,19 @@ class SwiggyVoiceOrderCoordinator internal constructor(
         address: SwiggyAddress,
         items: List<ParsedItem>,
         selected: List<RequestedItem>,
+    ) = applyBoundPlan(
+        operationId, token, address, selected,
+        resolve = { currentReviewRequest(items) },
+        onAddressMismatch = { message -> showAddressMismatch(operationId, address, items, message) },
+    )
+
+    private fun applyBoundPlan(
+        operationId: Long,
+        token: String,
+        address: SwiggyAddress,
+        selected: List<RequestedItem>,
+        resolve: () -> SwiggyCartReviewRequest?,
+        onAddressMismatch: (String) -> Unit,
     ) {
         if (!isCurrent(operationId) || mutationInFlight) return
         if (!hostResumed) {
@@ -2794,9 +4318,11 @@ class SwiggyVoiceOrderCoordinator internal constructor(
             cancelAndDismiss(operationId, "Your list is saved. Please review the highlighted wording again. Nothing was added.")
             return
         }
-        val currentRequest = currentReviewRequest(items)
+        val currentRequest = resolve()
         if (currentRequest == null || currentRequest != reviewedRequest || currentRequest.requestedItems != selected ||
-            !cartPlanRefresh.isCurrentCompletedPlan(SwiggyCartPlanRefresh.Input.Plan(operationId, address, currentRequest)) ||
+            !(if (currentRequest.origin is SwiggyCartReviewOrigin.StandardPlan)
+                currentStandardReceipt(operationId,address.id,token) === currentRequest.origin.receipt
+            else cartPlanRefresh.isCurrentCompletedPlan(SwiggyCartPlanRefresh.Input.Plan(operationId, address, currentRequest))) ||
             !quantityProposalGate.consumeForApply(operationId, address.id, token, currentRequest.quantityProposals)) {
             cancelAndDismiss(operationId, "Your list is saved. Please check the suggested pack amounts again. Nothing was added.")
             return
@@ -2868,7 +4394,7 @@ class SwiggyVoiceOrderCoordinator internal constructor(
                     is SwiggyMcpResult.Failure -> {
                         if (isAddressMismatch(result.userMessage)) {
                             setMutationInFlight(false)
-                            showAddressMismatch(operationId, address, items, result.userMessage)
+                            onAddressMismatch(result.userMessage)
                         } else {
                             BetaTelemetry.instance?.logEvent(
                                 "cart_update_failed",
@@ -2953,7 +4479,8 @@ class SwiggyVoiceOrderCoordinator internal constructor(
         recommendations: List<Recommendations>,
     ) {
         if (!isCurrent(operationId)) return
-        val unresolved = items.indices.filter { it !in draftSkipped && usableCandidates(it, items[it], recommendations[it]).isEmpty() }
+        val shelf = standardShelf?.takeIf { it.catalogue === recommendations && it.rows === items }?.offers
+        val unresolved = items.indices.filter { it !in draftSkipped && (shelf?.get(it) ?: usableCandidates(it, items[it], recommendations[it])).isEmpty() }
         val otherItemCount = items.size - draftSkipped.size - unresolved.size
         val message = "Check these ${if (unresolved.size == 1) "item details" else "items"}, or continue without them. Nothing has been added."
         stepDialog.show(
@@ -3027,6 +4554,13 @@ class SwiggyVoiceOrderCoordinator internal constructor(
         address: SwiggyAddress,
         items: List<ParsedItem>,
         message: String,
+    ) = showAddressMismatch(operationId, address, AddressNext.Parsed(items), message)
+
+    private fun showAddressMismatch(
+        operationId: Long,
+        address: SwiggyAddress,
+        next: AddressNext,
+        message: String,
     ) {
         if (!isCurrent(operationId)) return
         stepDialog.show(
@@ -3051,7 +4585,7 @@ class SwiggyVoiceOrderCoordinator internal constructor(
                 ),
                 safetyNote = "Beta refused to move, clear, or overwrite the cart. Choose the right address and it will search every item again.",
                 primary = SwiggyStepAction("Choose the right address") {
-                    if (isCurrent(operationId)) restartAddressSelection(operationId, items)
+                    if (isCurrent(operationId)) restartAddressSelection(operationId, next)
                 },
                 secondary = SwiggyStepAction("Cancel - change nothing") {
                     cancelAndDismiss(operationId, "Swiggy cart changes cancelled.")
@@ -3070,6 +4604,9 @@ class SwiggyVoiceOrderCoordinator internal constructor(
         confirmationToken: String,
     ) {
         if (!isCurrent(operationId)) return
+        val verifiedBasket=learningApply?.takeIf{it.first==confirmationToken}?.second ?: BasketLearning.uuid()
+        learningApply=null
+        checkoutBasket=verifiedBasket
         val providerNote = swiggyProviderAddedMessage(providerMessage)
         val caption = buildString {
             append("Your cart was updated and checked in Beta.")
@@ -3093,7 +4630,8 @@ class SwiggyVoiceOrderCoordinator internal constructor(
                         add(
                             SwiggyStepRow(
                                 title = it.displayName,
-                                detail = "Requested cart quantity ${it.quantity}",
+                                detail = if (it.quantityMode == IntentCartQuantityMode.INCREMENT)
+                                    "Added quantity ${it.quantity}" else "Requested cart quantity ${it.quantity}",
                                 badge = "Verified",
                                 tone = SwiggyStepTone.SUCCESS,
                             )
@@ -3109,6 +4647,7 @@ class SwiggyVoiceOrderCoordinator internal constructor(
                             )
                         )
                     }
+                    add(basketRatingRow(activity,verifiedBasket,"verified_cart"))
                 },
                 safetyNote = activity.getString(R.string.swiggy_handoff_warning),
                 primary = if (BuildConfig.BETA_SWIGGY_CHECKOUT_ENABLED) SwiggyStepAction("Review and pay in Beta") {
@@ -3226,8 +4765,9 @@ class SwiggyVoiceOrderCoordinator internal constructor(
         index: Int,
         item: ParsedItem,
         recommendation: Recommendations,
+        limit: Int = SWIGGY_MAX_CANDIDATES,
     ): List<RecommendationCandidate> = if (contextPreparation != null)
-        contextBasket?.usable(index).orEmpty() else swiggyUsableCandidates(item, recommendation)
+        contextBasket?.usable(index, limit).orEmpty() else swiggyUsableCandidates(item, recommendation, limit)
 
     private fun displayItem(item: ParsedItem): String {
         return swiggyDisplayItem(item)
@@ -3238,10 +4778,24 @@ class SwiggyVoiceOrderCoordinator internal constructor(
     }
 
     private fun currentReviewRequest(items: List<ParsedItem>): SwiggyCartReviewRequest? {
+        if (listedSaleUnitPreview || privateShelfWindow != null || previewOnlyShelf === draftRecommendations) return null
         if (contextPreparation == null) return SwiggyCartReviewRequest.build(items, draftCandidates, draftSkipped, auditedBasket)
         val basket = contextBasket ?: return null
         if (basket.preparation !== contextPreparation || basket.items != items) return null
         return SwiggyCartReviewRequest.buildContext(basket, draftCandidates, draftSkipped)
+    }
+
+    private fun currentReviewRequest(origin: SwiggyCartReviewOrigin): SwiggyCartReviewRequest? {
+        return when (origin) {
+            is SwiggyCartReviewOrigin.StandardPlan -> if (standardPlanReceipt === origin.receipt)
+                SwiggyCartReviewRequest.fromStandardPlan(origin.receipt) else null
+            is SwiggyCartReviewOrigin.Parsed -> currentReviewRequest(origin.items)
+            is SwiggyCartReviewOrigin.Server -> {
+                val receipt = serverReceipt ?: return null
+                if (receipt.review !== origin.review || !serverReceiptAuthorized(receipt)) return null
+                SwiggyCartReviewRequest.buildServer(receipt.review)
+            }
+        }
     }
 
     private companion object {

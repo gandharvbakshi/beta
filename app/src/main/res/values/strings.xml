@@ -1,4 +1,7 @@
 <resources>
+    <string name="basket_tester_setting">Share my grocery corrections (7 days)</string>
+    <string name="basket_tester_start_disclosure">For up to 7 days, Beta’s private tester journal can save sanitized grocery wording, suggestions, change instructions and accepted selections. These do not go to Analytics or Google Ads. No recordings, location, address or payment details. You can stop at any time.</string>
+    <string name="basket_report_explanation">Send the reason for this item to the Beta team. This does not change your selection or cart.</string>
     <string name="swiggy_keep_closed_warning">Keep Swiggy closed while Beta builds and checks your cart. Stay in Beta until the check finishes.</string>
     <string name="swiggy_handoff_warning">Opening Swiggy can reload a different cart or address. Check both before paying. Adding to cart does not place an order.</string>
     <string name="swiggy_checkout_action">Review cart, address and payment</string>
@@ -105,12 +108,17 @@
 
     <string name="analytics_settings">Beta settings</string>
     <string name="analytics_consent_title">Help improve Beta?</string>
-    <string name="analytics_consent_message">Beta can share usage and crash information linked to this copy of the app, such as how often carts are built, to improve reliability. No grocery items, addresses, names, GPS coordinates, OTPs, or Swiggy details are ever included. You can change this anytime in Settings.</string>
+    <string name="analytics_consent_message">Beta can share usage and crash information linked to this copy of the app, such as how often carts are built or suggestions are changed. Analytics does not include your words, items, addresses, GPS, OTPs or Swiggy order details. You can change this anytime in Settings.</string>
     <string name="analytics_consent_allow">Allow</string>
     <string name="analytics_consent_not_now">Not now</string>
     <string name="analytics_consent_turn_off">Turn off</string>
 
     <string name="feedback_prompt_title">Did Beta get this right?</string>
+    <string name="give_feedback">Give feedback</string>
+    <string name="feedback_share_test_list">Share a test example</string>
+    <string name="feedback_test_hint">What did you ask for? What did Beta suggest? What did you want instead?</string>
+    <string name="feedback_test_explanation">Only send wording you want the Beta team to read. Edit or remove anything personal. Do not include an address, phone number, or payment information. Up to 4,000 characters; no screenshot or logs.</string>
+    <string name="feedback_send_example">Send this example</string>
     <string name="feedback_prompt_message">Your answer helps us make grocery lists more reliable.</string>
     <string name="feedback_worked">It worked</string>
     <string name="feedback_issue">Something went wrong</string>
@@ -159,6 +167,8 @@
     <string name="matching_provider_openai">OpenAI</string>
     <string name="matching_provider_detail">A consent screen appears before this provider can receive a list.</string>
     <string name="matching_provider_consent">Send your list to %1$s?</string>
+    <string name="matching_shopper_text_disclosure">Beta sends only the grocery list you type or dictate, as text, to %1$s to interpret it. Leave names, addresses, health details and other personal information out of your list. Beta does not send %1$s your voice recording, location, saved addresses, past orders, shop listings, cart or payment details. Swiggy still receives the usual product searches. Your choice is saved on this phone, and you can turn it off at any time.</string>
+    <string name="matching_shopper_pick_disclosure">Beta sends your typed or dictated grocery list as text to %1$s to understand what you want. To suggest matches, Beta sends the list and Swiggy product titles, brands, pack sizes and temporary option numbers to the same provider. Leave names, addresses, health details and other personal information out of your list. Beta does not share your voice recording, location, saved addresses, past orders, prices, cart or payment details with the provider. Swiggy still receives the usual product searches. Nothing is added to your cart in this preview. Your choice is saved on this phone and you can turn it off at any time.</string>
     <string name="matching_provider_allow">Allow %1$s</string>
     <string name="matching_provider_on">%1$s on, this phone</string>
     <string name="matching_provider_turn_off">Turn off %1$s</string>

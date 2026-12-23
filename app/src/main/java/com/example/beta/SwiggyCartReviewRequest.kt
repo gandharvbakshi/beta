@@ -1,7 +1,9 @@
 package com.example.beta
 
+import com.example.beta.SwiggyMcpClient.CataloguePurchaseLimit
 import com.example.beta.SwiggyMcpClient.RecommendationCandidate
 import com.example.beta.SwiggyMcpClient.RequestedItem
+import com.example.beta.automation.IntentCartQuantityMode
 import com.example.beta.automation.ParsedItem
 import java.util.Collections
 
@@ -32,9 +34,12 @@ internal class SwiggyQuantityReviewContext private constructor(
     private val existingItems: List<SwiggyMcpClient.CartPlanItem>,
     private val reviewBasis: String,
 ) {
-    internal fun contains(proposal: SwiggyQuantityProposalBinding): Boolean =
-        proposal.rowIndex !in skipped && items.getOrNull(proposal.rowIndex) == proposal.evidence.sourceItem &&
-            candidates[proposal.rowIndex] == proposal.evidence.candidate
+    internal fun contains(proposal: SwiggyQuantityProposalBinding): Boolean {
+        // Server evidence has no parsed source row, so it cannot join legacy consent carry.
+        val evidence = proposal.evidence as? SwiggyQuantityProposalEvidence.Parsed ?: return false
+        return proposal.rowIndex !in skipped && items.getOrNull(proposal.rowIndex) == evidence.sourceItem &&
+            candidates[proposal.rowIndex] == evidence.candidate
+    }
 
     internal fun binds(snapshot: SwiggyMcpClient.CartPlanSnapshot?): Boolean =
         snapshot != null && snapshot.reviewBasis == reviewBasis && snapshot.existingItems == existingItems
@@ -75,24 +80,61 @@ internal class SwiggyQuantityReviewContext private constructor(
     }
 }
 
+/** Where a review request came from. Parsed holds the detached local basket.
+ * Server holds one receipt instance. Context stays on Parsed. */
+internal sealed class SwiggyCartReviewOrigin {
+    internal class Parsed(
+        val items: List<ParsedItem>,
+        val candidates: Map<Int, RecommendationCandidate>,
+        val skipped: Set<Int>,
+        val contextBasket: GroceryIntentContextBasket? = null,
+    ) : SwiggyCartReviewOrigin()
+
+    internal class Server(val review: SwiggyBasketReview) : SwiggyCartReviewOrigin()
+    internal class StandardPlan(val receipt: StandardCartReceipt) : SwiggyCartReviewOrigin()
+}
+
 /** One owned request snapshot for planning, review, and the final pre-write check.
  * Empty selection is valid but does not authorize a request or a cart mutation. */
 internal class SwiggyCartReviewRequest private constructor(
-    val sourceItems: List<ParsedItem>,
-    private val candidates: Map<Int, RecommendationCandidate>,
-    private val skipped: Set<Int>,
+    val origin: SwiggyCartReviewOrigin,
     val requestedItems: List<RequestedItem>,
     val quantityProposals: List<SwiggyQuantityProposalBinding>,
-    private val contextBasket: GroceryIntentContextBasket? = null,
 ) {
-    override fun equals(other: Any?): Boolean = other is SwiggyCartReviewRequest &&
-        sourceItems == other.sourceItems && candidates == other.candidates && skipped == other.skipped &&
-        requestedItems == other.requestedItems && quantityProposals == other.quantityProposals && contextBasket === other.contextBasket
+    override fun equals(other: Any?): Boolean {
+        if (other !is SwiggyCartReviewRequest) return false
+        return when (val current = origin) {
+            is SwiggyCartReviewOrigin.StandardPlan -> (other.origin as? SwiggyCartReviewOrigin.StandardPlan)?.receipt === current.receipt
+            is SwiggyCartReviewOrigin.Parsed -> {
+                val parsed = other.origin as? SwiggyCartReviewOrigin.Parsed ?: return false
+                current.items == parsed.items && current.candidates == parsed.candidates &&
+                    current.skipped == parsed.skipped && requestedItems == other.requestedItems &&
+                    quantityProposals == other.quantityProposals && current.contextBasket === parsed.contextBasket
+            }
+            is SwiggyCartReviewOrigin.Server -> {
+                val server = other.origin as? SwiggyCartReviewOrigin.Server ?: return false
+                current.review === server.review && requestedItems == other.requestedItems &&
+                    quantityProposals == other.quantityProposals
+            }
+        }
+    }
 
-    override fun hashCode(): Int = listOf(sourceItems, candidates, skipped, requestedItems, quantityProposals, contextBasket).hashCode()
+    override fun hashCode(): Int = when (val current = origin) {
+        is SwiggyCartReviewOrigin.StandardPlan -> System.identityHashCode(current.receipt)
+        is SwiggyCartReviewOrigin.Parsed -> listOf(
+            current.items, current.candidates, current.skipped, requestedItems, quantityProposals, current.contextBasket,
+        ).hashCode()
+        is SwiggyCartReviewOrigin.Server -> listOf(
+            System.identityHashCode(current.review), requestedItems, quantityProposals,
+        ).hashCode()
+    }
+
     override fun toString(): String = "SwiggyCartReviewRequest(<redacted>)"
 
     companion object {
+        fun fromStandardPlan(receipt: StandardCartReceipt) = SwiggyCartReviewRequest(
+            SwiggyCartReviewOrigin.StandardPlan(receipt),receipt.requested,emptyList())
+
         fun build(
             items: List<ParsedItem>,
             candidates: Map<Int, RecommendationCandidate>,
@@ -114,12 +156,61 @@ internal class SwiggyCartReviewRequest private constructor(
             basket.preview(index, candidate)?.let { it to basket.binding(index, candidate) }
         }
 
+        /** Selected rows only. An empty selection is a valid request and authorizes nothing. */
+        fun buildServer(review: SwiggyBasketReview): SwiggyCartReviewRequest? {
+            // Scoped receipts are transport-only until their owner-linked review UI is qualified.
+            if (review.contractVersion != SwiggyBasketReview.CONTRACT) return null
+            val sharedSpins = review.rows.mapNotNull { it.selected?.spinId }
+                .groupingBy { it }.eachCount().filterValues { it > 1 }.keys
+            val requests = mutableListOf<RequestedItem>()
+            val proposals = mutableListOf<SwiggyQuantityProposalBinding>()
+            for (index in review.rows.indices) {
+                val row = review.rows[index]
+                val offer = row.selected ?: continue
+                requests += RequestedItem(
+                    spinId = offer.spinId,
+                    quantity = offer.cartUnits,
+                    displayName = offer.name,
+                    skuId = offer.skuId,
+                    quantityMode = IntentCartQuantityMode.TARGET,
+                    cataloguePurchaseLimit = CataloguePurchaseLimit(
+                        spinId = offer.spinId, skuId = offer.skuId, maxUnits = offer.maxUnits,
+                    ),
+                )
+                val needsProposal = when (offer.quantityBasis) {
+                    SwiggyBasketReview.QuantityBasis.CONVERTED,
+                    SwiggyBasketReview.QuantityBasis.DEFAULT_ONE -> true
+                    SwiggyBasketReview.QuantityBasis.STATED -> offer.spinId in sharedSpins
+                }
+                if (!needsProposal) continue
+                proposals += SwiggyQuantityProposalBinding(
+                    rowIndex = index,
+                    source = row.source.text,
+                    quantity = offer.cartUnits,
+                    spinId = offer.spinId,
+                    skuId = offer.skuId,
+                    evidence = SwiggyQuantityProposalEvidence.Server.bind(review, index),
+                )
+            }
+            val combined = consolidateSwiggyRequestedItems(requests)
+            if (requests.isNotEmpty() && combined.isEmpty()) return null
+            return SwiggyCartReviewRequest(
+                SwiggyCartReviewOrigin.Server(review),
+                Collections.unmodifiableList(ArrayList(combined)),
+                Collections.unmodifiableList(ArrayList(proposals)),
+            )
+        }
+
         private fun buildOwned(
             items: List<ParsedItem>, candidates: Map<Int, RecommendationCandidate>, skipped: Set<Int>,
             contextBasket: GroceryIntentContextBasket?,
             resolve: (Int, ParsedItem, RecommendationCandidate) -> Pair<RequestedItem, SwiggyQuantityProposalBinding?>?,
         ): SwiggyCartReviewRequest? {
             if (!auditedIntentBasketMatches(items)) return null
+            // Check all original rows, including skipped rows: an item checkbox cannot
+            // waive a qualifier whose ownership Standard was unable to establish.
+            if (contextBasket == null && items.none { it.hasAuditedIntent() } &&
+                standardListHasUnownedRequirement(items)) return null
             if (candidates.keys.any { it !in items.indices } || skipped.any { it !in items.indices }) return null
             val source = items.map { it.detachedForSwiggyReview() }
             val candidateCopy = LinkedHashMap(candidates)
@@ -137,9 +228,14 @@ internal class SwiggyCartReviewRequest private constructor(
             val combined = consolidateSwiggyRequestedItems(requests)
             if (requests.isNotEmpty() && combined.isEmpty()) return null
             return SwiggyCartReviewRequest(
-                Collections.unmodifiableList(source), Collections.unmodifiableMap(candidateCopy),
-                Collections.unmodifiableSet(skippedCopy), Collections.unmodifiableList(combined),
-                Collections.unmodifiableList(proposals), contextBasket,
+                SwiggyCartReviewOrigin.Parsed(
+                    Collections.unmodifiableList(source),
+                    Collections.unmodifiableMap(candidateCopy),
+                    Collections.unmodifiableSet(skippedCopy),
+                    contextBasket,
+                ),
+                Collections.unmodifiableList(combined),
+                Collections.unmodifiableList(proposals),
             )
         }
     }

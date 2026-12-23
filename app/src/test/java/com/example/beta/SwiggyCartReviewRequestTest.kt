@@ -101,9 +101,17 @@ class SwiggyCartReviewRequestTest {
 
     @Test
     fun snapshotDetachesMutableInputsAndExposesImmutableRequestAndProposalLists() {
-        val avoid = mutableListOf("no salted butter")
+        val plainButter = candidate("butter", "Butter")
+        assertNull(SwiggyCartReviewRequest.build(
+            listOf(item("butter").copy(avoidPhrases = listOf("no salted butter"))), mapOf(0 to plainButter), emptySet(),
+        ))
+        val avoid = mutableListOf("added salt")
         val original = item("butter").copy(avoidPhrases = avoid)
-        val candidate = candidate("butter", "Butter")
+        assertNull(SwiggyCartReviewRequest.build(listOf(original), mapOf(0 to plainButter), emptySet()))
+        val butterTitle = "Butter No Added Salt"
+        val candidate = plainButter.copy(label = butterTitle, catalogueIngredients = sellerTitleFixture(
+            plainButter.spinId, requireNotNull(plainButter.skuId), butterTitle,
+        ))
         val rows = mutableListOf(original)
         val candidates = mutableMapOf(0 to candidate)
         val skipped = mutableSetOf<Int>()
@@ -115,7 +123,7 @@ class SwiggyCartReviewRequestTest {
         skipped += 0
 
         val unchangedExpected = requireNotNull(SwiggyCartReviewRequest.build(
-            listOf(original.copy(avoidPhrases = listOf("no salted butter"))),
+            listOf(original.copy(avoidPhrases = listOf("added salt"))),
             mapOf(0 to candidate),
             emptySet(),
         ))
@@ -126,9 +134,20 @@ class SwiggyCartReviewRequestTest {
         }
 
         val packet = InstructionParser.parse("two packets milk").single()
-        val offer = packageOffer("Milk Packet", "500 ml")
+        val plainMilk = packageOffer("Milk Packet", "500 ml")
+        val plainAssessment = assessSwiggyIntentQuantity(packet, SwiggyMcpClient.Recommendations(listOf(plainMilk)))
+        assertNull(SwiggyCartReviewRequest.build(
+            listOf(plainAssessment.copy(avoidPhrases = listOf("avoid synthetic ingredient"))), mapOf(0 to plainMilk), emptySet(),
+        ))
+        val mutableAvoid = mutableListOf("added sugar")
+        assertNull(SwiggyCartReviewRequest.build(
+            listOf(plainAssessment.copy(avoidPhrases = mutableAvoid)), mapOf(0 to plainMilk), emptySet(),
+        ))
+        val milkTitle = "Milk Packet No Added Sugar"
+        val offer = plainMilk.copy(label = milkTitle, catalogueIngredients = sellerTitleFixture(
+            plainMilk.spinId, requireNotNull(plainMilk.skuId), milkTitle, variant = "500 ml",
+        ))
         val assessed = assessSwiggyIntentQuantity(packet, SwiggyMcpClient.Recommendations(listOf(offer)))
-        val mutableAvoid = mutableListOf("avoid synthetic ingredient")
         val check = requireNotNull(assessed.intentQuantityCatalogueCheck)
         val sourceProvenance = requireNotNull(assessed.intentQuantityProvenance)
         val mutableSourceLabels = sourceProvenance.opaqueNumericLabels.toMutableSet()
@@ -152,8 +171,8 @@ class SwiggyCartReviewRequestTest {
         mutableSourceLabels += "later-source"
         mutableCatalogueLabels += "later-catalogue"
         mutableCheckCandidates += IntentQuantityCandidate("extra", "extra-sku", "Extra", null, null)
-        val frozenEvidenceItem = withProposal.quantityProposals.single().evidence.sourceItem
-        assertEquals(listOf("avoid synthetic ingredient"), frozenEvidenceItem.avoidPhrases)
+        val frozenEvidenceItem = (withProposal.quantityProposals.single().evidence as SwiggyQuantityProposalEvidence.Parsed).sourceItem
+        assertEquals(listOf("added sugar"), frozenEvidenceItem.avoidPhrases)
         assertEquals(originalSourceLabels, frozenEvidenceItem.intentQuantityProvenance?.opaqueNumericLabels)
         assertEquals(
             originalCatalogueLabels,
@@ -183,9 +202,9 @@ class SwiggyCartReviewRequestTest {
         assertEquals(offer.skuId, proposal.skuId)
         // This ordinary physical offer uses the existing display-only review
         // path. The builder must preserve it, not manufacture typed proof.
-        assertTrue(proposal.evidence.contents is SwiggyRetailOfferContents.DisplayOnly)
+        assertTrue((proposal.evidence as SwiggyQuantityProposalEvidence.Parsed).contents is SwiggyRetailOfferContents.DisplayOnly)
         assertEquals("500 ml", proposal.evidence.packSize)
-        assertEquals("retail-offer-v1", proposal.evidence.resolverVersion)
+        assertEquals("retail-offer-v1", (proposal.evidence as SwiggyQuantityProposalEvidence.Parsed).resolverVersion)
     }
 
     private fun item(query: String) = ParsedItem(rawText = query, query = query)

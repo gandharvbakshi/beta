@@ -34,7 +34,7 @@ class GroceryIntentContextBasketTest {
         val request = requireNotNull(SwiggyCartReviewRequest.buildContext(basket, mapOf(0 to milk), emptySet()))
         assertEquals(2, request.requestedItems.single().quantity)
         assertEquals(1, request.quantityProposals.size)
-        assertEquals("context-offer-v1", request.quantityProposals.single().evidence.resolverVersion)
+        assertEquals("context-offer-v1", (request.quantityProposals.single().evidence as SwiggyQuantityProposalEvidence.Parsed).resolverVersion)
     }
 
     @Test
@@ -220,7 +220,7 @@ class GroceryIntentContextBasketTest {
 
         assertEquals(originalRequest.requestedItems, freshRequest.requestedItems)
         assertNotEquals("same candidate data cannot carry request identity across an edit", originalRequest, freshRequest)
-        assertEquals(listOf("2 Amul milk", "3 curd"), freshRequest.sourceItems.map { it.rawText })
+        assertEquals(listOf("2 Amul milk", "3 curd"), (freshRequest.origin as SwiggyCartReviewOrigin.Parsed).items.map { it.rawText })
     }
 
     @Test
@@ -402,11 +402,11 @@ class GroceryIntentContextBasketTest {
             assertNull(item.intentQuantityProvenance)
 
             // The one selected SKU is a review-plan unit, not a source count claim.
-            val offer = candidate("$name 1 pack", "default-$index")
+            val offer = candidate(name, "default-$index", variant = "100 g").withTestSaleReceipts(name, "100 g")
             val basket = requireNotNull(GroceryIntentContextBasket.create(preparation,
                 listOf(recommendations(swiggyRecommendationQuery(item), offer))))
             val request = requireNotNull(SwiggyCartReviewRequest.buildContext(basket, mapOf(0 to offer), emptySet()))
-            assertTrue(request.sourceItems.single().quantity is com.example.beta.automation.Quantity.Default)
+            assertTrue((request.origin as SwiggyCartReviewOrigin.Parsed).items.single().quantity is com.example.beta.automation.Quantity.Default)
             assertEquals(1, request.requestedItems.single().quantity)
             assertTrue("unspecified source rows do not gain quantity proposals", request.quantityProposals.isEmpty())
         }
@@ -430,16 +430,28 @@ class GroceryIntentContextBasketTest {
         assertEquals(1, (preparation.legacyPreparation.items[0].quantity as com.example.beta.automation.Quantity.Count).n)
         assertTrue(preparation.legacyPreparation.items[1].quantity is com.example.beta.automation.Quantity.Default)
         val correct = candidate("Cheese Slices 250 g", "cheese-250")
-        val gingerCandidate = candidate("Ginger 1 pack", "ginger-default")
+        val gingerCandidate = candidate("Ginger", "ginger-default", variant = "100 g")
+            .withTestSaleReceipts("Ginger", "100 g")
+        val gingerQuery = swiggyRecommendationQuery(preparation.legacyPreparation.items[1])
         val basket = requireNotNull(GroceryIntentContextBasket.create(preparation,
             listOf(recommendations(swiggyRecommendationQuery(item), correct),
-                recommendations(swiggyRecommendationQuery(preparation.legacyPreparation.items[1]), gingerCandidate))))
+                recommendations(gingerQuery, gingerCandidate))))
         val resolution = basket.resolution(0, correct)
-        assertTrue("the source count is one outer packet, not 250 units: $resolution",
-            resolution !is SwiggyCartQuantityResolution.Held)
+        assertEquals("the source count is one outer packet, not 250 units: $resolution",
+            1, basket.preview(0, correct)?.quantity)
+        assertEquals(SwiggyCartQuantityResolution.Exact(1), basket.resolution(1, gingerCandidate))
         val request = requireNotNull(SwiggyCartReviewRequest.buildContext(basket, mapOf(0 to correct, 1 to gingerCandidate), emptySet()))
         assertEquals(mapOf("cheese-250" to 1, "ginger-default" to 1), request.requestedItems.associate { it.spinId to it.quantity })
-        assertEquals(source, request.sourceItems.first().rawText)
+        assertEquals(source, (request.origin as SwiggyCartReviewOrigin.Parsed).items.first().rawText)
+
+        val displayOnlyGinger = candidate("Ginger 1 pack", "ginger-default")
+        val unverifiedBasket = requireNotNull(GroceryIntentContextBasket.create(preparation,
+            listOf(recommendations(swiggyRecommendationQuery(item), correct),
+                recommendations(gingerQuery, displayOnlyGinger))))
+        assertEquals(1, unverifiedBasket.preview(0, correct)?.quantity)
+        assertTrue(unverifiedBasket.resolution(1, displayOnlyGinger) is SwiggyCartQuantityResolution.Held)
+        assertNull(SwiggyCartReviewRequest.buildContext(unverifiedBasket,
+            mapOf(0 to correct, 1 to displayOnlyGinger), emptySet()))
 
         val wrongOffers = listOf(
             candidate("Cheese Slices 500 g", "cheese-wrong-size"),
@@ -488,9 +500,9 @@ class GroceryIntentContextBasketTest {
         assertEquals(4, sourceDraft.size)
 
         val lactoseFree = candidate("Lactose-Free Milk 500 g", "milk-lactose-free")
-        val orangeOffer = candidate("Oranges 1 pack", "oranges")
+        val orangeOffer = candidate("Oranges", "oranges", variant = "250 g").withTestSaleReceipts("Oranges", "250 g")
         val chilliOffer = candidate("Red Chilli Powder 250 g", "chilli-250")
-        val cucumberOffer = candidate("Cucumber 1 pack", "cucumber")
+        val cucumberOffer = candidate("Cucumber", "cucumber", variant = "250 g").withTestSaleReceipts("Cucumber", "250 g")
         val selected = mapOf(0 to lactoseFree, 1 to orangeOffer, 2 to chilliOffer, 3 to cucumberOffer)
         val positiveBasket = requireNotNull(GroceryIntentContextBasket.create(preparation,
             catalogues(preparation, mapOf(milk to lactoseFree, oranges to orangeOffer,

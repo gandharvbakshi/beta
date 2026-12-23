@@ -1,8 +1,7 @@
 package com.example.beta
 
-import java.text.BreakIterator
 import java.util.Collections
-import java.util.Locale
+import java.util.regex.Pattern
 
 /**
  * User-authored text edits, never model evidence or permission to add anything.
@@ -49,26 +48,38 @@ internal class GroceryIntentRequestRevision private constructor(
             isSourceBoundary(source.startUtf16) && isSourceBoundary(source.endUtf16)
 
     internal fun isSourceBoundary(offset: Int): Boolean {
-        if (offset !in 0..instruction.length) return false
-        val boundaries = BreakIterator.getCharacterInstance(Locale.ROOT).apply { setText(instruction) }
-        return safeBoundary(boundaries, offset)
+        if (offset !in 0..instruction.length || !isExtendedGraphemeBoundary(offset)) return false
+        return safeBoundary(offset)
     }
 
-    private fun safeBoundary(boundaries: BreakIterator, offset: Int): Boolean {
-        if (!boundaries.isBoundary(offset)) return false
+    private fun isExtendedGraphemeBoundary(offset: Int): Boolean {
+        if (offset == 0) return true
+        val matcher = extendedGrapheme.matcher(instruction)
+        while (matcher.find()) {
+            if (matcher.end() > offset) return false
+            if (matcher.end() == offset) return true
+        }
+        return false
+    }
+
+    private fun safeBoundary(offset: Int): Boolean {
         if (offset == 0 || offset == instruction.length) return true
-        // Older runtime Unicode tables can split an Indic consonant after its
-        // combining linker. Conservatively require a larger edit span whenever
-        // a mark directly precedes a letter; never normalize or drop the mark.
+        // Older Unicode tables can split Indic consonants after a linker and
+        // joiner. Keep intervening marks/ZWJ/ZWNJ with the letters on both sides;
+        // conservatively require a larger edit span, never normalize or drop text.
         if (!Character.isLetter(instruction.codePointAt(offset))) return true
         var base = offset
-        while (base > 0 && isMark(instruction.codePointBefore(base))) {
-            base -= Character.charCount(instruction.codePointBefore(base))
+        while (base > 0) {
+            val previous = instruction.codePointBefore(base)
+            if (!isMark(previous) && previous != 0x200D && previous != 0x200C) break
+            base -= Character.charCount(previous)
         }
         return base == offset || base == 0 || !Character.isLetter(instruction.codePointBefore(base))
     }
 
     companion object {
+        private val extendedGrapheme: Pattern = Pattern.compile("\\X")
+
         private fun isMark(codePoint: Int): Boolean = when (Character.getType(codePoint)) {
             Character.NON_SPACING_MARK.toInt(), Character.COMBINING_SPACING_MARK.toInt(),
             Character.ENCLOSING_MARK.toInt() -> true

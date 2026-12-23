@@ -20,6 +20,7 @@ internal class SwiggyDraftStore(
     context: Context,
     private val fileName: String = DEFAULT_FILE_NAME,
     private val expireAfterMillis: Long? = TTL_MILLIS,
+    private val extendedCartReceipt: Boolean = false,
 ) {
     init {
         require(isSafeBasename(fileName)) {
@@ -138,7 +139,9 @@ internal class SwiggyDraftStore(
         saveLegacy(text, nowMillis)
     }
 
-    private fun saveLegacy(text: String, nowMillis: Long, maxChars: Int = MAX_TEXT_CHARS): Boolean {
+    private val legacyTextLimit get() = if (extendedCartReceipt) CartReceiptWire.MAX_COMPLETE else MAX_TEXT_CHARS
+
+    private fun saveLegacy(text: String, nowMillis: Long, maxChars: Int = legacyTextLimit): Boolean {
         if (nowMillis < 0L) return false
         if (text.isBlank()) return clear(nowMillis)
         if (text.length > maxChars) return false
@@ -212,7 +215,7 @@ internal class SwiggyDraftStore(
         if (raw.isEmpty() || raw.size > maxFileBytes) return null
         return runCatching {
             val record = readRecord(decrypt(raw, key))
-            val legacyLimit = if (isMainDraftFile) MAX_RECOVERY_TEXT_CHARS else MAX_TEXT_CHARS
+            val legacyLimit = if (isMainDraftFile) MAX_RECOVERY_TEXT_CHARS else legacyTextLimit
             when {
                 record.timestampMillis < 0L -> null
                 expireAfterMillis != null && record.timestampMillis > nowMillis -> null

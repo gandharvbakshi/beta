@@ -17,8 +17,16 @@ internal class GroceryIntentInterpretedReview private constructor(
     private val rows: List<InterpretedRow>,
     private val background: List<GroceryIntentReviewV2Quote>,
     internal val holdReasons: Set<GroceryIntentInterpretedHoldReason>,
+    private val editRanges: List<IntRange>,
+    private val readBackRanges: List<IntRange>,
 ) {
     override fun toString() = "GroceryIntentInterpretedReview(<redacted>)"
+
+    /** Edit navigation only. No rejected row or surviving ParsedItem leaves this branch. */
+    fun prepareOrRequestEdit(): GroceryIntentPreparation {
+        if (holdReasons.isNotEmpty() && editRanges.isNotEmpty()) throw GroceryLocalEditHold(editRanges, readBackRanges)
+        return prepareForReview()
+    }
 
     fun prepareForReview(): GroceryIntentPreparation {
         // An unsupported row/scope holds the entire original, not the surviving
@@ -26,22 +34,24 @@ internal class GroceryIntentInterpretedReview private constructor(
         if (holdReasons.isNotEmpty() || rows.isEmpty()) throw IntentNeedsReviewException(listOf(instruction), localEditOnly = true)
         val basket = AuditedIntentBasket(instruction, fingerprint, rows.size, wireSnapshot, background)
         val items = rows.map { row ->
-            val identity = listOf(row.item.name)
+            val identity = listOf(requireNotNull(row.merchandise).searchName(row.item.name, row.packaging))
             val form = row.packaging?.takeUnless { it in setOf("pack", "packet") }?.replace('_', ' ')
                 ?.takeUnless { intentEvidenceTokens(identity.joinToString(" ")).containsAll(intentEvidenceTokens(it)) }
-            val query = (identity + listOfNotNull(form) +
-                listOfNotNull(row.pack?.let { normalizePack(it.value, it.unit) }
-                    ?.let { "${it.first} ${it.second}" })).distinct().joinToString(" ")
+            val measure = row.pack?.let { normalizePack(it.value, it.unit) }?.let { "${it.first} ${it.second}" }
+            val query = (identity + listOfNotNull(form, measure)).distinct().joinToString(" ")
+            val strict = row.merchandise.compoundOuterSpelling?.let {
+                (identity + listOfNotNull(it, measure)).joinToString(" ")
+            } ?: query
             val exclusions = frozen(row.predicates.map { it.literalExclusion() }.distinct())
             val base = ParsedItem(
-                rawText = row.item.sourceText, query = query, strictMatchPhrase = query,
+                rawText = row.item.sourceText, query = query, strictMatchPhrase = strict,
                 quantity = interpretedQuantity(row.item.quantity, row.item.quantityUnit),
                 avoidPhrases = exclusions, requiresIntentQuantityProof = true,
                 retailPackCount = row.role == "retail_units", logicalPieceCount = row.role == "requested_pieces",
             )
             AuditedIntentProvenance.create(basket, row.index, base, row.role, row.packaging,
                 requireNotNull(row.merchandise), row.quantity, row.pack, row.predicates, row.sellerRequirement, row.bareHighPieceIdentity,
-                row.distribution?.genericOuter == true).project()
+                row.distribution?.genericOuter == true, row.countedSaleForm).project()
         }
         return GroceryIntentPreparation(frozen(items), emptyList(), auditedBasket = basket)
     }
@@ -197,6 +207,10 @@ internal class GroceryIntentInterpretedReview private constructor(
                 val trailingSize = if (rowAudit.issues.isEmpty() && distribution == null)
                     terminalNamedRetailSizeRole(originalInstruction, evidence.primary, item.name, rowAudit.role,
                         rowAudit.packaging, quantity, pack) else null
+                val named = if (rowAudit.issues.isEmpty() && quantity != null && item.quantityUnit in setOf("count", "pack", "piece") &&
+                    pack == null && item.sourceText.contains("of", ignoreCase = true)) sourceNamedRetailCountReceipt(item.sourceText)
+                    ?.takeIf { it.packaging !in setOf("pack", "packet") && it.qualifier == null && it.size == null &&
+                        it.count.startUtf16 == quantity.startUtf16 && it.count.endUtf16 == quantity.endUtf16 } else null
                 if (rowAudit.issues.isEmpty()) {
                     requireRole(item, rowAudit.role, rowAudit.packageRole)
                     if (trailingSize == false || (trailingSize == null &&
@@ -205,14 +219,8 @@ internal class GroceryIntentInterpretedReview private constructor(
                         holdReasons += GroceryIntentInterpretedHoldReason(GroceryIntentInterpretedHoldCode.UNRESOLVED_QUANTITY_ROLE, index)
                     // Compare independently bound source mentions, not SKU names
                     // or model labels. Never turn a named outer into inner pieces.
-                    if (quantity != null && item.quantityUnit in setOf("count", "pack", "piece") &&
-                        pack == null && item.sourceText.contains("of", ignoreCase = true)) {
-                        val named = sourceNamedRetailCountReceipt(item.sourceText)
-                        if (named != null && named.packaging !in setOf("pack", "packet") && named.qualifier == null &&
-                            named.size == null && named.count.startUtf16 == quantity.startUtf16 && named.count.endUtf16 == quantity.endUtf16 &&
-                            (rowAudit.role != "retail_units" || rowAudit.packaging != named.packaging))
-                            holdReasons += GroceryIntentInterpretedHoldReason(GroceryIntentInterpretedHoldCode.UNRESOLVED_QUANTITY_ROLE, index)
-                    }
+                    if (named != null && (rowAudit.role != "retail_units" || rowAudit.packaging != named.packaging))
+                        holdReasons += GroceryIntentInterpretedHoldReason(GroceryIntentInterpretedHoldCode.UNRESOLVED_QUANTITY_ROLE, index)
                     require(requirements.all { it.meaning.kind != "unsupported" &&
                         it.meaning == rowAudit.requirements.getValue(it.id) })
                 }
@@ -241,7 +249,13 @@ internal class GroceryIntentInterpretedReview private constructor(
                 InterpretedRow(index, item, evidence.primary, rowAudit.role,
                     rowAudit.packaging.takeUnless { distribution?.genericOuter == true }, quantity, pack,
                     frozen(predicates), sellerRequirement, distribution = distribution, trailingSizeProven = trailingSize == true,
-                    merchandise = merchandise)
+                    merchandise = merchandise, countedSaleForm = named?.takeIf { receipt ->
+                        rowAudit.role == "retail_units" && rowAudit.packaging == receipt.packaging && distribution?.genericOuter != true &&
+                            merchandise != null && merchandise.pieceContents == null && merchandise.compoundOuterSpelling == null &&
+                            quantity != null && receipt.count.value.compareTo(quantity.value) == 0 &&
+                            merchandise.matchesSourceName(receipt.source.substring(receipt.identity)) &&
+                            sellerRequirement?.requirements.orEmpty().all { groceryIntentRetailContainerKey(it.text) == receipt.packaging }
+                    }?.packaging)
             }
             require((rows.map { it.index } + blocked.map { it.rowIndex }).sorted() == (0 until count).toList())
             require(rows.none { row -> rows.any { it.index != row.index && it.primary.overlaps(row.primary) } })
@@ -277,8 +291,17 @@ internal class GroceryIntentInterpretedReview private constructor(
             val affirmativeEdge = affirmativeListEndStart(originalInstruction)
             val primaries = inSourceOrder.map { it.primary }
             val ownedScope by lazy { groceryIntentCoordinatedItemContextProven(originalInstruction, primaries) }
+            // A held, separately attested source phrase is not a shopping item or
+            // background. It can delimit a sibling for editing, never for a cart.
+            val separate = if (contexts.isEmpty() && blocked.isNotEmpty() &&
+                blocked.all { it.issueCodes == listOf(separateSaleUnitIssue) && it.excludedContext.isEmpty() } &&
+                !groceryIntentExplicitOrderEdit.containsMatchIn(originalInstruction) && !orderScopeOperator.containsMatchIn(originalInstruction))
+                independentlyOwnedEntries(originalInstruction, rows, blocked, sources)?.map { it.second }?.takeIf { all ->
+                    all.zipWithNext().all { (l, r) -> hardSaleUnitGap.matches(originalInstruction.substring(l.endUtf16, r.startUtf16)) }
+                } else null
+            val boundariesForCounts = separate ?: primaries
             val countedScope by lazy {
-                ownedScope || affirmativeEdge == null && (detachedShoppingDiscourse(originalInstruction, primaries) ||
+                separate != null || ownedScope || affirmativeEdge == null && (detachedShoppingDiscourse(originalInstruction, primaries) ||
                     markedInitialItemScope(originalInstruction, inSourceOrder, primaries))
             }
             if (holdReasons.isEmpty()) affirmativeEdge?.let { edge ->
@@ -287,8 +310,9 @@ internal class GroceryIntentInterpretedReview private constructor(
                     holdReasons += GroceryIntentInterpretedHoldReason(GroceryIntentInterpretedHoldCode.UNSUPPORTED_CONTEXT)
             }
             inSourceOrder.forEachIndexed { index, row ->
-                val next = inSourceOrder.getOrNull(index + 1)?.primary?.startUtf16
-                val previous = inSourceOrder.getOrNull(index - 1)?.primary?.endUtf16 ?: 0
+                val at = if (separate == null) index else boundariesForCounts.indexOf(row.primary)
+                val next = boundariesForCounts.getOrNull(at + 1)?.startUtf16
+                val previous = boundariesForCounts.getOrNull(at - 1)?.endUtf16 ?: 0
                 val body = if (next == null && affirmativeEdge != null &&
                     affirmativeEdge in row.primary.startUtf16 until row.primary.endUtf16 &&
                     row.primary.endUtf16 == originalInstruction.length)
@@ -309,12 +333,16 @@ internal class GroceryIntentInterpretedReview private constructor(
                 val contextOwned = groceryIntentCoordinatedItemContextProven(originalInstruction, inSourceOrder.map { it.primary })
                 inSourceOrder.forEachIndexed { index, row ->
                     if (row.distribution == null && !row.trailingSizeProven) return@forEachIndexed
-                    val previous = inSourceOrder.getOrNull(index - 1)?.primary
+                    val previousRow = inSourceOrder.getOrNull(index - 1)
+                    val previous = previousRow?.primary
                     // "Two jars of A and two jars of B, each one 500 g" does
                     // not assign the shared size exclusively to the last row.
                     val joinsPrevious = previous != null && previous.text.trimEnd().last() !in ".!;।" &&
                         originalInstruction.substring(previous.endUtf16, row.primary.startUtf16).none { c -> c in ".!;।\r\n" }
-                    if (!contextOwned || joinsPrevious || !groceryIntentSourceClauseEndProven(originalInstruction, row.primary.text,
+                    // Repeated, independently proved per-unit sizes close each conjunct.
+                    // A bare count, a model size alone or a singular implicit size cannot do this.
+                    val separateSizes = row.hasExplicitPluralUnitSize() && previousRow?.hasExplicitPluralUnitSize() == true
+                    if (!contextOwned || (joinsPrevious && !separateSizes) || !groceryIntentSourceClauseEndProven(originalInstruction, row.primary.text,
                             row.distribution?.terminalEnd ?: row.primary.text.length))
                         holdReasons += GroceryIntentInterpretedHoldReason(GroceryIntentInterpretedHoldCode.UNSUPPORTED_CONTEXT, row.index)
                 }
@@ -340,11 +368,92 @@ internal class GroceryIntentInterpretedReview private constructor(
                     }
                 }
             } else ordered
+            val editRanges = scopedEditRanges(originalInstruction, holdReasons, rows, blocked, auditRows, sources)
+            val readBack = if (editRanges.isEmpty() || contexts.isNotEmpty()) emptyList() else
+                verifiedReadBackRanges(originalInstruction, rows, blocked, sources, audits, holdReasons)
             return GroceryIntentInterpretedReview(originalInstruction, fingerprint, snapshot, frozen(ready),
                 frozen(sources.filter { it.role == "background" }.map { it.source }),
-                Collections.unmodifiableSet(LinkedHashSet(holdReasons)))
+                Collections.unmodifiableSet(LinkedHashSet(holdReasons)), editRanges, readBack)
         }
     }
+}
+
+// Display facts only. Prove every displayed amount and complete noun against a separate original clause;
+// the absence of an issue alone is not proof. Complex or incomplete partitions keep the existing editor.
+private fun verifiedReadBackRanges(original: String, rows: List<InterpretedRow>,
+    blocked: List<GroceryIntentReviewV2BlockedRow>, sources: List<SourceAudit>, audits: Map<Int, RowAudit>,
+    reasons: Set<GroceryIntentInterpretedHoldReason>): List<IntRange> {
+    val entries = independentlyOwnedEntries(original, rows, blocked, sources) ?: return emptyList()
+    val quotes = entries.map { it.second }
+    if (quotes.isEmpty() || quotes.first().startUtf16 != 0 || quotes.last().endUtf16 != original.length ||
+        !quotes.zipWithNext().all { (a,b) -> hardSaleUnitGap.matches(original.substring(a.endUtf16, b.startUtf16)) }) return emptyList()
+    val held = reasons.mapNotNull { it.rowIndex }.toSet()
+    val verified = mutableListOf<IntRange>()
+    for ((index, source) in entries) {
+        if (index in held) continue
+        val row = rows.singleOrNull { it.index == index } ?: return emptyList()
+        val noun = row.merchandise ?: return emptyList()
+        val amount = row.quantity ?: return emptyList() // Never supply a default one.
+        if (audits.getValue(index).issues.isNotEmpty() || source != row.primary || source.text.length > 320 ||
+            amount.source != source.text || amount.startUtf16 != 0 || row.pack != null || row.packaging != null ||
+            row.sellerRequirement != null || row.predicates.isNotEmpty() || row.distribution != null || row.trailingSizeProven ||
+            !noun.belongsTo(source.text, row.predicates, row.sellerRequirement) ||
+            !source.text.endsWith(" " + noun.merchantNoun) || !groceryIntentSourceClauseContextProven(original, source.text, source.text.length))
+            return emptyList()
+        when (row.role) {
+            "requested_pieces" -> if (amount.unit !in setOf("count","piece") || amount.value !in BigDecimal.ONE..BigDecimal(20) ||
+                amount.value.stripTrailingZeros().scale() > 0 || source.text.substring(amount.endUtf16).trimStart(' ', '\t') != noun.merchantNoun)
+                return emptyList()
+            "physical_total" -> if (amount.unit !in setOf("g","kg","ml","l")) return emptyList()
+            else -> return emptyList()
+        }
+        verified += source.startUtf16 until source.endUtf16
+    }
+    return frozen(verified)
+}
+
+/** A well-formed hold can point the editor at original words, never a replacement.
+ * Unknown, shared and order-level obligations need the entire original editor. */
+private fun scopedEditRanges(original: String, reasons: Set<GroceryIntentInterpretedHoldReason>,
+    rows: List<InterpretedRow>, blocked: List<GroceryIntentReviewV2BlockedRow>,
+    audit: List<RowAudit>, sources: List<SourceAudit>): List<IntRange> {
+    if (reasons.isEmpty() || reasons.any { it.rowIndex == null || it.code == GroceryIntentInterpretedHoldCode.UNSUPPORTED_CONTEXT } ||
+        audit.any { row -> row.issues.any { it !in localEditAuditIssues } } ||
+        blocked.any { it.excludedContext.isNotEmpty() || it.issueCodes.any { code -> code !in localBindingIssues } } ||
+        groceryIntentExplicitOrderEdit.containsMatchIn(original) || orderScopeOperator.containsMatchIn(original)) return emptyList()
+    val affected = reasons.mapNotNull { it.rowIndex }.toSet()
+    if (affected.size !in 1..3 || affected.size >= audit.size) return emptyList()
+    val entries = independentlyOwnedEntries(original, rows, blocked, sources) ?: return emptyList()
+    val quotes = entries.map { it.second }
+    if (blocked.any { separateSaleUnitIssue in it.issueCodes } && !quotes.zipWithNext().all { (l,r) ->
+            hardSaleUnitGap.matches(original.substring(l.endUtf16,r.startUtf16))
+        }) return emptyList()
+    // In "sugar-free biscuits and juice" scope may cross the conjunction,
+    // even if the producer attached the modifier to just one row.
+    if ((audit.any { it.requirements.isNotEmpty() || "diet" in it.issues } ||
+            hasRestrictionOperator(original) || groceryIntentPropertiesIn(original).isNotEmpty()) &&
+        quotes.zipWithNext().any { (a, b) -> original.substring(a.endUtf16, b.startUtf16)
+            .none { it in ";.!?।\r\n" } }) return emptyList()
+    val ranges = entries.filter { it.first in affected }.map { (_, q) -> q.startUtf16 until q.endUtf16 }
+    return frozen(ranges).takeIf { GroceryIntentEditHints.fromRanges(original, ranges).size == affected.size } ?: emptyList()
+}
+
+private val localEditAuditIssues = setOf("binding", "product", "quantity", "size", "diet")
+private const val separateSaleUnitIssue = "separate_unresolved_sale_unit"
+private val hardSaleUnitGap = Regex("[ \\t]*(?:;|\\r?\\n)[ \\t]*")
+private val localBindingIssues = setOf("value_amount_not_unique", "amount_has_multiple_roles", "contextual_amount_unassigned", separateSaleUnitIssue)
+
+private fun independentlyOwnedEntries(original: String, rows: List<InterpretedRow>, blocked: List<GroceryIntentReviewV2BlockedRow>,
+    sources: List<SourceAudit>): List<Pair<Int, GroceryIntentReviewV2Quote>>? {
+    val entries = (rows.map { it.index to it.primary } +
+        blocked.map { it.rowIndex to (it.source ?: return null) }).sortedBy { it.first }
+    val quotes = entries.map { it.second }
+    if (!groceryIntentCoordinatedItemContextProven(original, quotes) ||
+        quotes.any { !uniqueExactQuoteInInstruction(original, it) || !affirmativeRequestMember(it.text) ||
+            groceryIntentPurchaseScopeContextRanges(it.text).isNotEmpty() } ||
+        sources.any { atom -> atom.owners != entries.filter { it.second.overlaps(atom.source) }.map { it.first } ||
+            atom.owners.size > 1 || atom.role == "unresolved" }) return null
+    return entries
 }
 
 internal enum class GroceryIntentInterpretedHoldCode(val wireValue: String) {
@@ -394,6 +503,7 @@ class AuditedIntentProvenance private constructor(
     private val sellerPropertyRequirement: SellerPropertyRequirement?,
     internal val bareHighPieceIdentity: String?,
     internal val sourceGenericOuter: Boolean,
+    internal val countedSaleForm: String?,
 ) {
     init { require(merchandise.belongsTo(expected.rawText, ingredients, sellerPropertyRequirement)) }
     internal fun project(): ParsedItem = expected.copy(intentQuantityProvenance = proof())
@@ -416,9 +526,10 @@ class AuditedIntentProvenance private constructor(
     companion object {
         internal fun create(basket: AuditedIntentBasket, rowIndex: Int, expected: ParsedItem, role: String,
             packaging: String?, merchandise: SourceMerchandise, quantity: IntentLocalAmount?, pack: IntentLocalAmount?, ingredients: List<IngredientPredicate>,
-            sellerProperties: SellerPropertyRequirement?, bareHighPieceIdentity: String?, sourceGenericOuter: Boolean = false) =
+            sellerProperties: SellerPropertyRequirement?, bareHighPieceIdentity: String?, sourceGenericOuter: Boolean = false,
+            countedSaleForm: String? = null) =
             AuditedIntentProvenance(basket, rowIndex, expected.copy(avoidPhrases = frozen(expected.avoidPhrases)),
-                role, packaging, merchandise, quantity, pack, frozen(ingredients), sellerProperties, bareHighPieceIdentity, sourceGenericOuter)
+                role, packaging, merchandise, quantity, pack, frozen(ingredients), sellerProperties, bareHighPieceIdentity, sourceGenericOuter, countedSaleForm)
     }
 }
 
@@ -445,10 +556,15 @@ internal fun auditedIntentBasketMatches(items: List<ParsedItem>, instruction: St
     }
 }
 
+private fun InterpretedRow.hasExplicitPluralUnitSize(): Boolean =
+    role == "retail_units" && pack != null && quantity?.value?.let { it > BigDecimal.ONE } == true &&
+        (trailingSizeProven || distribution != null)
+
 private data class InterpretedRow(val index: Int, val item: GroceryIntentReviewV2Item, val primary: GroceryIntentReviewV2Quote,
     val role: String, val packaging: String?, val quantity: IntentLocalAmount?, val pack: IntentLocalAmount?,
     val predicates: List<IngredientPredicate>, val sellerRequirement: SellerPropertyRequirement?, val bareHighPieceIdentity: String? = null,
-    val distribution: SourceDistributiveSize? = null, val trailingSizeProven: Boolean = false, val merchandise: SourceMerchandise? = null)
+    val distribution: SourceDistributiveSize? = null, val trailingSizeProven: Boolean = false, val merchandise: SourceMerchandise? = null,
+    val countedSaleForm: String? = null)
 
 private fun markedInitialItemScope(original: String, ordered: List<InterpretedRow>, primaries: List<GroceryIntentReviewV2Quote>): Boolean {
     val first = ordered.firstOrNull() ?: return false
@@ -512,7 +628,7 @@ private fun InterpretedRow.discreteUnitAccountedFor(original: String, previous: 
         if (rest.isNotEmpty() && !countCourtesy.matches(rest) &&
             !(next != null && countJoin.matches(rest))) return false
     }
-    if (distribution != null || trailingSizeProven) return true // complete source-owned construction
+    if (distribution != null || trailingSizeProven || merchandise?.pieceContents != null) return true // complete source-owned construction
     // Remove only the exact inner measure, never all words after the count.
     val residual = if (pack != null && pack.startUtf16 >= n.endUtf16) {
         val measureEnd = GroceryIntentPhysicalUnitMatcher.after(primary.text, pack.endUtf16, pack.unit)?.end
@@ -565,6 +681,18 @@ internal class SourceMerchandiseProperty private constructor(private val primary
         if (predicates.isNotEmpty()) ingredients.containsAll(predicates) else seller?.source == primary && quote in seller.requirements
 
     companion object {
+        internal fun fromAttributedSeller(primary: GroceryIntentReviewV2Quote, quote: GroceryIntentReviewV2Quote,
+            seller: SellerPropertyRequirement?, shape: SourceRetailCountReceipt): SourceMerchandiseProperty? {
+            val property = SourceMerchandiseProperty(primary, quote, emptySet())
+            if (shape.source != primary.text || !property.enforced(emptyList(), seller)) return null
+            val range = property.rangeFor(primary) ?: return null
+            val noun = shape.identity
+            if (range == shape.container || range.first >= noun.first && range.last <= noun.last &&
+                (range.first == noun.first || primary.text[range.first - 1] in " \t") &&
+                (range.last == noun.last || primary.text[range.last + 1] in " \t")) return property
+            return null
+        }
+
         internal fun fromSource(primary: GroceryIntentReviewV2Quote, quote: GroceryIntentReviewV2Quote, kind: String,
             predicates: Set<IngredientPredicate>, seller: SellerPropertyRequirement?): SourceMerchandiseProperty? {
             val start = quote.startUtf16 - primary.startUtf16
@@ -634,11 +762,17 @@ private fun hasRestrictionOperator(text: String): Boolean = explicitRestriction.
 private val orderScopeOperator = Regex(
     """(?ix)(?<![\p{L}\p{M}\p{N}_])(?:
         if | unless | otherwise | rather\s+than | provided\s+that |
-        (?:agar|अगर|यदि)\s+[^.;!?।\r\n]{1,120}?\s+(?:toh?|तो|तभी|ho|mile|mila|हो|मिले|मिला) |
+        (?:agar|अगर|यदि)\s+(?:[^.;!?।\r\n]{1,120}?\s+)?(?:toh?|तो|तभी|ho|mile|mila|हो|मिले|मिला|mil\s+jaa?ye) |
         (?:before|after|by)\s+(?:breakfast|lunch|dinner|noon|midnight|tonight|tomorrow) |
         (?:today|tomorrow|this)\s+(?:morning|afternoon|evening|night)
     )(?![\p{L}\p{M}\p{N}_])""",
 )
+/** Share the interpreted classifier with Standard. Inspect the original clause, never
+ * delete its punctuation or return a shorter shopping phrase. A naked "agar" is not a condition. */
+internal fun beginsWithOrderScope(text: String): Boolean {
+    val start = text.indexOfFirst { !it.isWhitespace() && Character.getType(it) != Character.START_PUNCTUATION.toInt() }
+    return start >= 0 && orderScopeOperator.matchAt(text, start) != null
+}
 private val detachedDietForms = setOf("lowfat", "noaddedsugar", "sugarfree", "unsweetened", "unsalted",
     "glutenfree", "lactosefree", "vegetarian", "vegan")
 private val standaloneCourtesy = Regex("""(?i)[\s.,;!?]*no\s+(?:worries|problem)[\s.,;!?]*""")

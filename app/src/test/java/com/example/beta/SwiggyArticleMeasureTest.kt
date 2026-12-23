@@ -20,13 +20,28 @@ class SwiggyArticleMeasureTest {
             val row = parsed.single()
             assertEquals(source, title.lowercase(), row.query.lowercase())
             assertEquals(source, if (pack.endsWith("ml")) Quantity.Volume(1000) else Quantity.Weight(1000), row.quantity)
-            val good = offer(title,pack)
+            // The original display/quantity fixture does not supply a seller title for produce.
+            val good = formSeller("article", title, pack)
+            if (row.bareProduceSubject() == null) {
+                val original = offer(title, pack)
+                val assessed = assessSwiggyIntentQuantity(row, SwiggyMcpClient.Recommendations(listOf(original)))
+                val request = SwiggyCartReviewRequest.build(listOf(assessed), mapOf(0 to original), emptySet())
+                assertEquals(source, 4, request?.requestedItems?.single()?.quantity)
+            } else {
+                for (missing in listOf(offer(title, pack), good.copy(catalogueIngredients = null),
+                    good.copy(skuId = "unrelated"))) {
+                    val assessed = assessSwiggyIntentQuantity(row, SwiggyMcpClient.Recommendations(listOf(missing)))
+                    assertNull(source, SwiggyCartReviewRequest.build(listOf(assessed), mapOf(0 to missing), emptySet()))
+                }
+            }
             val checked = assessSwiggyIntentQuantity(row,SwiggyMcpClient.Recommendations(listOf(good)))
             val final = SwiggyCartReviewRequest.build(listOf(checked),mapOf(0 to good),emptySet())
             assertNotNull(source,final)
             assertEquals(source,4,final!!.requestedItems.single().quantity)
             assertTrue(source,final.quantityProposals.isEmpty())
-            for (bad in listOf(offer("Unrelated Paper",pack),offer(title,if(pack.endsWith("ml")) "300 ml" else "300 g"))) {
+            val otherSize = if (pack.endsWith("ml")) "300 ml" else "300 g"
+            for (bad in listOf(offer("Unrelated Paper", pack), offer(title, otherSize),
+                formSeller("article", "Unrelated Paper", pack), formSeller("article", title, otherSize))) {
                 val c = assessSwiggyIntentQuantity(row,SwiggyMcpClient.Recommendations(listOf(bad)))
                 assertNull(source,SwiggyCartReviewRequest.build(listOf(c),mapOf(0 to bad),emptySet()))
             }

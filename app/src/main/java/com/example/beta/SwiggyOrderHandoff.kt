@@ -10,8 +10,8 @@ internal object SwiggyOrderHandoff {
     private val pendingInstructions = ConcurrentHashMap<String, String>()
 
     @Synchronized
-    fun issue(instruction: String): String {
-        val normalized = instruction.trim()
+    fun issue(instruction: String, preserveWords: Boolean = false): String {
+        val normalized = if (preserveWords) instruction else instruction.trim()
         require(normalized.isNotBlank()) { "Swiggy handoff instruction must not be blank" }
         val token = UUID.randomUUID().toString()
         pendingInstructions.clear()

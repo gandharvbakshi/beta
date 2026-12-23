@@ -1,6 +1,7 @@
 package com.example.beta
 
 import com.example.beta.automation.ProductLexicon
+import com.example.beta.automation.ParsedItem
 import java.util.Locale
 
 /** Categories attach only to source-validated produce groups or whole-item count corrections. */
@@ -20,31 +21,27 @@ internal fun swiggyIntentProduceCandidateMatches(
         IntentProduceCategory.VEGETABLES -> vegetableNouns
     }
     val labelTokens = produceTokens(candidate.label, allowedNouns) ?: return false
-    val productNouns = labelTokens.intersect(allowedNouns)
-    if (productNouns.size != 1) return false
+    val subject = labelTokens.intersect(allowedNouns).singleOrNull() ?: return false
+    if (!produceContextAgrees(category,subject,labelTokens,title = true)) return false
+    return listOfNotNull(candidate.variant, candidate.subtitle).filterNot(String::isBlank).all { field ->
+        val tokens = produceTokens(field, allowedNouns) ?: return@all false
+        produceContextAgrees(category,subject,tokens,title = false) && tokens.intersect(allowedNouns).all { it == subject }
+    }
+}
+
+private fun produceContextAgrees(category: IntentProduceCategory, subject: String, tokens: Set<String>, title: Boolean): Boolean {
     // Beans/peas also name dried pulses. A vegetable heading cannot supply
     // missing catalogue evidence of fresh green produce. Keep this narrow
     // until the provider exposes a typed fresh/dried category or form.
     val ambiguousLegume = category == IntentProduceCategory.VEGETABLES &&
-        productNouns.single() in setOf("bean", "beans", "pea", "peas")
-    if (ambiguousLegume && !labelTokens.containsAll(setOf("fresh", "green"))) return false
-    fun pulseColourConflict(tokens: Set<String>): Boolean = ambiguousLegume &&
-        tokens.any { it in setOf("black", "white", "red", "yellow") }
-    if (pulseColourConflict(labelTokens)) return false
-    fun cookingFruit(tokens: Set<String>): Boolean = category == IntentProduceCategory.FRUITS &&
-        (tokens.any { it in setOf("raw", "baby") } ||
-            "green" in tokens && productNouns.single() in setOf("banana", "papaya", "mango"))
+        subject in setOf("bean", "beans", "pea", "peas")
+    if (ambiguousLegume && ((title && !tokens.containsAll(setOf("fresh", "green"))) ||
+            tokens.any { it in setOf("black", "white", "red", "yellow") })) return false
     // Those qualifiers can denote cooking produce rather than eating fruit.
     // Even an explicit request remains unresolved here until source-specific
     // variety evidence is supported; do not silently infer ripeness.
-    if (cookingFruit(labelTokens)) return false
-    return listOfNotNull(candidate.variant, candidate.subtitle)
-        .filterNot(String::isBlank)
-        .all { field ->
-            val tokens = produceTokens(field, allowedNouns) ?: return@all false
-            !cookingFruit(tokens) && !pulseColourConflict(tokens) &&
-                tokens.intersect(allowedNouns).all { it in productNouns }
-        }
+    return category != IntentProduceCategory.FRUITS || !(tokens.any { it in setOf("raw", "baby") } ||
+        "green" in tokens && subject in setOf("banana", "papaya", "mango"))
 }
 
 /** Only the same positive subject on the selected offer; a matching ingredient is not enough.
@@ -52,6 +49,13 @@ internal fun swiggyIntentProduceCandidateMatches(
 internal fun swiggyMeasuredProduceSubjectMatches(subject: String, candidate: SwiggyMcpClient.RecommendationCandidate): Boolean {
     val expected = measuredSubjectTokens(subject)?.singleOrNull()?.takeIf { it in vegetableNouns } ?: return false
     val title = candidate.variant?.takeIf(String::isNotBlank)?.let { candidate.label.removeSuffix(" · $it") } ?: candidate.label
+    val allowed = setOf(expected, "fresh", "whole")
+    return measuredSellerTitleMatches(subject,expected,title) &&
+        (listOfNotNull(candidate.variant, candidate.subtitle) + candidate.catalogueQuantityFields().orEmpty().map { it.second })
+            .filter(String::isNotBlank).all { field -> measuredSubjectTokens(field)?.let(allowed::containsAll) == true }
+}
+
+private fun measuredSellerTitleMatches(subject: String, expected: String, title: String): Boolean {
     val allowed = setOf(expected, "fresh", "whole")
     // Parentheses can contain a variety, flavour or pack, not necessarily a translation.
     // Only use an entire second name we can establish independently for this same subject.
@@ -64,8 +68,7 @@ internal fun swiggyMeasuredProduceSubjectMatches(subject: String, candidate: Swi
         val literalHead = legend.groupValues[1].lowercase(Locale.ROOT)
         if (literalHead != subject && producePluralAliases[literalHead] != subject) return false
     }
-    return (listOfNotNull(candidate.variant, candidate.subtitle) + candidate.catalogueQuantityFields().orEmpty().map { it.second })
-        .filter(String::isNotBlank).all { field -> measuredSubjectTokens(field)?.let(allowed::containsAll) == true }
+    return true
 }
 
 // The attested whole commodity name is one identity, not a head noun plus an
@@ -142,6 +145,191 @@ private val fruitNouns = setOf(
 )
 
 internal fun isLiteralProduceNoun(word: String): Boolean = word in fruitNouns || word in vegetableNouns
+
+/** An attested singular/plural pair, not every produce noun (e.g. spinach).
+ * Only the untouched noun is eligible; normalization must not erase a modifier. */
+internal fun isSingularProduceCountNoun(noun: String): Boolean =
+    noun.lowercase(Locale.ROOT).let { it in producePluralAliases.values && isLiteralProduceNoun(it) }
+
+internal fun isNeutralProduceSaleSize(size: String): Boolean = groceryPackMeasurePattern.matches(size) &&
+    groceryPackMeasures(size).singleOrNull()?.baseValue?.signum() == 1 && produceTokens(size, emptySet())?.isEmpty() == true
+
+/** The original literal, when present, cannot be laundered into a different item by
+ * a later search or preference rewrite. A specifically requested prepared product
+ * is not a bare produce noun. No seller text is consulted here. */
+internal data class ProduceLiteral(val noun: String, val qualifiers: Set<String>)
+private val produceNouns by lazy { fruitNouns + vegetableNouns }
+
+internal fun ParsedItem.bareProduceSubject(): ProduceLiteral? {
+    fun subject(value: String): ProduceLiteral? {
+        val words = produceTokens(value.trim().trimEnd('.', '!', '?', '।'), produceNouns) ?: return null
+        val noun = words.singleOrNull(::isLiteralProduceNoun) ?: return null
+        return ProduceLiteral(noun, words - noun)
+    }
+    return subject(rawText) ?: subject(query)
+}
+
+/** One seller field against this literal. A required subject must carry the crop
+ * and every requested qualifier; any other field may be measure metadata only.
+ * Unrecognised tokens fail closed. Same decision as the former nested check. */
+internal fun ProduceLiteral.sellerFieldAgrees(value: String, requireSubject: Boolean): Boolean {
+    val nouns = if (noun in vegetableNouns) vegetableNouns else fruitNouns
+    val category = if (noun in vegetableNouns) IntentProduceCategory.VEGETABLES else IntentProduceCategory.FRUITS
+    val tokens = produceTokens(value, nouns) ?: return false
+    val identities = tokens.intersect(nouns)
+    return (!requireSubject || tokens.containsAll(qualifiers)) &&
+        produceContextAgrees(category, noun, tokens, requireSubject) &&
+        (identities == setOf(noun) || !requireSubject && identities.isEmpty())
+}
+
+/** Private first display only. A parenthetical legend must independently name the
+ * same crop on both sides; no qualifier or unknown word may disappear. */
+internal fun ProduceLiteral.ownsTranslatedSellerTitles(parent: String, edition: String): Boolean {
+    if (qualifiers.isNotEmpty() || '(' !in parent && '(' !in edition) return false
+    val canonical = ProductLexicon.completeIdentityNoun(noun)?.takeIf(::isLiteralProduceNoun) ?: return false
+    val subject = ProduceLiteral(canonical, emptySet())
+    fun qualifier(raw: String): String? {
+        val legend = sellerMarketLegend.matchEntire(raw)
+        val title = (legend?.groupValues?.get(1) ?: raw).lowercase(Locale.ROOT)
+        val modifier = if (ProductLexicon.completeIdentityNoun(title) == canonical) ""
+            else title.substringBefore(' ').takeIf { ' ' in title && it in allowedProduceQualifiers } ?: return null
+        val head = if (modifier.isEmpty()) title else title.substringAfter(' ')
+        if (ProductLexicon.completeIdentityNoun(head) != canonical) return null
+        if (legend != null) {
+            val translation = legend.groupValues[2]
+            if (head.equals(translation, true) || ProductLexicon.completeIdentityNoun(translation) != canonical) return null
+        }
+        return modifier.takeIf { subject.sellerFieldAgrees("$modifier $canonical".trim(), true) }
+    }
+    val p = qualifier(parent) ?: return false
+    val e = qualifier(edition) ?: return false
+    return p.isEmpty() || p == e
+}
+
+/** Positive evidence for cheap matching, not a suffix/ingredient test. Independent
+ * SKU fields can each veto; a clean display name cannot erase a conflicting sale
+ * edition. Unrecognised varieties need verification rather than an automatic cart. */
+private fun ProduceLiteral.ownsCropEdition(source: String, title: String): Boolean {
+    fun crop(word: String) = producePluralAliases[word] ?: word
+    val label = title.lowercase(Locale.ROOT)
+    return crop(source.lowercase(Locale.ROOT)) == noun && crop(label.substringAfterLast(' ')) == noun &&
+        label.substringBeforeLast(' ', "") in documentedCropPrefixes[noun].orEmpty()
+}
+
+internal fun SwiggyMcpClient.RecommendationCandidate.provesBareProduce(request: ProduceLiteral,
+    audit: AuditedIntentProvenance? = null, edition: SellingFormContrast? = null, measuredSource: String? = null,
+    pinnedSource: String? = null, ordinarySource: String? = null, sourceItem: ParsedItem? = null): Boolean {
+    if (!merchandiseEvidenceRequested || catalogueIngredientsInvalid || catalogueQuantityInvalid || catalogueBrandUncertain) return false
+    val evidence = catalogueIngredients ?: return false
+    val titles = evidence.titlesFor(spinId, skuId)?.takeIf { it.isNotEmpty() } ?: return false
+    val raw = evidence.fieldsFor(spinId, skuId) ?: return false
+    val sizes = catalogueQuantityFields()
+    if (catalogueQuantity != null && (sizes == null || !evidence.agreesOnSharedFields(spinId, skuId, sizes))) return false
+    // An original, source-bound "fresh, not frozen/dried" choice can already be discharged
+    // by a complete current-SKU title or a separate, exact "Fresh" sale edition. Retain
+    // the crop, every additional qualifier and the ordinary ambiguous-legume restriction.
+    if (edition?.wanted == "fresh" && request.qualifiers.all { it == edition.wanted } &&
+        ProductLexicon.sameQualifiedNoun(request.noun,edition.subject) &&
+        request.sellerFieldAgrees("fresh " + request.noun,true) && evidence.showsSellingForm(edition,this)) return true
+    val display = variant?.takeIf(String::isNotBlank)?.let { label.removeSuffix(" · $it") } ?: label
+    // Only default bare requests can use a documented, complete crop edition.
+    // The variety cannot supply a brand, measure, processing claim or another title.
+    if (ordinarySource != null && request.qualifiers.isEmpty() && catalogueBrand == null &&
+        subtitle.isNullOrBlank() && variant != null && isNeutralProduceSaleSize(variant) &&
+        groceryPackMeasures(variant).singleOrNull()?.dimension == GroceryPackDimension.WEIGHT &&
+        sizes?.any { (key,value) -> key != "subTitle" && value == variant } == true &&
+        sizes.all { it.second == variant } && titles.all { it == display } &&
+        raw.all { it == display || it == variant } &&
+        request.ownsCropEdition(ordinarySource, display)) return true
+    // A maker prefix cannot supply a missing qualifier in the literal fallback.
+    if (pinnedSource != null && catalogueBrand?.name?.let { nounAfterSellerMaker(display, it) }
+            ?.let { !request.sellerFieldAgrees(it, true) } == true) return false
+    // Translate the complete seller noun only. Never strip a maker to make a title fit:
+    // it could actually describe a preparation, variety, or another product.
+    if (pinnedSource != null && catalogueBrand == null && titles.all { it == display } &&
+        raw.all { it == display || it == variant || isNeutralProduceSaleSize(it) } &&
+        provesMeasuredProduceTitle(request, pinnedSource, display)) return true
+    // The untouched, independently measured source and *each* current SKU title must name
+    // this precise commodity. Only an attested whole translation, never a flavour or brand.
+    if (measuredSource != null && request.qualifiers.isEmpty() && catalogueBrand == null && !sizes.isNullOrEmpty() &&
+        measuredSubjectTokens(measuredSource)?.singleOrNull() == request.noun &&
+        sellerMarketLegend.matches(display) && swiggyMeasuredProduceSubjectMatches(measuredSource,this) &&
+        titles.all { measuredSellerTitleMatches(measuredSource,request.noun,it) } &&
+        (raw + sizes.map { it.second } + listOfNotNull(variant,subtitle).filter(String::isNotBlank))
+            .all { it in titles || isNeutralProduceSaleSize(it) }) return true
+    // An exact, dated-to-this-offer declaration may describe a single outer, never
+    // the number of pieces. The independent quantity resolver still owns that decision.
+    val outer = variant?.takeIf { '·' in it || ';' in it }?.let { ownedOuterAndNetSize() }
+        ?.takeIf { it.outer in produceOuters && it.size.dimension == GroceryPackDimension.WEIGHT }
+    val auditedOuter = audit?.takeIf { it.role == "physical_total" && variant?.let(::plainProduceOuterLabel) == true }
+        ?.let { auditedVariantNetContents(it) }?.takeIf { it.primaryTitle in titles && it.size.dimension == GroceryPackDimension.WEIGHT }
+    val neutralOuter = variant?.takeIf { (outer != null || auditedOuter != null) && it !in titles && it != display }
+    // A separately printed outer is metadata only when the existing quantity
+    // validator proves the same SKU also declares one independent net weight.
+    // This never supplies a piece count or authorizes another sale form.
+    val printedOuter = sizes?.singleOrNull { it.first == "quantityDescription" }?.second?.takeIf { field ->
+        audit?.role in setOf("physical_total", "requested_pieces") && audit?.packaging == null &&
+            field.startsWith("1 ") && field.drop(2) in produceOuters &&
+            swiggyCatalogueSourcePhysicalMeasure(this, defaultVariant = true) { it in produceOuters }
+                ?.dimension == GroceryPackDimension.WEIGHT
+    }
+    // Inspect the entire seller claim first. Only closed affirmative forms of ONE crop
+    // may project to "organic <crop>"; never erase another merchandise word or denial.
+    // A verified standalone denial of processing is not a crop qualifier.
+    // Recheck ownership here. No title or size is excused by this comparison.
+    val denial = subtitle?.takeIf { sourceItem != null && excludedProcessingForm(sourceItem) != null }
+    fun agrees(field: String, needTitle: Boolean): Boolean {
+        if (!needTitle && field == denial) return true
+        if (!needTitle && (field == neutralOuter || field == printedOuter)) return true
+        return request.sellerFieldAgrees(field, needTitle) ||
+            (affirmativeCrop.matchEntire(field)?.let {
+                swiggyHasAffirmativeOrganicClaim(field) && request.sellerFieldAgrees("organic " + it.groupValues[1], needTitle)
+            } == true)
+    }
+    if (!(titles + display).all { agrees(it, true) }) return false
+    // A literal exclusion already checked by catalogueContentHold can be printed
+    // only in the seller receipt. Identify its field by key, not by display echo.
+    // Require the requested SKU size independently of that statement.
+    val exclusionDetail = sourceItem?.let { item ->
+        val literal = item.sourceLiteralExclusions.singleOrNull() ?: return@let null
+        if (item.quantity != com.example.beta.automation.Quantity.Default || catalogueBrand != null ||
+            item.sellingFormContrast != null || item.avoidPhrases != listOf(literal)) return@let null
+        val detail = raw.singleOrNull { it.equals("Without $literal", ignoreCase = true) } ?: return@let null
+        if (subtitle != null && subtitle != detail || !swiggyHasExplicitIngredientAbsence(detail, literal) ||
+            !item.rawText.endsWith(" $detail", ignoreCase = true)) return@let null
+        // Bind both the crop and the size to the original words, not a preference rewrite.
+        val positive = item.rawText.dropLast(detail.length + 1)
+        val amount = groceryPackMeasurePattern.findAll(positive).singleOrNull() ?: return@let null
+        val size = amount.value
+        val title = titles.distinct().singleOrNull() ?: return@let null
+        if (!isNeutralProduceSaleSize(size) || !positive.removeRange(amount.range).trim().equals(title, true) ||
+            groceryPackMeasurePattern.findAll(item.query).singleOrNull()?.value != size ||
+            (display != title && display != "$title $size")) return@let null
+        // Every independent size observation must agree; a subtitle cannot supply a size.
+        if (sizes.isNullOrEmpty() || sizes.none { it.first != "subTitle" } ||
+            sizes.any { (key, value) -> value != (if (key == "subTitle") detail else size) } ||
+            (variant != null && variant != size) || raw.any { it != title && it != size && it != detail }) return@let null
+        listOf("subTitle" to detail, "subtitle" to detail).singleOrNull { entry ->
+            evidence.fieldsFor(spinId, skuId, except = entry)?.size == raw.size - 1
+        }
+    }
+    val cropFields = evidence.fieldsFor(spinId, skuId, except = exclusionDetail) ?: return false
+    return (cropFields + sizes.orEmpty().filterNot { it == exclusionDetail }.map { it.second } +
+        listOfNotNull(variant, subtitle.takeIf { exclusionDetail == null }).filterNot(String::isBlank))
+        .all { agrees(it, false) }
+}
+
+private val affirmativeCrop = Regex("""(?:certified |non-gmo |100(?:\.0+)?% )?organic ([a-z]+)(?: without preservatives)?""", RegexOption.IGNORE_CASE)
+private val produceOuters = setOf("bag", "pack", "packet")
+
+// Only an outer + a single gram amount. An edition, accessory or promotion is not size metadata.
+private fun plainProduceOuterLabel(raw: String): Boolean {
+    val text = raw.lowercase(Locale.ROOT)
+    val comma = text.split(',').map(String::trim)
+    if (comma.size == 2) return comma.first() in produceOuters && isNeutralProduceSaleSize(comma.last())
+    return comma.size == 1 && text.substringAfterLast(' ') in produceOuters &&
+        isNeutralProduceSaleSize(text.substringBeforeLast(' '))
+}
 
 private val vegetableNouns = setOf(
     "tomato", "potato", "onion", "carrot", "cucumber", "capsicum", "drumstick", "moringa",

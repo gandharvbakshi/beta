@@ -48,7 +48,7 @@ class GroceryIntentCompositeRetailFlowTest {
 
             val binding = requireNotNull(swiggyQuantityProposalBinding(index, checked, candidate))
             assertEquals(example.count, binding.quantity)
-            assertEquals("retail-offer-v3", binding.evidence.resolverVersion)
+            assertEquals("retail-offer-v3", (binding.evidence as SwiggyQuantityProposalEvidence.Parsed).resolverVersion)
             val gate = SwiggyQuantityProposalGate()
             gate.prepare(1L, "address", "plan", listOf(binding))
             assertFalse("proposal cannot apply before acknowledgement",

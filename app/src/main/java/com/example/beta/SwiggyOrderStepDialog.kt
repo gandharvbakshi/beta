@@ -11,8 +11,10 @@ import android.view.WindowManager
 import android.widget.Button
 import android.widget.CheckBox
 import android.widget.LinearLayout
+import android.widget.RadioGroup
 import android.widget.ScrollView
 import android.widget.TextView
+import androidx.appcompat.widget.AppCompatRadioButton
 import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
@@ -28,6 +30,12 @@ internal data class SwiggyStepAcknowledgement(
     val onCheckedChange: (Boolean) -> Unit,
 )
 
+internal data class SwiggyInlinePackChoice(
+    val label: String,
+    val selected: Boolean,
+    val onClick: () -> Unit,
+)
+
 internal data class SwiggyStepRow(
     val title: String,
     val detail: String? = null,
@@ -35,6 +43,13 @@ internal data class SwiggyStepRow(
     val tone: SwiggyStepTone = SwiggyStepTone.NEUTRAL,
     val action: SwiggyStepAction? = null,
     val isHeading: Boolean = false,
+    val inlinePackChoices: List<SwiggyInlinePackChoice> = emptyList(),
+    val secondaryAction: SwiggyStepAction? = null,
+    // Auxiliary reports and edit prompts must not consume the final cart-confirmation button.
+    val auxiliaryActions: Boolean = false,
+    val singleAuxiliaryChoice:Boolean=false,
+    val changeField:BasketChangeField?=null,
+    val reportField:BasketReportField?=null,
 )
 
 internal data class SwiggyStepChoice(
@@ -65,13 +80,16 @@ internal data class SwiggyStepScreen(
     val acknowledgement: SwiggyStepAcknowledgement? = null,
     val quantityAcknowledgement: SwiggyStepAcknowledgement? = null,
     val jumpToQuantityAcknowledgement: Boolean = false,
+    val blockedPrimaryLabel: String? = null,
 )
 
 /** Full-screen, single-surface UI for the direct Swiggy MCP cart journey. */
 internal class SwiggyOrderStepDialog(private val activity: Activity) {
     private val interactionGate = SwiggyStepInteractionGate()
     private var activeEpoch = 0L
+    private var pendingChangeEpoch=0L
     private var retryableEpoch = 0L
+    private var blockedPrimaryEpoch = 0L
     private var beforeCancel: (() -> Unit)? = null
     private var recoveryView: GroceryIntentRecoveryView? = null
     private val dialog = object : Dialog(activity, android.R.style.Theme_Material_Light_NoActionBar) {
@@ -143,6 +161,7 @@ internal class SwiggyOrderStepDialog(private val activity: Activity) {
         removeQuantityAcknowledgementCard()
         val epoch = interactionGate.beginPresentation()
         activeEpoch = epoch
+        blockedPrimaryEpoch = if (screen.blockedPrimaryLabel != null) epoch else 0L
         retryableEpoch = if (retryableActions) epoch else 0L
         recoveryView = null
         beforeCancel = if (retryableActions) ({ if (activeEpoch == epoch) screen.cancel?.invoke() }) else null
@@ -171,7 +190,18 @@ internal class SwiggyOrderStepDialog(private val activity: Activity) {
         safetyNote.text = screen.safetyNote.orEmpty()
         safetyNote.visibility = if (screen.safetyNote.isNullOrBlank()) View.GONE else View.VISIBLE
 
-        bindAction(primary, screen.primary, R.drawable.beta_btn_primary, epoch)
+        val blockedLabel = screen.blockedPrimaryLabel
+        if (blockedLabel != null) {
+            primary.setOnClickListener(null)
+            primary.isClickable = false
+            primary.isEnabled = false
+            primary.text = blockedLabel
+            primary.alpha = 0.55f
+            primary.visibility = View.VISIBLE
+        } else {
+            primary.alpha = 1f
+            bindAction(primary, screen.primary, R.drawable.beta_btn_primary, epoch)
+        }
         bindAction(secondary, screen.secondary, R.drawable.beta_btn_secondary, epoch)
         bindAction(tertiary, screen.tertiary, android.R.color.transparent, epoch)
 
@@ -278,6 +308,7 @@ internal class SwiggyOrderStepDialog(private val activity: Activity) {
         pendingEditKind: GroceryIntentEditKind = GroceryIntentEditKind.PHRASE,
         onChooseWholeMessage: () -> Unit = {},
         focusEditorOnOpen: Boolean = false,
+        readBack: List<GroceryIntentReviewV2Quote> = emptyList(),
     ): GroceryIntentScopedRecoveryView {
         show(SwiggyStepScreen("", "", "", "", cancel = onBack), retryableActions = true)
         val epoch = activeEpoch
@@ -288,7 +319,7 @@ internal class SwiggyOrderStepDialog(private val activity: Activity) {
             onTextChanged = { text -> current { onTextChanged(text) } },
             onSave = { current(onSave) }, onCancelEdit = { current(onCancelEdit) }, onVoice = { current(onVoice) },
             pendingQuote = pendingQuote, editKind = editKind, pendingEditKind = pendingEditKind,
-            onChooseWholeMessage = { current(onChooseWholeMessage) }, focusEditorOnOpen = focusEditorOnOpen)
+            onChooseWholeMessage = { current(onChooseWholeMessage) }, focusEditorOnOpen = focusEditorOnOpen, readBack = readBack)
         recoveryView = null
         items.visibility = View.VISIBLE
         items.addView(content)
@@ -515,7 +546,7 @@ internal class SwiggyOrderStepDialog(private val activity: Activity) {
 
     private fun updatePrimaryEnabled(epoch: Long) {
         if (epoch != activeEpoch || primary.visibility != View.VISIBLE) return
-        if (consumedQuantityAcknowledgementEpoch == epoch) {
+        if (blockedPrimaryEpoch == epoch || consumedQuantityAcknowledgementEpoch == epoch || pendingChangeEpoch==epoch) {
             primary.isEnabled = false
             return
         }
@@ -678,9 +709,18 @@ internal class SwiggyOrderStepDialog(private val activity: Activity) {
                 setPadding(0, dp(5), 0, 0)
             })
         }
-        row.action?.let { action ->
+        if (row.inlinePackChoices.isNotEmpty()) {
+            container.addView(createInlinePackChoices(row.inlinePackChoices, epoch))
+        }
+        row.changeField?.let { field->container.addView(field.create(activity,{epoch==activeEpoch && dialog.isShowing}){pending->
+            pendingChangeEpoch=if(pending)epoch else 0L;updatePrimaryEnabled(epoch)
+        }) }
+        row.reportField?.let { field->container.addView(field.create(activity){epoch==activeEpoch && dialog.isShowing}) }
+        val group=mutableListOf<Button>()
+        fun addRowAction(action: SwiggyStepAction, primary: Boolean) {
             container.addView(Button(activity).apply {
-                id = R.id.swiggyStepRowAction
+                group.add(this)
+                id = if (primary) R.id.swiggyStepRowAction else View.generateViewId()
                 text = action.label
                 contentDescription = action.label
                 gravity = android.view.Gravity.START or android.view.Gravity.CENTER_VERTICAL
@@ -693,7 +733,12 @@ internal class SwiggyOrderStepDialog(private val activity: Activity) {
                 typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL)
                 setBackgroundResource(R.drawable.beta_btn_secondary)
                 setOnClickListener {
-                    runStepAction(epoch, action.onClick)
+                    if(row.auxiliaryActions) {
+                        if(epoch==activeEpoch && dialog.isShowing) {
+                            if(row.singleAuxiliaryChoice){group.forEach{it.isEnabled=false};text="${action.label} · selected"}
+                            action.onClick()
+                        }
+                    } else runStepAction(epoch, action.onClick)
                 }
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
@@ -701,7 +746,44 @@ internal class SwiggyOrderStepDialog(private val activity: Activity) {
                 ).apply { topMargin = dp(10) }
             })
         }
+        row.action?.let { addRowAction(it, true) }
+        row.secondaryAction?.let { addRowAction(it, false) }
         return container
+    }
+
+    private fun createInlinePackChoices(choices: List<SwiggyInlinePackChoice>, epoch: Long): RadioGroup {
+        val group = RadioGroup(activity).apply {
+            id = R.id.swiggyStepInlinePackChoices
+            orientation = RadioGroup.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(8) }
+        }
+        choices.forEach { choice ->
+            val radio = object : AppCompatRadioButton(activity) {
+                // A native click normally checks before dispatch. Keep the native radio
+                // semantics, but change selection only inside the presentation's action gate.
+                override fun toggle() = Unit
+            }.apply {
+                id = View.generateViewId()
+                text = choice.label
+                textSize = 16f
+                setTextColor(ContextCompat.getColor(activity, R.color.beta_text_primary))
+                minHeight = dp(56)
+                isSingleLine = false
+                maxLines = Int.MAX_VALUE
+                ellipsize = null
+                setOnClickListener {
+                    if (!isChecked) runStepAction(epoch) {
+                        group.check(id)
+                        choice.onClick()
+                    }
+                }
+            }
+            group.addView(radio, RadioGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT))
+            if (choice.selected) group.check(radio.id)
+        }
+        return group
     }
 
     private fun createChoice(choice: SwiggyStepChoice, epoch: Long): View {

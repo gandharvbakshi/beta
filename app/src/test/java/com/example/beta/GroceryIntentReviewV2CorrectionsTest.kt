@@ -4,6 +4,7 @@ import com.example.beta.automation.Quantity
 import java.math.BigDecimal
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -122,15 +123,76 @@ class GroceryIntentReviewV2CorrectionsTest {
             if (case.operation.contains("pieces")) {
                 assertEquals(null, item.intentQuantityProvenance?.produceCategory)
             }
-            val candidate = SwiggyMcpClient.RecommendationCandidate(spinId = "synthetic", label = case.label)
+            val labelOnly = SwiggyMcpClient.RecommendationCandidate(spinId = "synthetic", label = case.label)
+            val missing = assessSwiggyIntentQuantity(item, SwiggyMcpClient.Recommendations(listOf(labelOnly)))
+            // Legacy piece arithmetic can read a literal count. It cannot prove a weight for produce.
+            if (case.newUnit == "piece") {
+                assertEquals(case.cartCount, swiggyRequestedCartQuantity(missing, labelOnly))
+            } else {
+                assertThrows(IllegalArgumentException::class.java) { swiggyRequestedCartQuantity(missing, labelOnly) }
+                assertNull(SwiggyCartReviewRequest.build(listOf(missing), mapOf(0 to labelOnly), emptySet()))
+            }
+            val candidate = formSeller("synthetic", "Fresh Apples", case.label.removePrefix("Fresh Apples "))
+            if (case.newUnit == "kg") {
+                // Same seller, with the variant shown separately instead of appended for display.
+                val separate = candidate.copy(label = "Fresh Apples")
+                val separateItem = assessSwiggyIntentQuantity(item, SwiggyMcpClient.Recommendations(listOf(separate)))
+                assertEquals("separate", SwiggyCartQuantityResolution.Exact(case.cartCount),
+                    resolveSwiggyCartQuantity(separateItem, separate))
+            }
             val assessed = assessSwiggyIntentQuantity(item, SwiggyMcpClient.Recommendations(candidates = listOf(candidate)))
+            assertEquals(case.newUnit, SwiggyCartQuantityResolution.Exact(case.cartCount),
+                resolveSwiggyCartQuantity(assessed, candidate))
             assertEquals(case.cartCount, swiggyRequestedCartQuantity(assessed, candidate))
             if (case.newUnit == "piece") {
-                val wrong = candidate.copy(label = "Fresh Apples 1 kg")
-                val wrongAssessed = assessSwiggyIntentQuantity(item, SwiggyMcpClient.Recommendations(candidates = listOf(wrong)))
-                assertThrows(IllegalArgumentException::class.java) { swiggyRequestedCartQuantity(wrongAssessed, wrong) }
+                for (wrong in listOf(candidate.copy(label = "Fresh Apples 1 kg"),
+                    formSeller("synthetic", "Fresh Apples", "1 kg"))) {
+                    val wrongAssessed = assessSwiggyIntentQuantity(item, SwiggyMcpClient.Recommendations(listOf(wrong)))
+                    assertThrows(IllegalArgumentException::class.java) { swiggyRequestedCartQuantity(wrongAssessed, wrong) }
+                }
             }
         }
+    }
+
+    @Test fun correctedAndDirectWeightsDoNotDependOnHowTheSameVariationIsRendered() {
+        val failures = mutableListOf<String>()
+        for (noun in listOf("apples", "oranges", "carrots", "onions")) {
+            val primary = "4 pieces $noun"
+            val edit = "$noun 4 pieces nahi 1 kg rakhna"
+            val words = "$primary; $edit"
+            val corrected = parse(words, row(words, primary, noun, "4", "piece", "4",
+                corrections = listOf(correction(words, "quantity", edit, "1", 4, "piece", 1, "kg"))))
+                .prepareForReview().items.single()
+            val direct = prepareSwiggyMcpItems("a kilo of $noun") { null }.single()
+            val title = "Fresh " + noun.replaceFirstChar { it.uppercaseChar() }
+            val sale = formSeller("display", title, "500 g")
+            val cases = listOf(sale.copy(label = title), sale)
+            for ((path, item) in listOf("direct" to direct, "corrected" to corrected)) {
+                fun result(c: SwiggyMcpClient.RecommendationCandidate): SwiggyCartQuantityResolution {
+                    val checked = assessSwiggyIntentQuantity(item, SwiggyMcpClient.Recommendations(listOf(c)))
+                    return resolveSwiggyCartQuantity(checked, c)
+                }
+                cases.forEachIndexed { view, c ->
+                    val actual = result(c)
+                    if (actual != SwiggyCartQuantityResolution.Exact(2)) failures += "$noun/$path/$view $actual"
+                }
+                listOf(sale.copy(skuId = "another"), sale.copy(catalogueQuantity = null),
+                    formSeller("other", "Fresh Pears", "500 g"), formSeller("processed", "$title Juice", "500 g"),
+                    formSeller("range", title, "250-500 g"), formSeller("approx", title, "approx 500 g"),
+                    formSeller("volume", title, "500 ml"), formSeller("remainder", title, "300 g"),
+                    sale.copy(label = "$title · 250 g"), sale.copy(label = "$title • 500 g"),
+                    sale.copy(label = "$title · Sliced · 500 g"), sale.copy(subtitle = "Chopped"),
+                    sale.copy(catalogueIngredients = null), formSeller("multiple", title, "3 x 500 g"),
+                    sale.copy(catalogueQuantity = sale.catalogueQuantity!!.copy(
+                        fields = CatalogueQuantityFields(variantName = "1 kg"))),
+                    sale.copy(catalogueQuantity = sale.catalogueQuantity!!.copy(
+                        fields = CatalogueQuantityFields(subTitle = "500 g")))
+                ).forEachIndexed { index, c ->
+                    if (result(c) !is SwiggyCartQuantityResolution.Held) failures += "$noun/$path/unsafe-$index"
+                }
+            }
+        }
+        assertTrue(failures.joinToString(), failures.isEmpty())
     }
 
     @Test fun namedWholeProducePieceCorrectionRequiresExactCataloguePieceEvidence() {

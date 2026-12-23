@@ -202,12 +202,17 @@ class SwiggyIngredientPredicateTest {
         assertEquals("Biscuits 0% maida, maida", swiggyNormalizeZeroPercentIngredients("Biscuits 0% maida, maida"))
     }
 
-    @Test fun protectedCandidateBranchUsesTypedLiteralEvidenceWithoutChangingUnknownExclusions() {
-        fun allowed(exclusion: String, label: String) = isSwiggyCandidateAllowed(
-            ParsedItem(rawText = "biscuits", query = "biscuits", avoidPhrases = listOf(exclusion)),
-            RecommendationCandidate(spinId = "synthetic", label = label),
-        )
+    private fun allowed(exclusion: String, label: String) = isSwiggyCandidateAllowed(
+        ParsedItem(rawText = "biscuits", query = "biscuits", avoidPhrases = listOf(exclusion)),
+        RecommendationCandidate(spinId = "synthetic", skuId = "biscuit-sku", label = label,
+            catalogueIngredients = sellerTitleFixture("synthetic","biscuit-sku",label)),
+    )
+
+    @Test fun approvedLegacyOperandSpellingKeepsItsExplicitSellerClaim() {
         assertTrue(allowed("palm_oil", "Biscuits no palm oil"))
+    }
+
+    @Test fun protectedAndOtherExclusionsBothNeedTheSelectedSkusExplicitClaim() {
         assertFalse(allowed("palm oil", "Biscuits"))
         assertFalse(allowed("palm oil", "Biscuits no added palm oil"))
         assertFalse(allowed("salt", "Unsalted biscuits"))
@@ -216,10 +221,10 @@ class SwiggyIngredientPredicateTest {
         assertTrue(allowed("added salt", "Biscuits no added salt"))
         assertFalse(allowed("added salt", "Biscuits no salt"))
         assertFalse(allowed("added salt", "Biscuits salt-free"))
-        // Unknown exclusions keep their existing lexical gate; they are not
-        // silently promoted into the protected ingredient proof mechanism.
+        // The closed legacy projection does not cover fragrance; silence still cannot prove absence.
         assertNull(IngredientPredicate.fromProtectedExclusion("fragrance"))
-        assertTrue(allowed("fragrance", "Biscuits"))
+        assertTrue(allowed("fragrance", "Biscuits fragrance-free"))
+        assertFalse(allowed("fragrance", "Biscuits"))
         assertFalse(allowed("fragrance", "Biscuits fragrance"))
     }
 
@@ -243,6 +248,18 @@ class SwiggyIngredientPredicateTest {
         assertTrue(isSwiggyCandidateAllowed(item, clean))
         assertFalse(isSwiggyCandidateAllowed(item, offer(variant = "with added sugar")))
         assertFalse(isSwiggyCandidateAllowed(item, offer(catalogueSubtitle = "with added sugar")))
+    }
+
+    @Test fun aNoAdditionClaimCannotHideASeparateAdditionOfTheSameOperand() {
+        for ((operand, modifier) in listOf("sugar" to "cane", "salt" to "rock")) {
+            val p = IngredientPredicate(IngredientPredicateOperator.NO_ADDITION, operand)
+            val claim = "No added $operand"
+            assertTrue(swiggyIngredientPredicatesMatchFields(listOf(claim, "Naturally occurring $operand"), listOf(p)))
+            for (conflict in listOf("Contains added $modifier $operand", "Ingredients: $modifier $operand added",
+                    "$claim; contains added $modifier $operand")) {
+                assertFalse(conflict, swiggyIngredientPredicatesMatchFields(listOf(claim, conflict), listOf(p)))
+            }
+        }
     }
 
     private fun jsonString(value: String): String = buildString {

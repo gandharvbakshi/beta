@@ -46,7 +46,10 @@ class GroceryIntentContainerCatalogueSafetyTest {
         assertFalse(count.logicalPieceCount)
         assertTrue(piece.logicalPieceCount)
 
-        val plainSingleton = RecommendationCandidate("carrot-single", "Carrot")
+        val displayOnly = RecommendationCandidate("carrot-single", "Carrot")
+        assertFalse(isSwiggyCandidateAllowed(count, displayOnly))
+        val plainSingleton = displayOnly.copy(skuId = "current", merchandiseEvidenceRequested = true,
+            catalogueIngredients = sellerTitleFixture("carrot-single", "current", "Carrot"))
         val checkedCount = assessSwiggyIntentQuantity(count, Recommendations(candidates = listOf(plainSingleton)))
         val checkedPiece = assessSwiggyIntentQuantity(piece, Recommendations(candidates = listOf(plainSingleton)))
         assertTrue(isSwiggyCandidateAllowed(checkedCount, plainSingleton))
@@ -60,7 +63,7 @@ class GroceryIntentContainerCatalogueSafetyTest {
             swiggyRequestedCartQuantity(checkedPiece, plainSingleton)
         }
 
-        val explicitSinglePiece = RecommendationCandidate("carrot-one-piece", "Carrot 1 piece")
+        val explicitSinglePiece = formSeller("carrot-one-piece", "Carrot", "1 piece")
         for (item in listOf(count, piece)) {
             val checked = assessSwiggyIntentQuantity(item, Recommendations(candidates = listOf(explicitSinglePiece)))
             assertTrue(isSwiggyCandidateAllowed(checked, explicitSinglePiece))
@@ -70,7 +73,7 @@ class GroceryIntentContainerCatalogueSafetyTest {
             } else assertUnqualifiedCountNeedsReview(checked, explicitSinglePiece, 1)
         }
 
-        val explicitTwoPieceBundle = RecommendationCandidate("carrot-two-pieces", "Carrot 2 pieces")
+        val explicitTwoPieceBundle = formSeller("carrot-two-pieces", "Carrot", "2 pieces")
         for (item in listOf(count, piece)) {
             val checked = assessSwiggyIntentQuantity(item, Recommendations(candidates = listOf(explicitTwoPieceBundle)))
             assertTrue(isSwiggyCandidateAllowed(checked, explicitTwoPieceBundle))

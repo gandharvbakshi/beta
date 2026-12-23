@@ -12,7 +12,7 @@ internal class SwiggyCartReviewStore(
     context: Context,
     private val fileName: String = DEFAULT_FILE_NAME,
 ) {
-    private val draftStore = SwiggyDraftStore(context, fileName)
+    private val draftStore = SwiggyDraftStore(context, fileName, extendedCartReceipt = true)
 
     fun save(token: String): Boolean {
         if (!isValidToken(token)) return false
@@ -28,11 +28,10 @@ internal class SwiggyCartReviewStore(
     }
 
     private fun isValidToken(token: String): Boolean {
-        return token.isNotBlank() && token.length <= MAX_TOKEN_CHARS
+        return runCatching { CartReceiptWire.split(token) }.isSuccess
     }
 
-    private companion object {
-        const val DEFAULT_FILE_NAME = "swiggy-cart-review-v1.bin"
-        const val MAX_TOKEN_CHARS = 4096
+    companion object {
+        private const val DEFAULT_FILE_NAME = "swiggy-cart-review-v1.bin"
     }
 }

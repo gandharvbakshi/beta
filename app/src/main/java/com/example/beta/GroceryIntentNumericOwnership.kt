@@ -382,7 +382,8 @@ internal fun GroceryIntentItem.legacyImplicitUnitDefault(): Boolean {
  * Shared/implicit splits cannot acquire a closed receipt from guessed mapping. */
 internal fun ParsedItem.withDeterministicSourceEvidence(
     source: String, instruction: String, ownsClause: Boolean, receiptSource: String = source,
-    compositeScopeProven: Boolean = false,
+    compositeScopeProven: Boolean = false, allowLeadingContrast: Boolean = false,
+    singletonProduce: SourcePiecePurchaseReceipt? = null,
 ): ParsedItem {
     val base = if (ownsClause) copy(rawText = source) else this
     if (groceryIntentTerminalExcludedPropertyMatch(source) != null &&
@@ -391,7 +392,8 @@ internal fun ParsedItem.withDeterministicSourceEvidence(
         return base.copy(unprovenIdentityScope = true, requiresIntentQuantityProof = true)
     if (quantitySignal != null || requiresIntentQuantityProof || intentQuantityProvenance != null) return base
     fun held() = base.copy(requiresIntentQuantityProof = true, quantitySignal = "quantity source needs review")
-    if (ownsClause && (quantity is Quantity.Count || quantity is Quantity.Default) && avoidPhrases.isEmpty() &&
+    val restricted = if (ownsClause && avoidPhrases.isNotEmpty()) standardRestrictedRetailSlots(receiptSource) else null
+    if (ownsClause && (quantity is Quantity.Count || quantity is Quantity.Default) && (avoidPhrases.isEmpty() || restricted != null) &&
         intentQuantityCatalogueCheck == null && ingredientProvenance == null && containerContentsProof == null) {
         sourceCompositeRetailReceipt(receiptSource)?.let { receipt ->
             if (!compositeScopeProven ||
@@ -401,8 +403,8 @@ internal fun ParsedItem.withDeterministicSourceEvidence(
         }
         if (sourcePacketCountSyntax(receiptSource) != null &&
             !groceryIntentSourceClauseContextProven(instruction, receiptSource, receiptSource.length)) return held()
-        val named = sourceNamedRetailCountReceipt(receiptSource)
-        val pieces = sourcePiecePurchaseReceipt(receiptSource)
+        val named = standardRetailSlots(receiptSource, allowLeadingContrast) ?: restricted
+        val pieces = singletonProduce ?: sourcePiecePurchaseReceipt(receiptSource)
         if (named != null || pieces != null) {
             // Spoken amounts may be normalized for retrieval, but only the
             // exact receipt-owned span can contribute that equivalent token.
@@ -414,15 +416,34 @@ internal fun ParsedItem.withDeterministicSourceEvidence(
                 !groceryIntentSourceClauseContextProven(instruction, receiptSource, pieces?.terminalEnd ?: receiptSource.length) ||
                 !(intentEvidenceTokens(receiptSource) + intentEvidenceTokens(retrievalSource))
                     .containsAll(intentEvidenceTokens(query))) return held()
-            if (named != null) return base.copy(rawText = receiptSource).withSourceRetailCountReceipt()
-                .takeIf { it.validNamedRetailReceipt() != null } ?: held()
+            if (named != null) {
+                // Digits and number-words already have an explicit count.
+                // A receipt-owned article stays Default in the parser; adopt
+                // only that bound count, then keep the existing validator.
+                val articleOwnedDefault = quantity is Quantity.Default &&
+                    named.count.value.compareTo(BigDecimal.ONE) == 0 &&
+                    (named.count.atom.equals("a", ignoreCase = true) ||
+                        named.count.atom.equals("an", ignoreCase = true))
+                val counted = if (articleOwnedDefault) {
+                    base.copy(quantity = Quantity.Count(named.count.value.intValueExact()))
+                } else {
+                    base
+                }
+                return counted.copy(rawText = receiptSource).withSourceRetailCountReceipt(allowLeadingContrast)
+                    .takeIf { it.validNamedRetailReceipt() != null } ?: held()
+            }
             val receipt = requireNotNull(pieces)
             val requested = Quantity.Count(receipt.amount.value.intValueExact())
-            // A source number does not choose purchase quantity over variant
-            // size. Preserve Default descriptors; only validate an existing
-            // matching purchase count, never manufacture that interpretation.
-            if (quantity != requested || retailPackCount ||
-                sourceLocalAmount(receiptSource, receipt.amount.value, "piece") != receipt.amount) return held()
+            // A default descriptor is not purchase authority. Only a complete
+            // singular crop clause can use its bound determiner as one piece.
+            val singular = singletonProduce != null && receipt.source == receiptSource &&
+                pieceIdentityEquals(receipt.literalIdentity(), query)
+            val determiner = singular && quantity == Quantity.Default &&
+                receipt.amount.atom.lowercase(Locale.ROOT) in setOf("a", "an")
+            val bound = if (determiner) sourceQuotedLocalAmount(receiptSource, receipt.amount.atom, "piece")
+                else sourceLocalAmount(receiptSource, receipt.amount.value, "piece")
+            if (singletonProduce != null && !singular || quantity != requested && !determiner ||
+                retailPackCount || bound != receipt.amount) return held()
             val identity = receipt.literalIdentity()
             // The source compiler owns all noun/amount spans. Validate the same
             // local grounding and numeric contract as V1 before sharing its
@@ -437,8 +458,10 @@ internal fun ParsedItem.withDeterministicSourceEvidence(
                 intentQuantityProvenance = receipt.provenance(requested, identity))
         }
     }
-    if (quantity is Quantity.Default) return if (copy(rawText = source).untypedSourceNumericIssue() == null) base
-        else held()
+    if (quantity is Quantity.Default) {
+        if (copy(rawText = source).untypedSourceNumericIssue() != null) return held()
+        return if (ownsClause && allowLeadingContrast) base.projectBareRetailReadings() else base
+    }
     val proof = base.numericSourceProvenance(source) ?: return held()
     return base.copy(requiresIntentQuantityProof = true, intentQuantityProvenance = proof)
 }
@@ -604,7 +627,7 @@ internal class GroceryIntentPendingCountWitness private constructor(
     fun ordinaryOfferContents(candidate: SwiggyMcpClient.RecommendationCandidate): SwiggyRetailOfferContents? {
         if (requestedCount !in 1..20 || itemSnapshot.retailPackCount ||
             !swiggyPreparedPieceOfferMatches(itemSnapshot, candidate)) return null
-        return swiggyOrdinaryRetailOfferContents(candidate)
+        return swiggyOrdinaryRetailOfferContents(itemSnapshot, candidate)
     }
 
     override fun toString(): String = "GroceryIntentPendingCountWitness(<redacted>)"
@@ -844,6 +867,45 @@ private fun sourcePieceNominalValid(nominal: String): Boolean {
 internal fun sourcePiecePurchaseAmount(source: String, proposedValue: BigDecimal? = null): IntentLocalAmount? =
     sourcePiecePurchaseReceipt(source)?.amount?.takeIf { proposedValue == null || it.value.compareTo(proposedValue) == 0 }
 
+/** Literal shopping syntax, not a model role. A bare crop inside a model's product/brand
+ * heading can be a flavour; do not extend the generic sourcePiecePurchaseReceipt grammar.
+ * Model-backed callers must independently bind the entire original instruction below. */
+internal fun standardSingletonProduce(source: String): SourcePiecePurchaseReceipt? {
+    if (source.length !in 3..320) return null
+    val clause = source.trimStart(' ', '\t').trimEnd(' ', '\t', '.', '!', '?')
+    val split = clause.indexOfFirst { it == ' ' || it == '\t' }
+    if (split !in 1..3 || clause.take(split).lowercase(Locale.ROOT) !in singletonPieceWords) return null
+    val noun = clause.substring(split).trimStart(' ', '\t')
+    if (!isSingularProduceCountNoun(noun)) return null
+    return sourcePiecePurchaseReceipt(source, bareIdentity = noun)?.takeIf {
+        it.form == SourcePieceForm.BARE_PREFIX && it.amount.value.compareTo(BigDecimal.ONE) == 0
+    }
+}
+private val singletonPieceWords = setOf("a", "an", "one", "1")
+
+/** A validated model row must agree with the *entire* original shopping instruction. A
+ * crop under a brand/flavour heading or in a larger sentence cannot inherit this role.
+ * This is a buyer-quantity receipt only: the selected SKU must separately prove its crop
+ * and exactly one piece through the existing final catalogue and quantity checks. */
+internal fun ParsedItem.bindWholeSingletonCrop(instruction: String, rowName: String): ParsedItem? {
+    if (rawText != instruction || quantity != Quantity.Count(1) || quantitySignal != null ||
+        unprovenIdentityScope || retailPackCount || avoidPhrases.isNotEmpty() ||
+        ingredientProvenance != null || containerContentsProof != null || sourceLiteralExclusions.isNotEmpty() ||
+        sellingFormContrast != null || hasAuditedIntent()) return null
+    val receipt = standardSingletonProduce(instruction) ?: return null
+    val noun = receipt.literalIdentity()
+    if (rowName != noun || query != noun || strictMatchPhrase != null && strictMatchPhrase != noun ||
+        sourcePieceInstructionIssue(instruction, receipt) != null) return null
+    val old = intentQuantityProvenance
+    if (old != null && (old.primaryText != instruction || old.rawText != instruction ||
+            old.query != noun || old.resolvedQuantity != quantity || old.corrected != null ||
+            old.retailContainer != null || old.unitSize != null || old.produceCategory != null ||
+            old.ingredientProvenance != null || old.sourceCountRole != null ||
+            old.local?.let { it != receipt.amount } == true)) return null
+    return copy(strictMatchPhrase = noun, logicalPieceCount = true, requiresIntentQuantityProof = true,
+        intentQuantityCatalogueCheck = null, intentQuantityProvenance = receipt.provenance(quantity,noun))
+}
+
 internal fun GroceryIntentItem.legacySourcePieceReceipt(): SourcePiecePurchaseReceipt? {
     if (needsClarification || excluded.isNotEmpty() || packValue != null ||
         quantityUnit !in setOf("count", "piece")) return null
@@ -875,7 +937,9 @@ internal fun ParsedItem.validSourcePieceAmount(): IntentLocalAmount? {
         proof.query != query || proof.strictMatchPhrase != strictMatchPhrase || proof.resolvedQuantity != quantity ||
         !proof.logicalPieceCount || proof.retailPackCount) return null
     val requested = (quantity as? Quantity.Count)?.n ?: return null
-    val receipt = sourcePiecePurchaseReceipt(rawText) ?: return null
+    val receipt = sourcePiecePurchaseReceipt(rawText) ?: standardSingletonProduce(rawText)?.takeIf {
+        proof.sourceCountRole == IntentSourceCountRole.REQUESTED_PIECES
+    } ?: return null
     val amount = receipt.amount
     if (amount.value.compareTo(requested.toBigDecimal()) != 0 ||
         query != receipt.literalIdentity() || strictMatchPhrase != query) return null
@@ -884,9 +948,16 @@ internal fun ParsedItem.validSourcePieceAmount(): IntentLocalAmount? {
 
 /** Source evidence, not a nullable routing marker, decides whether the strict
  * conversion is mandatory. Reassessment cannot legitimize a downgraded copy. */
-internal fun ParsedItem.requiresSourcePieceConversion(): Boolean =
-    intentQuantityProvenance?.sourceCountRole == IntentSourceCountRole.REQUESTED_PIECES ||
-        sourcePiecePurchaseAmount(rawText) != null
+internal fun ParsedItem.requiresSourcePieceConversion(): Boolean {
+    val proof = intentQuantityProvenance
+    if (proof?.sourceCountRole == IntentSourceCountRole.REQUESTED_PIECES || sourcePiecePurchaseAmount(rawText) != null) return true
+    if (proof != null && proof.origin != IntentQuantityOrigin.SOURCE_NUMERIC &&
+        !(proof.origin == IntentQuantityOrigin.LOCAL && proof.local?.unit == "piece")) return false
+    val singleton = standardSingletonProduce(rawText) ?: return false
+    // A lost role must not fall through to a display-only count. A grouped
+    // model row whose complete identity is a different product is not this crop.
+    return proof?.origin != IntentQuantityOrigin.LOCAL || pieceIdentityEquals(singleton.literalIdentity(), query)
+}
 
 /** Preserve a source-proved outer count even when the producer calls it a
  * generic count/piece. The model enum alone can never create this role.
@@ -1256,6 +1327,10 @@ private fun isCroppedNativeAmountAtom(source: String, start: Int, end: Int, atom
 
 internal fun groceryIntentContainsNumericAtom(source: String): Boolean = numericPositions(source).isNotEmpty()
 
+/** A number and its packaging/measure, with no independent merchandise noun. */
+internal fun groceryAmountWithoutProduct(source: String): Boolean =
+    groceryIntentContainsNumericAtom(source) && groceryIntentFragmentIdentityTokens(source).isEmpty()
+
 /** A numeral/imperative homograph followed by a SECOND measured
  * amount has two readings (give that amount, or two packs of that amount).
  * Preserve the chosen draft, but require the existing combined review to show
@@ -1490,8 +1565,16 @@ private fun numericDescriptiveOneRoles(source: String, name: String, required: L
     val preserved = words(name + " " + required.joinToString(" ") { it.replace('_', ' ') })
     val roles = mutableListOf<NumericOwner>()
     val excludedOne = intentV2RetainedExcludedOneMatch(source, name, required, excluded)
+    // Only the final "one" in an independently bound selling-form comparison is a
+    // reference. Other numbers (including purchases of one) keep their normal roles.
+    val editionOne = if (excluded.singleOrNull()?.endsWith(" one") == true &&
+        SellingFormContrast.fromSource(ParsedItem(source, name, avoidPhrases = excluded), source) != null) {
+        val end = source.trimEnd(' ', '.', '!', '?').length
+        (end - 3 until end).takeIf { end >= 4 && source.substring(end - 4, end).equals(" one", true) }
+    } else null
     numericDescriptiveOne.findAll(source).forEach { match ->
-        if (excludedOne != null && match.groups[2]?.range == excludedOne.groups[2]?.range) {
+        if ((excludedOne != null && match.groups[2]?.range == excludedOne.groups[2]?.range) ||
+            (editionOne != null && match.groups[2]?.range == editionOne)) {
             val atom = requireNotNull(match.groups[2])
             // Only this retained negative pronoun; purchase overlap still fails.
             roles += NumericOwner(atom.range.first, atom.range.last + 1, "descriptive_one")

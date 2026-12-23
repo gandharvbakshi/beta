@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <item name="swiggyStepRowAction" type="id" />
+    <item name="swiggyStepInlinePackChoices" type="id" />
     <item name="swiggyStepAcknowledgement" type="id" />
     <item name="swiggyStepQuantityAcknowledgementCard" type="id" />
     <item name="swiggyStepQuantityAcknowledgement" type="id" />
