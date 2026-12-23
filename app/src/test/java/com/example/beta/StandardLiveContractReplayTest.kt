@@ -140,25 +140,40 @@ class StandardLiveContractReplayTest {
 
     @Test fun syntheticShopperPreviewMatchesTheSignedReview() {
         assumeTrue(System.getenv("BETA_STANDARD_SYNTHETIC_REPLAY") == "1")
-        val lines = syntheticWire("--shopper-synthetic-only").trimEnd('\n').lines()
-        assertTrue("Shopper header", lines.first() == "BETA_SHOPPER_V1\t21" && lines.size == 22)
+        val lines = syntheticWire(script = "scripts/dec23_shopper_wire.py").trimEnd('\n').lines()
+        assertTrue("Shopper header", lines.first() == "BETA_SHOPPER_V3_V4\t21" && lines.size == 23)
         val coverage = mutableMapOf<String, MutableSet<String>>()
         var multi = false
         var partial = false
         var unavailable = false
         var longList = false
-        lines.drop(1).forEachIndexed { index, line -> redacted("Shopper case $index") {
-            val fields = line.split('\t').map { Base64.getDecoder().decode(it).decodeToString(throwOnInvalidSequence = true) }
+        lines.subList(1, 22).forEachIndexed { index, line -> redacted("Shopper case $index") {
+            val fields = shopperFields(line)
             require(fields.size == 7)
             val (words, address, id, provider, raw) = fields
-            val request = ShopperPreviewSession.Request(words, address, id, provider, 1L, 0L)
+            val request = ShopperPreviewSession.Request(words, address, id, provider, 1L, 0L, ShopperPreviewSession.PICK_CONSENT)
             val preview = ShopperPreviewReceipt.decode(raw, request)
-            val cart = StandardCartReceipt.decode(fields[5], words, address, id)
+            val input = StandardCartReceipt.ShopperPlanInput(words,address,id,provider,StandardCartReceipt.SHOPPER_PLAN_V4)
+            val cart = StandardCartReceipt.decodeShopperPlan(fields[5], input)
+            require(runCatching { StandardCartReceipt.decode(fields[5], words, address, id) }.isFailure)
+            require(runCatching { StandardCartReceipt.decodeShopperPlan(fields[6], input) }.isFailure)
+            require(runCatching { StandardCartReceipt.decodeShopperPlan(raw, input) }.isFailure)
+            for ((grantProvider, grant) in listOf(provider to ShopperPreviewSession.PICK_CONSENT,
+                    provider to ShopperPreviewSession.CONSENT, "unknown" to StandardCartReceipt.SHOPPER_PLAN_V4)) {
+                require(runCatching { StandardCartReceipt.decodeShopperPlan(fields[5],
+                    StandardCartReceipt.ShopperPlanInput(words,address,id,grantProvider,grant)) }.isFailure)
+            }
+            require(runCatching { ShopperPreviewReceipt.decode(raw, ShopperPreviewSession.Request(
+                words,address,id,provider,1L,0L,ShopperPreviewSession.CONSENT)) }.isFailure)
             val standard = StandardCartReceipt.decode(fields[6], words, address, id)
             val standardRows = standard.itemReviewRows()
             require(standardRows.size == preview.rows.size && standard.rows.size == preview.rows.size)
             require(coverage.getOrPut(words) { mutableSetOf() }.add(provider))
             val screen = shopperPreviewScreen(preview, "Home") {}
+            val grouped = cart.shopperPlanGroupedReview()
+            require(cart.plan?.cartMutationEnabled != true && cart.plan?.confirmationToken == null)
+            require(grouped.primary == null && grouped.secondary == null && grouped.tertiary == null &&
+                grouped.acknowledgement == null && grouped.choices.isEmpty() && grouped.rows.size == cart.rows.size)
             val spoken = screen.standardReviewAnnouncement()
             require(screen.primary?.label == "Done" && screen.secondary == null &&
                 screen.tertiary == null && screen.choices.isEmpty())
@@ -175,8 +190,10 @@ class StandardLiveContractReplayTest {
                     require(displayed.badge == "To add")
                 }
                 val v = screen.rows[i]
+                val g = grouped.rows[i]
                 require(row.source == p.source && row.status == p.status && row.reason == p.reason)
                 require(v.title == row.source && v.action == null && v.changeField == null && v.reportField == null)
+                require(g.title == row.source && g.action == null && g.changeField == null && g.reportField == null)
                 val a = row.offer
                 val b = p.offer
                 require((a == null) == (b == null))
@@ -189,11 +206,33 @@ class StandardLiveContractReplayTest {
                     ?: standardHeldDetail(row.reason)
                 val badge = if (row.status == "selected") "Suggested" else "Not selected"
                 require(v.detail == detail && v.badge == badge && "${row.source}. $detail. $badge" in spoken)
+                val total = if (a != null && a.units > 1) " = ${showSwiggyRupees(a.units * a.price)}" else ""
+                require(g.detail?.substringBefore('\n') == detail + total)
+                if (row.status == "selected" && a != null) {
+                    val change = cart.plan!!.changes.single { it.spinId == a.spin }
+                    require(change.toQuantity!! - change.fromQuantity!! == a.units)
+                    require(g.badge == "To add" && g.detail?.substringAfter('\n') ==
+                        "Cart: ${change.fromQuantity} → ${change.toQuantity}")
+                } else require(g.badge == "Not selected" && !g.detail.orEmpty().contains("\nCart:"))
             }
             partial = partial || cart.plan != null && cart.requested.size < cart.rows.size
             unavailable = unavailable || cart.plan == null && cart.requested.isEmpty()
             longList = longList || cart.requested.size == 15
         } }
+        redacted("Retired shopper control") {
+            val legacy = shopperFields(lines.last())
+            require(legacy.size == 5)
+            val (words, address, id, provider, raw) = legacy
+            val envelope = JsonParser(raw).parseStrict() as JsonValue.Obj
+            require(envelope.members["consentVersion"] == JsonValue.Str("shopper-v1"))
+            val session = ShopperPreviewSession()
+            require(session.begin(words,address,provider,"shopper-v1",1L,0L) == null)
+            require(session.begin(words,address,"unknown",ShopperPreviewSession.PICK_CONSENT,1L,0L) == null)
+            for (grant in listOf(ShopperPreviewSession.CONSENT, ShopperPreviewSession.PICK_CONSENT)) {
+                val request = ShopperPreviewSession.Request(words,address,id,provider,1L,0L,grant)
+                require(runCatching { ShopperPreviewReceipt.decode(raw, request) }.isFailure)
+            }
+        }
         assertTrue("Missing shopper controls", partial && unavailable && multi && longList)
         assertTrue("Incomplete provider matrix", coverage.size == 7 &&
             coverage.values.all { it == setOf("openai", "gemini", "deepseek") })
@@ -203,8 +242,12 @@ class StandardLiveContractReplayTest {
     private inline fun <T> redacted(label: String, block: () -> T): T =
         try { block() } catch (_: Exception) { throw AssertionError("$label failed") }
 
-    private fun syntheticWire(mode: String = "--synthetic-only"): String {
-        val process = ProcessBuilder("python", "-B", "scripts/dec12_android_wire.py", mode)
+    private fun shopperFields(line: String): List<String> = line.split('\t').map {
+        Base64.getDecoder().decode(it).decodeToString(throwOnInvalidSequence = true)
+    }
+
+    private fun syntheticWire(script: String = "scripts/dec12_android_wire.py"): String {
+        val process = ProcessBuilder("python", "-B", script, "--synthetic-only")
             .directory(File("..").canonicalFile)
             .redirectErrorStream(true)
             .start()
