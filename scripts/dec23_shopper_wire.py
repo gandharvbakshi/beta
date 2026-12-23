@@ -1,6 +1,6 @@
 """Emit only synthetic private preview, inert plan and Standard control wires for JVM replay."""
 import asyncio
-from base64 import b64encode
+from base64 import b64encode, urlsafe_b64encode
 from contextlib import redirect_stdout
 from copy import deepcopy
 from io import StringIO
@@ -65,11 +65,71 @@ def tokens(text):
     return {base(word) for word in re.findall(r"[^\W\d_]+|\d+", text.casefold())}
 
 
+async def routed_preview(service, provider, words, response, calls):
+    """Real ASGI admission, provider codecs and HTTP serialization; no external I/O."""
+    import httpx
+    from fastapi import FastAPI
+    import grocery_intent_provider as api
+    from grocery_intent_gate import IntentPilotGate
+    import swiggy_routes as routes
+
+    app = FastAPI()
+    app.include_router(routes.router)
+    app.state.beta_backend_api_key = "synthetic-only"
+    app.state.swiggy_runtime = SimpleNamespace(require_service=lambda: service)
+    service.status = AsyncMock(return_value={"status": "ready"})
+    service.require_saved_preview_address = AsyncMock()
+    quota = AsyncMock(return_value=True)
+    app.state.grocery_intent_daily_quota = SimpleNamespace(acquire=quota)
+    headers = {"x-beta-backend-key": app.state.beta_backend_api_key, "x-beta-installation-token": TOKEN}
+    body = dict(instruction=words, addressId=ADDRESS, requestId=REQUEST, provider=provider, consentVersion=PREVIEW)
+    endpoint = {"openai": api.OPENAI_ENDPOINT, "deepseek": api.DEEPSEEK_ENDPOINT,
+                "gemini": api.GEMINI_ENDPOINT.format(model=api.MODEL)}[provider]
+
+    async def answer(request):
+        quota.assert_awaited_once_with(IDENT, units=2)
+        service.require_saved_preview_address.assert_awaited_once_with(IDENT, ADDRESS)
+        assert str(request.url) == endpoint and request.method == "POST"
+        packet = json.loads(request.content)
+        message = (packet["contents"][0]["parts"][0]["text"] if provider == "gemini"
+                   else packet["input" if provider == "openai" else "messages"][1]["content"])
+        assert calls.await_count in (1, 2)
+        data = message if calls.await_count == 1 else json.loads(message)
+        assert data == calls.await_args.args[2]
+        text = json.dumps(await response(None, None, data))
+        if provider == "openai":
+            result = dict(status="completed", output=[dict(type="message", role="assistant", status="completed",
+                                                          content=[dict(type="output_text", text=text)])])
+        elif provider == "deepseek":
+            result = dict(choices=[dict(finish_reason="stop", message=dict(role="assistant", content=text))])
+        else:
+            result = dict(candidates=[dict(finishReason="STOP", content=dict(parts=[dict(text=text)]))])
+        return httpx.Response(200, json=result)
+
+    model = api.GroceryIntentProvider.from_env(provider=provider, transport=httpx.MockTransport(answer))
+    calls.side_effect = model._preview_call
+    app.state.grocery_intent_providers = {provider: model}
+    try:
+        with (patch.object(routes, "_intent_gate", IntentPilotGate()),
+              patch.object(service.config, "cart_mutation_enabled", False),
+              patch.object(service, "plan_cart", AsyncMock(side_effect=AssertionError("no preview plan"))) as plan,
+              patch.object(model, "_preview_call", calls)):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="https://offline.invalid") as client:
+                reply = await client.post("/swiggy/basket/shopper-preview", headers=headers, json=body)
+            plan.assert_not_called()
+            service._cart_snapshot.assert_not_called()
+            service.apply_cart.assert_not_called()
+        assert reply.status_code == 200 and reply.headers["cache-control"] == "no-store"
+        assert "plan" not in reply.json()
+        return reply.content.decode("utf-8")
+    finally:
+        await model.aclose()
+
+
 async def produce():
     from swiggy_cart_receipt_wire import join
     from swiggy_mcp import CartSnapshot, PlanSigner, SwiggyError, SwiggyService
     from swiggy_shopper_model import ShopperModel
-    from swiggy_simple_shopper import issue_simple_preview
     from swiggy_standard_cart import SimpleShopperGrant, issue_shopper_preview, issue_standard_plan
 
     cards = {name.casefold(): product(i, name, pack, price) for i, (name, pack, price) in enumerate(GOODS, 1)}
@@ -100,25 +160,30 @@ async def produce():
         service.apply_cart = AsyncMock(side_effect=AssertionError("no apply"))
         return service
 
+    def scripted(words, read_rows):
+        async def answer(_prompt, _schema, packet):
+            if type(packet) is str:
+                assert packet == words
+                return dict(scope="independent", rows=read_rows)
+            return dict(rows=[dict(row=r["row"], picks=[dict(index=1, check=False)]) for r in packet["rows"]])
+        return answer
+
     lines = []
     for words, expected in BASKETS:
         read_rows = [dict(source=source, product=source.removeprefix("2 litre "), query=key,
                           size="2 litre" if units == 2 else "", count="", pack="", constraint="")
                      for source, key, units in expected]
 
-        async def response(_prompt, _schema, packet):
-            if type(packet) is str:
-                assert packet == words
-                return dict(scope="independent", rows=read_rows)
-            return dict(rows=[dict(row=r["row"], picks=[dict(index=1, check=False)]) for r in packet["rows"]])
+        response = scripted(words, read_rows)
 
         for provider in PROVIDERS:
             service = service_for(expected)
-            preview_calls, plan_calls = AsyncMock(side_effect=response), AsyncMock(side_effect=response)
+            preview_calls, plan_calls = AsyncMock(), AsyncMock(side_effect=response)
             preview_model = SimpleNamespace(provider_name=provider, _preview_call=preview_calls)
             plan_model = SimpleNamespace(provider_name=provider, _preview_call=plan_calls)
             args = service, IDENT, ADDRESS, REQUEST, words
-            preview = await issue_simple_preview(*args, provider=preview_model, consent_version=PREVIEW)
+            raw = await routed_preview(service, provider, words, response, preview_calls)
+            preview = json.loads(raw)
             service._cart_snapshot.assert_not_awaited()
             try:
                 await issue_standard_plan(*args, simple_grant=SimpleShopperGrant(preview_model, provider, PREVIEW, "plan"))
@@ -161,7 +226,24 @@ async def produce():
                     assert baseline["offer"] is None
                 else:
                     assert (row["status"], row["offer"]) == (baseline["status"], baseline["offer"])
-            lines.append(wire(words, ADDRESS, REQUEST, provider, preview, signed, standard))
+            lines.append(wire(words, ADDRESS, REQUEST, provider, raw, signed, standard))
+
+    # Current preview accepts native/multiline joins that Standard does not. A nearby
+    # pack may be shown alongside exact choices but must not gain a selectable ID.
+    words = "aadha kilo curd,\nchai और cheeni"
+    read_rows = [dict(source=source, product=noun, query=query, size=size, count="", pack="", constraint="")
+                 for source, noun, query, size in (("aadha kilo curd", "curd", "curd", "aadha kilo"),
+                                                   ("chai", "chai", "tea", ""), ("cheeni", "cheeni", "sugar", ""))]
+    for provider in PROVIDERS:
+        service = service_for(())
+        raw = await routed_preview(service, provider, words, scripted(words, read_rows), AsyncMock())
+        rows = json.loads(raw)["rows"]
+        assert [r["status"] for r in rows] == ["suggested", "selected", "selected"]
+        assert rows[0]["reason"] == "closest_size"
+        assert rows[0]["offer"] == dict(name="Curd", pack="400 g", cartUnits=1, unitPricePaise=4200)
+        service._cart_snapshot.assert_not_awaited()
+        service.apply_cart.assert_not_awaited()
+        lines.append(wire(words, ADDRESS, REQUEST, provider, raw))
 
     # Genuine retired server output used only as the negative Android decoder control.
     async def legacy_response(_prompt, _schema, packet, **_kwargs):
@@ -180,18 +262,40 @@ async def produce():
                       wire("rice", ADDRESS, REQUEST, "deepseek", legacy), ""])
 
 
+async def offline_replay():
+    # Windows builds the event loop's local wake-up sockets before we get here.
+    # Block both ordinary sockets and asyncio's alternate Windows transport.
+    loop = asyncio.get_running_loop()
+    with (patch("socket.socket.connect", side_effect=AssertionError("offline only")) as direct,
+          patch("socket.getaddrinfo", side_effect=AssertionError("offline only")) as dns,
+          patch.object(loop, "create_connection", side_effect=AssertionError("offline only")) as tcp,
+          patch.object(loop, "sock_connect", side_effect=AssertionError("offline only")) as connect):
+        result = await produce()
+        for guard in (direct, dns, tcp, connect):
+            guard.assert_not_called()
+        return result
+
+
 if __name__ == "__main__":
     if not __debug__ or sys.argv[1:] != ["--synthetic-only"]:
         raise SystemExit("requires checked synthetic replay mode")
     logging.disable(logging.CRITICAL)
     backend = Path(__file__).resolve().parents[2] / "beta backend"
     sys.path.insert(0, str(backend))
+    TOKEN = urlsafe_b64encode(b"fictional replay installation only").decode("ascii").rstrip("=")
     try:
-        with patch.dict(os.environ, dict(BETA_INTENT_ENABLED="true", BETA_INTENT_AUDIENCE="allowlist",
-                        BETA_INTENT_ALLOWED_INSTALLATIONS=IDENT, SWIGGY_STANDARD_CART_PLAN="1",
+        with redirect_stdout(StringIO()), patch.dict(os.environ, dict(
+                        PYTHON_DOTENV_DISABLED="1", BETA_INTENT_ENABLED="true", BETA_INTENT_AUDIENCE="allowlist",
+                        GOOGLE_API_KEY="fixture", OPENAI_API_KEY="fixture", DEEPSEEK_API_KEY="fixture",
+                        SWIGGY_STANDARD_CART_PLAN="1",
                         SWIGGY_SHOPPER_CART_PLAN="1", SWIGGY_SIMPLE_SHOPPER="1", SWIGGY_SHOPPER_TEXT_ONLY="0",
-                        SWIGGY_SEARCH_PRICE_CONTRACT="swiggy-search-inr-v1"), clear=True), redirect_stdout(StringIO()):
-            result = asyncio.run(produce())
-    except Exception:
-        raise SystemExit("offline shopper wire verification failed") from None
+                        SWIGGY_SEARCH_PRICE_CONTRACT="swiggy-search-inr-v1"), clear=True):
+            from swiggy_mcp import InstallationIdentity
+            IDENT = os.environ["BETA_INTENT_ALLOWED_INSTALLATIONS"] = InstallationIdentity.derive(TOKEN)
+            result = asyncio.run(offline_replay())
+    except Exception as exc:
+        import traceback
+        source = traceback.extract_tb(exc.__traceback__)[-1]
+        raise SystemExit(f"offline shopper wire verification failed: {type(exc).__name__} "
+                         f"at {Path(source.filename).name}:{source.lineno}") from None
     sys.stdout.buffer.write(result.encode("ascii"))

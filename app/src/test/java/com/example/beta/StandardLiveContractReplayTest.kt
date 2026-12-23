@@ -1,11 +1,16 @@
 package com.example.beta
 
+import com.example.beta.SwiggyMcpClient.SwiggyMcpResult
 import com.example.beta.automation.IntentCartQuantityMode
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.Base64
 import java.util.concurrent.FutureTask
 import java.util.concurrent.TimeUnit
+import okhttp3.Protocol
+import okhttp3.Request
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
 import org.junit.Test
@@ -141,7 +146,7 @@ class StandardLiveContractReplayTest {
     @Test fun syntheticShopperPreviewMatchesTheSignedReview() {
         assumeTrue(System.getenv("BETA_STANDARD_SYNTHETIC_REPLAY") == "1")
         val lines = syntheticWire(script = "scripts/dec23_shopper_wire.py").trimEnd('\n').lines()
-        assertTrue("Shopper header", lines.first() == "BETA_SHOPPER_V3_V4\t21" && lines.size == 23)
+        assertTrue("Shopper header", lines.first() == "BETA_SHOPPER_V3_V4\t24" && lines.size == 26)
         val coverage = mutableMapOf<String, MutableSet<String>>()
         var multi = false
         var partial = false
@@ -152,7 +157,18 @@ class StandardLiveContractReplayTest {
             require(fields.size == 7)
             val (words, address, id, provider, raw) = fields
             val request = ShopperPreviewSession.Request(words, address, id, provider, 1L, 0L, ShopperPreviewSession.PICK_CONSENT)
-            val preview = ShopperPreviewReceipt.decode(raw, request)
+            val http = shopperHttp(raw, request)
+            require(http is SwiggyMcpResult.Success)
+            val preview = http.value
+            if (index == 0) {
+                // Even a valid receipt cannot override an HTTP denial or a different saved address.
+                val denied = shopperHttp(raw, request, 403)
+                require(denied is SwiggyMcpResult.Failure && denied.httpCode == 403 && !denied.retryable)
+                val mismatch = shopperHttp(raw, ShopperPreviewSession.Request(
+                    words, "$address-other", id, provider, 1L, 0L, ShopperPreviewSession.PICK_CONSENT))
+                require(mismatch is SwiggyMcpResult.Failure && !mismatch.retryable)
+                require(!SwiggyMcpClient.permitsConnectionRetry(ShopperPreviewSession.PATH))
+            }
             val input = StandardCartReceipt.ShopperPlanInput(words,address,id,provider,StandardCartReceipt.SHOPPER_PLAN_V4)
             val cart = StandardCartReceipt.decodeShopperPlan(fields[5], input)
             require(runCatching { StandardCartReceipt.decode(fields[5], words, address, id) }.isFailure)
@@ -219,6 +235,28 @@ class StandardLiveContractReplayTest {
             unavailable = unavailable || cart.plan == null && cart.requested.isEmpty()
             longList = longList || cart.requested.size == 15
         } }
+        redacted("Multiline closest-size preview") {
+            val providers = lines.subList(22,25).map { line ->
+                val (words, address, id, provider, raw) = shopperFields(line)
+                require(words == "aadha kilo curd,\nchai और cheeni")
+                val request = ShopperPreviewSession.Request(words,address,id,provider,1L,0L,ShopperPreviewSession.PICK_CONSENT)
+                val result = shopperHttp(raw, request)
+                require(result is SwiggyMcpResult.Success)
+                val rows = result.value.rows
+                require(rows.map { it.source } == listOf("aadha kilo curd","chai","cheeni"))
+                require(rows.map { it.status } == listOf("suggested","selected","selected"))
+                require(rows.map { it.offer?.name } == listOf("Curd","Tea","Sugar"))
+                val offer = requireNotNull(rows.first().offer)
+                require(offer.pack == "400 g" && offer.units == 1 && offer.spin == null && offer.sku == null)
+                val screen = shopperPreviewScreen(result.value, "Home") {}
+                require(screen.rows.size == 3 && screen.message.startsWith("2 of 3 matched"))
+                require(screen.rows.first().badge == "Closest size · Not selected")
+                val spoken = screen.standardReviewAnnouncement()
+                require(listOf("aadha kilo curd","400 g","Not selected","Tea","Sugar").all { it in spoken })
+                provider
+            }
+            require(providers.toSet() == setOf("openai","gemini","deepseek"))
+        }
         redacted("Retired shopper control") {
             val legacy = shopperFields(lines.last())
             require(legacy.size == 5)
@@ -241,6 +279,13 @@ class StandardLiveContractReplayTest {
     // Never attach parser exception messages or wire values to a JUnit report.
     private inline fun <T> redacted(label: String, block: () -> T): T =
         try { block() } catch (_: Exception) { throw AssertionError("$label failed") }
+
+    private fun shopperHttp(raw: String, request: ShopperPreviewSession.Request, code: Int = 200): SwiggyMcpResult<ShopperPreviewReceipt> {
+        val path = ShopperPreviewSession.PATH
+        val response = Response.Builder().request(Request.Builder().url("https://example.invalid$path").build())
+            .protocol(Protocol.HTTP_1_1).code(code).message("synthetic").body(raw.toResponseBody()).build()
+        return SwiggyMcpClient.readSwiggyHttpResponse(path, response) { ShopperPreviewReceipt.decode(it, request) }
+    }
 
     private fun shopperFields(line: String): List<String> = line.split('\t').map {
         Base64.getDecoder().decode(it).decodeToString(throwOnInvalidSequence = true)
