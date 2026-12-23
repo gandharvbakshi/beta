@@ -1138,6 +1138,17 @@ internal fun swiggyProviderAddedMessage(message: String?): String? {
 internal fun swiggyListedSaleUnitPreviewBuild(debug: Boolean, checkoutEnabled: Boolean, endpoint: String?): Boolean =
     debug && !checkoutEnabled && endpoint == "https://units-qa---beta-backend-staging-kvuem5t7mq-el.a.run.app"
 
+// Build flags own the route. Injected feature switches can refuse a signed session, never downgrade it.
+internal inline fun dispatchSwiggyPreparation(
+    selection: GroceryIntentSelection, planEnabled: Boolean, serverReviewEnabled: Boolean,
+    signed: () -> Unit, blocked: () -> Unit, legacy: () -> Unit,
+    debug: Boolean = BuildConfig.DEBUG, signedBuild: Boolean = BuildConfig.BETA_STANDARD_CART_PLAN_ENABLED,
+) {
+    if (debug || !signedBuild) legacy()
+    else if (planEnabled && !serverReviewEnabled && selection == GroceryIntentSelection.Disabled) signed()
+    else blocked()
+}
+
 /** One confirmed address continues into the legacy catalogue or one server receipt. */
 internal sealed class AddressNext {
     internal class Plan private constructor(val words: String, private val binding: GroceryIntentSelection,
@@ -1387,7 +1398,7 @@ class SwiggyVoiceOrderCoordinator internal constructor(
             announce("Beta is already working on your Swiggy cart.")
             return
         }
-        if (!BuildConfig.BETA_SHOPPER_PREVIEW_ENABLED &&
+        if (BuildConfig.DEBUG && !BuildConfig.BETA_SHOPPER_PREVIEW_ENABLED &&
             !((standardServerReviewEnabled || standardCartPlanEnabled) && readIntentSelection() == GroceryIntentSelection.Disabled) &&
             CountedShelfReview.enabled(BuildConfig.DEBUG, BuildConfig.BETA_SWIGGY_CHECKOUT_ENABLED,
                 runCatching { AppConfig.backendBaseUrl }.getOrNull()) &&
@@ -1436,6 +1447,8 @@ class SwiggyVoiceOrderCoordinator internal constructor(
     private fun startStandardPreparation(instruction: String) = startStandardPreparation(instruction, null)
 
     private fun startStandardPreparation(instruction: String, explicitChoice: GroceryIntentSelection?) {
+        if (!BuildConfig.DEBUG && BuildConfig.BETA_STANDARD_CART_PLAN_ENABLED &&
+            (!hostResumed || mutationInFlight || activity.isFinishing || activity.isDestroyed)) return
         clearPausedRecovery()
         clearScopedRecovery()
         recoverySession?.invalidate()
@@ -1446,16 +1459,16 @@ class SwiggyVoiceOrderCoordinator internal constructor(
         clearDraft()
         clearInterpretation()
         val operationId = ++operationGeneration
-        if (standardServerReviewEnabled) {
-            beginStandardServerReview(operationId, instruction)
-            return
+        if (BuildConfig.DEBUG || !BuildConfig.BETA_STANDARD_CART_PLAN_ENABLED) {
+            if (standardServerReviewEnabled) return beginStandardServerReview(operationId, instruction)
+            if (!standardCartPlanEnabled) return prepareLocalStandard(operationId, instruction)
         }
-        if (standardCartPlanEnabled) {
-            val next = AddressNext.Plan.start(instruction, standardCartPlanEnabled, readIntentSelection(), explicitChoice)
-            if (next != null) beginStandardCartPlan(operationId, next)
-            else cancelAndDismiss(operationId, "Matching settings changed. Please review your list again.")
-            return
-        }
+        val next = AddressNext.Plan.start(instruction, standardCartPlanEnabled, readIntentSelection(), explicitChoice)
+        if (next != null) beginStandardCartPlan(operationId, next)
+        else cancelAndDismiss(operationId, "Matching settings changed. Please review your list again.")
+    }
+
+    private fun prepareLocalStandard(operationId: Long, instruction: String) {
         if (hasExplicitGroceryIntentProductOperationCue(instruction)) {
             completeAndDismiss(operationId, "This list includes a product replacement. Standard matching cannot safely preserve which item replaces which, so edit the list or use enhanced understanding. Nothing was added.", retainStatus = true)
             return
@@ -1490,14 +1503,24 @@ class SwiggyVoiceOrderCoordinator internal constructor(
         // Every explicit retry/save gets a fresh selection. A retained editor's
         // provider label is not permission to send a new request to that provider.
         val selection = readIntentSelection()
+        dispatchSwiggyPreparation(selection, standardCartPlanEnabled, standardServerReviewEnabled,
+            signed = { startStandardPreparation(instruction) },
+            blocked = { requireMatchingChoice() },
+            legacy = { prepareOptionalMatching(instruction, selection, allowQuickRepair) })
+    }
+
+    private fun requireMatchingChoice() {
+        if (!hostResumed || mutationInFlight || activity.isFinishing || activity.isDestroyed) return
+        // The composer was persisted on submission. Never turn an obsolete permission into a retry.
+        cancelInternal(preservePausedRecovery = true)
+        onMatchingChoiceRequired?.invoke() ?: announce("Matching settings changed. Please review your list again.")
+    }
+
+    private fun prepareOptionalMatching(instruction: String, selection: GroceryIntentSelection, allowQuickRepair: Boolean) {
         if (selection == GroceryIntentSelection.Unavailable && standardCartPlanEnabled &&
             onMatchingChoiceRequired != null && hostResumed && !mutationInFlight &&
             !activity.isFinishing && !activity.isDestroyed) {
-            // The composer was persisted on submission. Never turn an obsolete permission
-            // into a network retry or silently carry it into another provider.
-            cancelInternal(preservePausedRecovery = true)
-            onMatchingChoiceRequired.invoke()
-            return
+            return requireMatchingChoice()
         }
         if (selection == GroceryIntentSelection.Disabled) {
             startStandardPreparation(instruction)
@@ -3159,10 +3182,17 @@ class SwiggyVoiceOrderCoordinator internal constructor(
         }
     }
 
+    private fun standardBindingMatches(next: AddressNext.Plan): Boolean {
+        val selection = readIntentSelection()
+        return next.isCurrent(selection) && (BuildConfig.DEBUG || !BuildConfig.BETA_STANDARD_CART_PLAN_ENABLED ||
+            (standardCartPlanEnabled && !standardServerReviewEnabled && next.shopper == null &&
+                selection == GroceryIntentSelection.Disabled))
+    }
+
     private fun standardPlanCurrent(id: Long, next: AddressNext.Plan): Boolean {
         if (!isCurrent(id) || !hostResumed || mutationInFlight || activity.isFinishing || activity.isDestroyed ||
             standardPlanNext !== next) return false
-        if (next.isCurrent(readIntentSelection())) return true
+        if (standardBindingMatches(next)) return true
         cancelAndDismiss(id, "Matching settings changed. Please review your list again.")
         return false
     }
@@ -3477,14 +3507,24 @@ class SwiggyVoiceOrderCoordinator internal constructor(
 
     private fun continueFromAddress(operationId: Long, address: SwiggyAddress, next: AddressNext) {
         if (!isCurrent(operationId)) return
-        if (next is AddressNext.Plan && (!standardPlanCurrent(operationId,next) || standardPlanAddress != null)) return
+        if (next is AddressNext.Plan) {
+            if (standardPlanAddress != null || !standardPlanCurrent(operationId,next)) return
+            rememberAddress(address)
+            if (next.shopper == null) fetchStandardCartPlan(operationId,address,next)
+            else if (BuildConfig.DEBUG) fetchShopperPreview(operationId,address,next,next.shopper)
+            return
+        }
+        if (!BuildConfig.DEBUG && BuildConfig.BETA_STANDARD_CART_PLAN_ENABLED) {
+            if (standardPlanNext == null && hostResumed && !mutationInFlight && !activity.isFinishing && !activity.isDestroyed)
+                cancelAndDismiss(operationId, "Matching settings changed. Please review your list again.")
+            return
+        }
         if (next is AddressNext.Standard && (!hostResumed || standardServerFlow !== next.flow ||
                 readIntentSelection() != GroceryIntentSelection.Disabled)) return
         if (next is AddressNext.Server && (privateShelfWindow != null || serverFlight != null || serverReceipt != null)) return
         rememberAddress(address)
         when (next) {
-            is AddressNext.Plan -> if (next.shopper != null) fetchShopperPreview(operationId,address,next,next.shopper)
-                else fetchStandardCartPlan(operationId,address,next)
+            is AddressNext.Plan -> return
             is AddressNext.Standard -> next.flow.choose(address.id, swiggySpokenAddressConfirmation(address))
             is AddressNext.Parsed -> {
                 val catalogueOnly = standardFirstPrivatePreview && BuildConfig.BETA_NAMED_METRIC_PREVIEW &&
@@ -4034,6 +4074,7 @@ class SwiggyVoiceOrderCoordinator internal constructor(
         reportedCount: Int,
         shelfSource: List<ParsedItem>? = null,
     ) {
+        if (!BuildConfig.DEBUG && BuildConfig.BETA_STANDARD_CART_PLAN_ENABLED) return
         if (!isCurrent(operationId) || !hostResumed || mutationInFlight) return
         if (request.requestedItems.isEmpty()) return
         if (request.origin is SwiggyCartReviewOrigin.Server && currentReviewRequest(request.origin) != request) {
@@ -4070,7 +4111,8 @@ class SwiggyVoiceOrderCoordinator internal constructor(
         val input = read.input
         require(input is SwiggyCartPlanRefresh.Input.Plan) { "Expected a cart plan read" }
         val (operationId, address, request) = input
-        if (!isCurrent(operationId) || !hostResumed || activity.isFinishing || activity.isDestroyed) {
+        if ((!BuildConfig.DEBUG && BuildConfig.BETA_STANDARD_CART_PLAN_ENABLED) ||
+            !isCurrent(operationId) || !hostResumed || activity.isFinishing || activity.isDestroyed) {
             // This reserved read was never sent, so it is safe to retire it.
             cartPlanRefresh.invalidate()
             cartPlanRefresh.complete(read)
@@ -4322,7 +4364,8 @@ class SwiggyVoiceOrderCoordinator internal constructor(
         if (currentRequest == null || currentRequest != reviewedRequest || currentRequest.requestedItems != selected ||
             !(if (currentRequest.origin is SwiggyCartReviewOrigin.StandardPlan)
                 currentStandardReceipt(operationId,address.id,token) === currentRequest.origin.receipt
-            else cartPlanRefresh.isCurrentCompletedPlan(SwiggyCartPlanRefresh.Input.Plan(operationId, address, currentRequest))) ||
+            else (BuildConfig.DEBUG || !BuildConfig.BETA_STANDARD_CART_PLAN_ENABLED) &&
+                cartPlanRefresh.isCurrentCompletedPlan(SwiggyCartPlanRefresh.Input.Plan(operationId, address, currentRequest))) ||
             !quantityProposalGate.consumeForApply(operationId, address.id, token, currentRequest.quantityProposals)) {
             cancelAndDismiss(operationId, "Your list is saved. Please check the suggested pack amounts again. Nothing was added.")
             return
@@ -4778,6 +4821,7 @@ class SwiggyVoiceOrderCoordinator internal constructor(
     }
 
     private fun currentReviewRequest(items: List<ParsedItem>): SwiggyCartReviewRequest? {
+        if (!BuildConfig.DEBUG && BuildConfig.BETA_STANDARD_CART_PLAN_ENABLED) return null
         if (listedSaleUnitPreview || privateShelfWindow != null || previewOnlyShelf === draftRecommendations) return null
         if (contextPreparation == null) return SwiggyCartReviewRequest.build(items, draftCandidates, draftSkipped, auditedBasket)
         val basket = contextBasket ?: return null
@@ -4786,6 +4830,13 @@ class SwiggyVoiceOrderCoordinator internal constructor(
     }
 
     private fun currentReviewRequest(origin: SwiggyCartReviewOrigin): SwiggyCartReviewRequest? {
+        if (!BuildConfig.DEBUG && BuildConfig.BETA_STANDARD_CART_PLAN_ENABLED) {
+            if (origin !is SwiggyCartReviewOrigin.StandardPlan || origin.receipt !== standardPlanReceipt) return null
+            val next = standardPlanNext ?: return null
+            if (!running || !hostResumed || mutationInFlight || activity.isFinishing || activity.isDestroyed ||
+                !standardBindingMatches(next)) return null
+            return SwiggyCartReviewRequest.fromStandardPlan(origin.receipt)
+        }
         return when (origin) {
             is SwiggyCartReviewOrigin.StandardPlan -> if (standardPlanReceipt === origin.receipt)
                 SwiggyCartReviewRequest.fromStandardPlan(origin.receipt) else null
