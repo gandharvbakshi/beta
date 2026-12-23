@@ -8,6 +8,42 @@ class ShopperPreviewSessionTest {
         {"version":"shopper-preview-v1","consentVersion":"shopper-text-v2","provider":"$provider","addressId":"home","requestId":"$id","rows":[{"source":"rice","status":"selected","reason":"matched","offer":{"name":"Rice","pack":"500 g","cartUnits":$units,"unitPricePaise":4300,"spinId":"spin-1","skuId":"sku-1"}}]$extra}
     """.trimIndent()
 
+    @Test fun preview_address_effects_are_isolated_but_standard_and_legacy_still_remember() {
+        val visits = mutableListOf<String>()
+        fun choose(next: AddressNext) {
+            next.updateDeliveryChoice { visits += "notify" }
+            next.updateDeliveryChoice { visits += "clear" }
+            next.updateDeliveryChoice { visits += "remember" }
+        }
+        for (pick in listOf(false, true)) {
+            val grant = GroceryIntentSelection.Enabled(GroceryIntentPreferences.Mode.OPENAI,
+                GroceryIntentContract.INTERPRETED, revision = 3, shopperPreview = true, shopperPick = pick)
+            choose(requireNotNull(AddressNext.Plan.preview("rice", grant)))
+            assertTrue(visits.isEmpty())
+        }
+        choose(requireNotNull(AddressNext.Plan.start("rice", true, GroceryIntentSelection.Disabled)))
+        assertEquals(listOf("notify", "clear", "remember"), visits)
+        visits.clear()
+        choose(AddressNext.Parsed(emptyList()))
+        assertEquals(listOf("notify", "clear", "remember"), visits)
+    }
+
+    @Test fun preview_accepts_only_its_own_pending_address_once_within_ninety_seconds() {
+        val session = ShopperPreviewSession()
+        val consent = ShopperPreviewSession.PICK_CONSENT
+        fun begin() = session.begin("rice", "office", "openai", consent, 3, 100)!!
+        fun take(request: ShopperPreviewSession.Request, address: String, now: Long) =
+            session.take(request, "rice", address, "openai", consent, 3, now)
+        val mismatch = begin()
+        assertFalse(take(mismatch, "home", 101))
+        assertFalse(take(mismatch, "office", 102))
+        assertFalse(take(begin(), "", 101))
+        assertFalse(take(begin(), "office", 90_100))
+        val fresh = begin()
+        assertTrue(take(fresh, "office", 90_099))
+        assertFalse(take(fresh, "office", 90_099))
+    }
+
     @Test fun session_rules_and_retry() {
         val s = ShopperPreviewSession()
         assertNull(s.begin("rice", "home", "bad", ShopperPreviewSession.CONSENT, 1, 1))

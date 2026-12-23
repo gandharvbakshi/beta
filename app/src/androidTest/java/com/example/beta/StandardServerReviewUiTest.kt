@@ -12,17 +12,79 @@ import androidx.test.espresso.assertion.ViewAssertions.matches
 import androidx.test.espresso.matcher.RootMatchers.isDialog
 import androidx.test.espresso.matcher.ViewMatchers.*
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import com.example.beta.SwiggyMcpClient.SwiggyAddress
 import com.example.beta.SwiggyMcpClient.SwiggyMcpResult
 import org.hamcrest.Matchers.allOf
 import org.hamcrest.Matchers.anyOf
 import org.hamcrest.Matchers.not
+import org.hamcrest.Matchers.startsWith
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
 
-/** Renderer-only, no retailer calls or carts. Run on an isolated test phone. */
+/** Offline synthetic UI, no retailer calls or carts. Run on an isolated test phone. */
 @RunWith(AndroidJUnit4::class)
 class StandardServerReviewUiTest {
+    @Test fun previewPickerChangeAndLocalCancellationLeaveRememberedDeliveryUntouched() {
+        val grant = GroceryIntentSelection.Enabled(GroceryIntentPreferences.Mode.DEEPSEEK,
+            GroceryIntentContract.INTERPRETED, revision = 7, shopperPreview = true, shopperPick = true)
+        val plan = requireNotNull(AddressNext.Plan.preview("rice", grant))
+        val a = SwiggyAddress("synthetic-a", "Test A")
+        // A negative clock and an invalid (whitespace) address independently prevent a request.
+        val b = SwiggyAddress("invalid b", "Test B")
+        var changes = 0
+        var terminals = 0
+        var clockReads = 0
+        lateinit var coordinator: SwiggyVoiceOrderCoordinator
+        lateinit var usage: Map<String, *>
+        fun field(name: String) = coordinator.javaClass.getDeclaredField(name).apply { isAccessible = true }
+        fun unchanged(host: ComponentActivity) {
+            assertEquals(a.id, field("selectedAddressId").get(coordinator))
+            assertEquals(123L, field("selectedAddressAtElapsedRealtime").getLong(coordinator))
+            assertTrue(field("selectedAddressNeedsRevalidation").getBoolean(coordinator))
+            assertEquals(0, changes)
+            assertTrue("Address usage changed", usage == host.getSharedPreferences("swiggy_address_intelligence", 0).all)
+        }
+        ActivityScenario.launch(ComponentActivity::class.java).use { scenario ->
+            scenario.onActivity { host ->
+                coordinator = SwiggyVoiceOrderCoordinator(host, announce = {}, onReconnectRequired = { fail() },
+                    readIntentSelection = { grant }, onAddressChanged = { changes++ }, onTerminal = { terminals++ },
+                    monotonicNow = { clockReads++; -1L }, fetchStandardPlan = { _, _, _, _ -> fail() })
+                usage = host.getSharedPreferences("swiggy_address_intelligence", 0).all
+                field("running").setBoolean(coordinator, true)
+                field("hostResumed").setBoolean(coordinator, true)
+                field("operationGeneration").setLong(coordinator, 1L)
+                field("standardPlanNext").set(coordinator, plan)
+                field("selectedAddressId").set(coordinator, a.id)
+                field("selectedAddressAtElapsedRealtime").setLong(coordinator, 123L)
+                field("selectedAddressNeedsRevalidation").setBoolean(coordinator, true)
+                coordinator.javaClass.getDeclaredMethod("presentAddressChoice", Long::class.javaPrimitiveType,
+                    List::class.java, AddressNext::class.java, Int::class.javaPrimitiveType,
+                    Boolean::class.javaPrimitiveType, Boolean::class.javaPrimitiveType)
+                    .apply { isAccessible = true }.invoke(coordinator, 1L, listOf(a, b), plan, 0, true, false)
+            }
+            try {
+                onView(withId(R.id.swiggyStepTitle)).inRoot(isDialog())
+                    .check(matches(withText("Still delivering to Test A?")))
+                onView(allOf(withId(R.id.swiggyStepSecondary), withText("Change address"))).inRoot(isDialog())
+                    .perform(scrollTo(), click())
+                scenario.onActivity { unchanged(it) }
+                onView(allOf(isAssignableFrom(Button::class.java), withText(startsWith("Test B\n"))))
+                    .inRoot(isDialog()).perform(scrollTo(), click())
+                onView(withId(R.id.swiggyStepRoot)).check(doesNotExist())
+                scenario.onActivity {
+                    unchanged(it)
+                    assertEquals(1, clockReads)
+                    assertEquals(1, terminals)
+                    assertFalse(coordinator.isActive())
+                    assertNull(field("standardPlanNext").get(coordinator))
+                }
+            } finally {
+                scenario.onActivity { if (coordinator.isActive()) coordinator.cancel() }
+            }
+        }
+    }
+
     @Test fun shopperPickShowsActualPacksAndHoldsInOneReadOnlyReview() {
         val session = ShopperPreviewSession()
         val words = "1 kg rice, half a kilo of grapes, green tea"

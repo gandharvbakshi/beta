@@ -1151,6 +1151,11 @@ internal inline fun dispatchSwiggyPreparation(
 
 /** One confirmed address continues into the legacy catalogue or one server receipt. */
 internal sealed class AddressNext {
+    // A preview may read the delivery choice for ranking, never notify, clear or refresh it.
+    inline fun updateDeliveryChoice(effect: () -> Unit) {
+        if (this !is Plan || shopper == null) effect()
+    }
+
     internal class Plan private constructor(val words: String, private val binding: GroceryIntentSelection,
         val shopper: GroceryIntentSelection.Enabled? = null) : AddressNext() {
         fun isCurrent(selection: GroceryIntentSelection): Boolean = binding == selection
@@ -2473,7 +2478,7 @@ class SwiggyVoiceOrderCoordinator internal constructor(
             ))
         ) {
             rememberedSwiggyAddress(usable, selectedAddressId)?.let { remembered ->
-                onAddressChanged(remembered.shortLabel)
+                next.updateDeliveryChoice { onAddressChanged(remembered.shortLabel) }
                 val ageMinutes = ((SystemClock.elapsedRealtime() - selectedAddressAtElapsedRealtime) / 60_000L)
                     .coerceAtLeast(0L)
                 val presentation = swiggyAddressPresentation(remembered)
@@ -2509,7 +2514,9 @@ class SwiggyVoiceOrderCoordinator internal constructor(
             }
         }
         // Internal address selection must not cancel its own still-unsubmitted plan.
-        if (next is AddressNext.Plan) forgetAddressForSelection() else clearRememberedAddress()
+        next.updateDeliveryChoice {
+            if (next is AddressNext.Plan) forgetAddressForSelection() else clearRememberedAddress()
+        }
 
         // Make the safe default a single, readable recommendation.  Elderly
         // users should be able to accept the address we ranked from current
@@ -3238,10 +3245,9 @@ class SwiggyVoiceOrderCoordinator internal constructor(
                 val now = monotonicNow()
                 if (!standardPlanCurrent(id, next)) return@onUi
                 val current = readIntentSelection() as? GroceryIntentSelection.Enabled
-                if (current?.shopperPreview != true || !shopperSession.take(request, next.words, selectedAddressId.orEmpty(),
+                if (current?.shopperPreview != true || !shopperSession.take(request, next.words, standardPlanAddress.orEmpty(),
                         current.provider.requestValue, current.shopperConsentVersion, current.revision, now) ||
-                    selectedAddressNeedsRevalidation || !isRememberedSwiggyAddressFresh(
-                        selectedAddressAtElapsedRealtime, now, ADDRESS_CONFIRMATION_TTL_MS)) {
+                    !isRememberedSwiggyAddressFresh(request.sentMs, now, ADDRESS_CONFIRMATION_TTL_MS)) {
                     cancel()
                     return@onUi
                 }
@@ -3509,7 +3515,7 @@ class SwiggyVoiceOrderCoordinator internal constructor(
         if (!isCurrent(operationId)) return
         if (next is AddressNext.Plan) {
             if (standardPlanAddress != null || !standardPlanCurrent(operationId,next)) return
-            rememberAddress(address)
+            next.updateDeliveryChoice { rememberAddress(address) }
             if (next.shopper == null) fetchStandardCartPlan(operationId,address,next)
             else if (BuildConfig.DEBUG) fetchShopperPreview(operationId,address,next,next.shopper)
             return
