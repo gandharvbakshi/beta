@@ -16,6 +16,14 @@ import java.math.BigDecimal
 import java.io.IOException
 import java.util.concurrent.TimeUnit
 
+// Only the consented preview goes to the no-write revision. OAuth, Standard, and
+// cart requests keep their normal host; never fall back or retry a preview.
+internal fun shopperReviewBaseUrl(defaultUrl: String, path: String, openTesting: Boolean): String =
+    if (openTesting && path == ShopperPreviewSession.PATH &&
+        defaultUrl == "https://beta-backend-staging-kvuem5t7mq-el.a.run.app")
+        "https://basket-review-qa---beta-backend-staging-kvuem5t7mq-el.a.run.app"
+    else defaultUrl
+
 internal sealed class JsonValue {
     data object Null : JsonValue()
     data class Bool(val value: Boolean) : JsonValue()
@@ -1659,8 +1667,9 @@ object SwiggyMcpClient {
             )
             return
         }
+        val requestHost = shopperReviewBaseUrl(backendBaseUrl, path, BuildConfig.BETA_OPEN_TEST_SHOPPER)
         val requestBuilder = Request.Builder()
-            .url("$backendBaseUrl$path")
+            .url("$requestHost$path")
             .header(HEADER_BACKEND_KEY, AppConfig.backendApiKey)
             .header(HEADER_INSTALLATION_TOKEN, installationToken)
         if (method == "POST" && path in setOf(StandardCartReceipt.PATH,STANDARD_REVISE,"/swiggy/cart/plan")) {
@@ -1836,6 +1845,8 @@ object SwiggyMcpClient {
 
     internal fun swiggyUserMessageForHttpCode(path: String, code: Int, body: String): String {
         val reason = swiggyHttpErrorReason(body)
+        if (path == ShopperPreviewSession.PATH && code == 404)
+            return "AI preview is not active on this phone. Find your tester code in Help finding items or switch to Standard matching. Nothing was added."
         if (path == ShopperPreviewSession.PATH && code == 503 && reason == "intent_provider_unavailable")
             return "Matching is temporarily unavailable. Your list is saved. Nothing was added."
         if (path.startsWith("/swiggy/checkout/")) {

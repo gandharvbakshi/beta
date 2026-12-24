@@ -1,0 +1,1 @@
+Standard shopping remains the default. Enrolled testers can try an optional AI shopping preview under Settings → Help finding items. Review your suggested products without changing your cart. Improved diagnostics and error references help us investigate issues you report.

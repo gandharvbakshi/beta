@@ -22,6 +22,20 @@ object SwiggyInstallationIdentity {
     private val random = SecureRandom()
     private val lock = Any()
 
+    /** Non-bearer enrollment code, domain-separated from the installation identity. */
+    internal fun testerCode(context: Context): String {
+        val bytes = Base64.decode(installationToken(context), Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
+        return enrollmentCode(bytes)
+    }
+
+    internal fun enrollmentCode(bytes: ByteArray): String {
+        require(bytes.size >= TOKEN_SIZE_BYTES)
+        fun digest(raw: ByteArray) = java.security.MessageDigest.getInstance("SHA-256")
+            .digest(raw).joinToString("") { "%02x".format(it) }
+        val installation = digest("beta-installation-v1\u0000".toByteArray() + bytes)
+        return digest("shopper-enroll-v1:$installation".toByteArray()).take(24)
+    }
+
     fun installationToken(context: Context): String {
         val prefs = preferences(context)
         readStoredToken(prefs)?.let { return it }

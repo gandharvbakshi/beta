@@ -1522,7 +1522,7 @@ class SwiggyVoiceOrderCoordinator internal constructor(
     }
 
     private fun prepareOptionalMatching(instruction: String, selection: GroceryIntentSelection, allowQuickRepair: Boolean) {
-        if (selection == GroceryIntentSelection.Unavailable && standardCartPlanEnabled &&
+        if (selection == GroceryIntentSelection.Unavailable && (standardCartPlanEnabled || BuildConfig.BETA_OPEN_TEST_SHOPPER) &&
             onMatchingChoiceRequired != null && hostResumed && !mutationInFlight &&
             !activity.isFinishing && !activity.isDestroyed) {
             return requireMatchingChoice()
@@ -1549,7 +1549,8 @@ class SwiggyVoiceOrderCoordinator internal constructor(
         }
         if (selection.shopperPreview || BuildConfig.BETA_SHOPPER_PREVIEW_ENABLED) {
             val next = AddressNext.Plan.preview(instruction, selection)
-            if (BuildConfig.BETA_SHOPPER_PREVIEW_ENABLED && standardCartPlanEnabled && next != null)
+            if (BuildConfig.BETA_SHOPPER_PREVIEW_ENABLED &&
+                (standardCartPlanEnabled || BuildConfig.BETA_OPEN_TEST_SHOPPER) && next != null)
                 beginStandardCartPlan(operationId, next)
             else cancelAndDismiss(operationId, "Matching settings changed. Please review your list again.")
             return
@@ -3234,12 +3235,16 @@ class SwiggyVoiceOrderCoordinator internal constructor(
 
     private fun fetchShopperPreview(id: Long, address: SwiggyAddress, next: AddressNext.Plan, grant: GroceryIntentSelection.Enabled) {
         if (!standardPlanCurrent(id, next) || !grant.shopperPreview) return
-        val cancel = { cancelAndDismiss(id, "Your list is saved. Nothing was added.") }
+        val cancel = {
+            BetaTelemetry.instance?.logEvent("shopper_preview_cancelled")
+            cancelAndDismiss(id, "Your list is saved. Nothing was added.")
+        }
         val consentVersion = grant.shopperConsentVersion ?: return cancel()
         val request = shopperSession.begin(next.words, address.id, grant.provider.requestValue,
             consentVersion, grant.revision, monotonicNow()) ?: return cancel()
         standardPlanAddress = address.id
         stepDialog.show(SwiggyStepScreen("Your list", "Finding your items", "Nothing will be added.", "", cancel = cancel))
+        BetaTelemetry.instance?.logEvent("shopper_preview_started")
         SwiggyMcpClient.shopperPreview(activity, request) { result ->
             onUi(id) {
                 val now = monotonicNow()
@@ -3248,10 +3253,17 @@ class SwiggyVoiceOrderCoordinator internal constructor(
                 if (current?.shopperPreview != true || !shopperSession.take(request, next.words, standardPlanAddress.orEmpty(),
                         current.provider.requestValue, current.shopperConsentVersion, current.revision, now) ||
                     !isRememberedSwiggyAddressFresh(request.sentMs, now, ADDRESS_CONFIRMATION_TTL_MS)) {
-                    cancel()
+                    BetaTelemetry.instance?.logEvent("shopper_preview_expired")
+                    cancelAndDismiss(id, "Your list is saved. Nothing was added.")
                     return@onUi
                 }
-                if (result is SwiggyMcpResult.Failure) fail(id, result)
+                if (result is SwiggyMcpResult.Failure) {
+                    BetaTelemetry.instance?.logEvent("shopper_preview_failed", mapOf("reason" to
+                        if (result.reconnectRequired) "reconnect_required" else "backend_failure"))
+                    val ref = java.security.MessageDigest.getInstance("SHA-256").digest(request.requestId.toByteArray())
+                        .take(6).joinToString("") { "%02x".format(it) }
+                    fail(id, result.copy(userMessage = "${result.userMessage} Reference: $ref"))
+                }
                 else presentShopperPreview(id, address, next, (result as SwiggyMcpResult.Success).value)
             }
         }
@@ -3260,9 +3272,13 @@ class SwiggyVoiceOrderCoordinator internal constructor(
     private fun presentShopperPreview(id: Long, address: SwiggyAddress, next: AddressNext.Plan,
                                       receipt: ShopperPreviewReceipt) {
         if (!standardPlanCurrent(id, next) || next.shopper == null) return
-        val close = { completeAndDismiss(id, "Preview closed. Your Swiggy cart was not changed.") }
+        val close = {
+            BetaTelemetry.instance?.logEvent("shopper_preview_closed")
+            completeAndDismiss(id, "Preview closed. Your Swiggy cart was not changed.")
+        }
         val screen = shopperPreviewScreen(receipt, swiggySpokenAddressConfirmation(address), close)
         stepDialog.show(screen)
+        BetaTelemetry.instance?.logEvent("shopper_preview_shown", mapOf("item_count" to receipt.rows.size))
         announce(screen.standardReviewAnnouncement())
     }
 
@@ -3517,7 +3533,8 @@ class SwiggyVoiceOrderCoordinator internal constructor(
             if (standardPlanAddress != null || !standardPlanCurrent(operationId,next)) return
             next.updateDeliveryChoice { rememberAddress(address) }
             if (next.shopper == null) fetchStandardCartPlan(operationId,address,next)
-            else if (BuildConfig.DEBUG) fetchShopperPreview(operationId,address,next,next.shopper)
+            else if (BuildConfig.DEBUG || BuildConfig.BETA_OPEN_TEST_SHOPPER)
+                fetchShopperPreview(operationId,address,next,next.shopper)
             return
         }
         if (!BuildConfig.DEBUG && BuildConfig.BETA_STANDARD_CART_PLAN_ENABLED) {

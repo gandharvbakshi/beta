@@ -144,11 +144,22 @@ object GroceryIntentPreferences {
         shopperPreview: Boolean = false,
         serverOnly: Boolean = false,
         shopperPick: Boolean = false,
+        openTesting: Boolean = false,
     ): GroceryIntentSelection {
         // Keep the build-level exclusivity invariant even when a saved choice is invalid.
         selectContract(v2Enabled, contextEnabled, interpretedEnabled)
         if (storedValue == null || storedValue == Mode.OFF.storedValue) return GroceryIntentSelection.Disabled
         if (serverOnly || shopperPick && !shopperPreview) return GroceryIntentSelection.Unavailable
+
+        if (openTesting) {
+            if (debug || !shopperPreview || !shopperPick || !interpretedEnabled || publicOpenAiEnabled)
+                return GroceryIntentSelection.Unavailable
+            val mode = Mode.entries.firstOrNull {
+                it != Mode.OFF && it != Mode.AUTO && encodeOpenTestingChoice(it) == storedValue
+            } ?: return GroceryIntentSelection.Unavailable
+            return GroceryIntentSelection.Enabled(mode, GroceryIntentContract.INTERPRETED,
+                shopperPreview = true, shopperPick = true)
+        }
 
         if (shopperPreview) {
             if (!isInterpretedTestAudience(debug, interpretedEnabled, publicOpenAiEnabled)) return GroceryIntentSelection.Unavailable
@@ -209,6 +220,15 @@ object GroceryIntentPreferences {
     internal fun encodeShopperChoice(mode: Mode, shopperPick: Boolean = false): String =
         "private|${shopperConsentForBuild(shopperPick)}|${mode.storedValue}"
 
+    internal fun encodeOpenTestingChoice(mode: Mode): String =
+        "open-test|${ShopperPreviewSession.PICK_CONSENT}|${mode.storedValue}"
+
+    internal fun savePreviewChoice(context: Context, mode: Mode): Boolean {
+        if (mode == Mode.OFF || mode == Mode.AUTO) return false
+        return if (BuildConfig.BETA_OPEN_TEST_SHOPPER) write(context, encodeOpenTestingChoice(mode))
+        else setInterpretedDevelopmentMode(context, mode)
+    }
+
     internal fun setInterpretedDevelopmentMode(context: Context, mode: Mode): Boolean {
         if (!isInterpretedTestAudience()) return false
         if (mode == Mode.OFF || mode == Mode.AUTO) return false
@@ -236,6 +256,7 @@ object GroceryIntentPreferences {
                 BuildConfig.BETA_INTENT_PUBLIC_OPENAI_ENABLED, BuildConfig.BETA_SHOPPER_PREVIEW_ENABLED,
                 serverOnly = serverOnly(),
                 shopperPick = BuildConfig.BETA_SHOPPER_PICK_V3_ENABLED,
+                openTesting = BuildConfig.BETA_OPEN_TEST_SHOPPER,
             )
         }
 

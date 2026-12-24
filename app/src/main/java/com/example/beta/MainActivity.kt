@@ -1183,7 +1183,8 @@ class MainActivity : ComponentActivity() {
         if (swiggyOrderCoordinator.isActive() || swiggyCheckoutCoordinator.isActive()) return
         val allowTestExample = BuildConfig.DEBUG && BuildConfig.BETA_SERVER_BASKET_REVIEW && !BuildConfig.BETA_SWIGGY_CHECKOUT_ENABLED
         val options = mutableListOf("Usage analytics", if (GroceryIntentPreferences.eligiblePublicOptionAudience() != null ||
-            GroceryIntentPreferences.isInterpretedTestAudience() || GroceryIntentPreferences.serverOnly()) getString(R.string.matching_settings_title)
+            GroceryIntentPreferences.isInterpretedTestAudience() || BuildConfig.BETA_OPEN_TEST_SHOPPER ||
+            GroceryIntentPreferences.serverOnly()) getString(R.string.matching_settings_title)
             else "Enhanced list understanding", getString(R.string.give_feedback))
         if (allowTestExample) options += getString(R.string.feedback_share_test_list)
         val testerLabel=getString(R.string.basket_tester_setting)
@@ -1289,7 +1290,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun showIntentSettings() {
-        val internalTest = GroceryIntentPreferences.isInterpretedTestAudience()
+        val internalTest = GroceryIntentPreferences.isInterpretedTestAudience() || BuildConfig.BETA_OPEN_TEST_SHOPPER
         if (internalTest || GroceryIntentPreferences.eligiblePublicOptionAudience() != null || GroceryIntentPreferences.serverOnly()) {
             PublicMatchingSettingsDialog(
                 this,
@@ -1297,7 +1298,7 @@ class MainActivity : ComponentActivity() {
                 standardOnly = GroceryIntentPreferences.serverOnly(),
                 allow = { GroceryIntentPreferences.savePublicOpenAiConsent(this) },
                 useStandard = { GroceryIntentPreferences.setMode(this, GroceryIntentPreferences.Mode.OFF) },
-                internalAllow = if (internalTest) { mode -> GroceryIntentPreferences.setInterpretedDevelopmentMode(this, mode) } else null,
+                internalAllow = if (internalTest) { mode -> GroceryIntentPreferences.savePreviewChoice(this, mode) } else null,
             ).show()
             return
         }

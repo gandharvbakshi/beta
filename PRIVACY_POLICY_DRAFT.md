@@ -1,11 +1,11 @@
 # Beta Privacy Policy
 
-**Last updated: October 4, 2026**
+**Last updated: November 3, 2026**
 
-Beta helps you build and review Swiggy Instamart carts by voice or text. It
-helps you find products, review proposed cart changes and add only the items
-you confirm. In the enabled checkout build, Beta also shows the full cart,
-delivery address, fees, total and payment method before you hand off to
+Beta helps you build and review Swiggy Instamart carts by voice or text.
+It helps you find products, review proposed cart changes and add only the
+items you confirm. In the enabled checkout build, Beta also shows the full
+cart, delivery address, fees, total and payment method before you hand off to
 payment.
 
 ## Information Beta processes
@@ -18,6 +18,13 @@ payment.
   selections, current cart contents and the saved address you confirm.
 - Basic app and device information needed for security, reliability and support.
 - Feedback text and diagnostic logs only when you choose to submit them.
+
+Beta saves the shopping list you type or dictate as an encrypted draft on your
+device, excluded from Android backup, including when Enhanced list understanding
+is off. During list correction, the draft can also retain your original wording, the current wording and an unfinished edit so you can resume it. Beta will not restore a draft more than 24 hours after its last save.
+Expiry is checked when the draft is loaded; the encrypted record may remain
+until overwritten or Beta app data is removed. Fulfillment-request quotes have
+separate retention rules described in the checkout section below.
 
 Beta does not receive your Swiggy OTP, PIN, card number or VPA. It does not
 store raw voice audio. The enabled checkout build requires separate
@@ -36,9 +43,28 @@ and transaction identifiers while an order attempt is unresolved. Resolved
 records are reduced to the attempt ID, order IDs, status and recovery
 timestamps; the basket, address and payment link are removed. Unresolved
 records do not expire automatically, because forgetting them could allow a
-duplicate order. The app stores only an opaque attempt ID and payment-handoff
-marker in no-backup storage. Grocery, order and payment IDs are not used for
-analytics. No new Android permissions are required for this flow.
+duplicate order. In encrypted no-backup storage, the app also saves
+fulfillment-request quotes locally before cart changes are applied. They are
+shown and read aloud at cart review and final checkout. At both confirmations,
+you must acknowledge that Beta does not schedule delivery, choose another
+store, or guarantee those fulfillment details. Quotes append and are
+deduplicated, do not expire automatically, survive process death, and remain
+after failed, cancelled or partial attempts. The exact note snapshot reviewed
+and submitted by this device is cleared only after its matching attempt is
+confirmed placed and you tap Done. If recovery follows a restart or an attempt
+from another device, or notes have changed or become unreadable, notes may be
+retained for later review rather than automatically cleared. You can also
+clear Beta's app data or uninstall. If a saved request becomes unreadable, Beta warns that it
+cannot read the old request, which may concern timing or the shop, and cannot
+arrange those details. After a separate acknowledgment and explicit choice to
+forget it, Beta discards it only if it is still unreadable, verifies an
+encrypted empty-state marker, and returns to the list/cart for fresh review;
+this does not mutate the cart, place an order or retry automatically. Readable
+quotes do not have a general discard action. They are not backed up to Beta's
+backend. Quote text is not included in analytics or diagnostic logs; optional
+AI handling of your typed or transcribed instruction is described below.
+Grocery, order and payment IDs are not used for analytics. No new Android
+permissions are required for this flow.
 
 ## Voice and location
 
@@ -54,20 +80,16 @@ the nearby area. You always choose and confirm the delivery address.
 
 ## Optional Enhanced list understanding
 
-Enhanced list understanding is off by default. It can be enabled only after
-you affirmatively consent in Beta. In the public release, Gemini is the only
-provider choice. Development and test builds may offer automatic routing,
-DeepSeek or OpenAI under the same explicit consent. When enabled and used,
-the AI prompt contains the shopping instruction you typed or had speech
-recognition transcribe; Beta's backend forwards that instruction to Gemini in
-the public release. The app's request to Beta also uses technical service
-authentication and an installation identifier, which are not forwarded to
-Gemini. Saved addresses, GPS/location, recent-order history, Swiggy
-OAuth/connection tokens and other account data are not automatically included
-in the AI prompt. Gemini returns a structured draft for you to review; it does
-not directly update your Swiggy cart. Do not include information you do not
-want processed. If you put personal or sensitive information in the
-instruction, that text may be sent too.
+Optional AI matching is off by default. Earlier releases may offer Gemini.
+Enrolled Open Testing users can choose Gemini, DeepSeek or OpenAI under
+Settings → Help finding items. With permission, the selected provider receives
+the typed or transcribed shopping list and, for the new preview, relevant
+Swiggy listing titles, brands, pack sizes and temporary option numbers.
+Leave personal details out of the list. The preview cannot change the cart or
+order. Standard matching is available without sharing the list with those providers.
+Beta records a random attempt reference, timings, stages, response status and
+aggregate outcome counts. A separate tester code derived from the installation
+can be shared with the developer for enrollment; it is not sent to the provider.
 
 Saved addresses, GPS/location, recent-order history, Swiggy OAuth/connection
 tokens and other account data are not automatically included in this AI
@@ -100,6 +122,31 @@ text, raw GPS and other shopping payloads are never sent to Firebase Analytics
 or Google Ads. Android Advertising ID collection and personalised ads are
 disabled. You can change analytics consent at any time in Beta Settings.
 
+Consented correction counts distinguish a saved list or phrase edit, a changed
+product selection, and a removed preview row. They do not contain either version
+of the list or identify the products. Giving feedback is optional and separate
+from analytics. In an explicitly enabled private tester preview, you can review,
+edit and send a specific example directly to Beta support. It is never included
+in Firebase Analytics or Google Ads, and no example is sent by opening the form.
+
+In builds offering basket changes, typing or dictating a change does not
+update your Swiggy cart. Showing a proposed change sends the instruction to
+Beta to prepare another review. Optional wrong-item reports and ratings go
+to Beta, not the shop. A cart is not counted as a completed order. If you do
+not report or rate, you can still shop.
+
+An enrolled tester can separately turn on **Share my grocery corrections
+(7 days)**. While enabled, Beta can link the first suggested basket, the
+proposed and accepted changes, the selected products and quantities, and any
+wrong-item reports or ratings to the same test basket. Supported shopping
+wording may be retained; other wording may be omitted. Use shopping words
+only. Do not enter contact details, addresses, authentication codes or payment
+information. This optional journal does not include audio, raw location,
+payment credentials or your past orders. Private details are encrypted and
+access is restricted. Sharing is off by default; turning it off stops new
+private collection. Diagnostic records have a seven-day expiry. These
+shopping details are not sent to Firebase Analytics, Crashlytics or Google Ads.
+
 ## Why information is used
 
 - To keep your Swiggy connection working securely.
@@ -112,14 +159,17 @@ disabled. You can change analytics consent at any time in Beta Settings.
 - If you opt in, to understand app reliability and return visits.
 - If you separately enable and use Enhanced list understanding, to create a
   review-only structured draft from your shopping instruction.
+- To retain fulfillment-request quotes locally for review at cart review and
+  final checkout; this does not schedule delivery or select a different store.
 
 ## Sharing and storage
 
 Beta sends the information needed for the cart and checkout flow to its backend
 on Google Cloud and to Swiggy's authorised MCP service. Swiggy connection
-tokens are encrypted at rest. Beta also keeps a small no-backup attempt marker
-locally when checkout is waiting for external completion; it contains no cart
-contents, credentials or other shopping data. Google processes opted-in
+tokens are encrypted at rest. In no-backup storage, Beta keeps an opaque
+attempt marker when checkout is waiting for external completion and encrypted
+local copies of fulfillment-request quotes. These quote copies are retained
+and cleared as described above; they are not backend backups. Google processes opted-in
 analytics and crash data as a service provider, and the data is limited to
 coarse timing, counts, reliability states and, when enabled, coarse Google Ads
 conversion measurement. Beta does not sell personal data.
@@ -140,6 +190,16 @@ bundle is still distributed through any Google Play track.
 - You choose and confirm the address and the proposed cart changes.
 - Voice, location, analytics, feedback and diagnostic-log sharing are optional.
 - You can disconnect Swiggy or turn analytics off in Settings.
+- You can turn Enhanced list understanding off in Settings by selecting
+  **Off — standard matching** and tapping **Continue**. Turning it off does not
+  delete your saved draft or recall instructions already sent to a provider.
+- Readable local fulfillment-request quotes remain through failed, cancelled
+  and partial attempts. Only the exact note snapshot reviewed and submitted by
+  this device clears after its matching attempt is confirmed placed and Done;
+  restart/cross-device recovery or changed notes may retain them. App-data
+  removal/uninstall also clears them. An unreadable quote can be
+  discarded only through the explicit acknowledged recovery action described
+  above; there is no general discard action for readable quotes.
 - To request deletion, email `gandharv@musicaigeneration.com` with the subject
   `Delete my Beta data`. Include any tester email address you used and say the
   request is for Beta. We review and action deletion requests within 14 days.
@@ -148,7 +208,8 @@ Deletion covers Beta connection tokens, saved shopping/recovery data and
 support records that can be associated with your request. Disconnecting Beta
 does not delete your Swiggy account or Swiggy orders. If an order or payment is
 unresolved, its recovery record must first be reconciled to avoid a duplicate
-purchase. Minimal hashed attempt fences are retained for duplicate-order
+purchase. Disconnecting Swiggy does not delete locally retained quotes; clear
+app data or uninstall Beta to remove them. Minimal hashed attempt fences are retained for duplicate-order
 prevention; they contain no basket, address or payment credentials. We explain
 any necessary retention when responding to a deletion request.
 

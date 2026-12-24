@@ -92,6 +92,11 @@ android {
     }
     val debugBackendUrl = configValue("BETA_BACKEND_DEBUG_URL", configValue("BETA_BACKEND_RELEASE_URL", hostedBackendDefault))
     val releaseBackendUrl = configValue("BETA_BACKEND_RELEASE_URL", hostedBackendDefault)
+    val openShopper = configValue("BETA_OPEN_TEST_SHOPPER", "false").equals("true", true)
+    if (openShopper) require(releaseBackendUrl == hostedBackendDefault && intentInterpretedEnabled &&
+        !publicOpenAiEnabled && configValue("BETA_STANDARD_CART_PLAN_ENABLED", "false").equals("false", true)) {
+        "Open Testing requires standard shopping plus the independent review-only contract."
+    }
 
     androidComponents.onVariants { variant ->
         val generateEndpoint = tasks.register<GenerateBackendEndpointAsset>(
@@ -159,6 +164,7 @@ android {
 
     buildTypes {
         debug {
+            buildConfigField("boolean", "BETA_OPEN_TEST_SHOPPER", "false")
             val shopperPreview = configValue("BETA_SHOPPER_PREVIEW_ENABLED", "false").equals("true", true)
             val shopperPickV3 = configValue("BETA_SHOPPER_PICK_V3_ENABLED", "false").equals("true", true)
             require(!shopperPickV3 || shopperPreview) { "Shopper Pick v3 requires the private shopper preview build." }
@@ -188,8 +194,9 @@ android {
             buildConfigField("String", "BETA_BACKEND_API_KEY", buildConfigString(backendApiKey))
         }
         release {
-            buildConfigField("boolean", "BETA_SHOPPER_PREVIEW_ENABLED", "false")
-            buildConfigField("boolean", "BETA_SHOPPER_PICK_V3_ENABLED", "false")
+            buildConfigField("boolean", "BETA_OPEN_TEST_SHOPPER", openShopper.toString())
+            buildConfigField("boolean", "BETA_SHOPPER_PREVIEW_ENABLED", openShopper.toString())
+            buildConfigField("boolean", "BETA_SHOPPER_PICK_V3_ENABLED", openShopper.toString())
             buildConfigField("boolean", "BETA_STANDARD_SERVER_REVIEW", "false")
             buildConfigField("boolean", "BETA_QUANTITY_ROLE_ENABLED", "false")
             isMinifyEnabled = false

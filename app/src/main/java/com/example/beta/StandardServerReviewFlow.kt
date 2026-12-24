@@ -56,9 +56,13 @@ internal class StandardServerReviewFlow(
     }
 }
 
-internal fun preserveStandardComposerWords(context: android.content.Context): Boolean =
-    BuildConfig.BETA_SHOPPER_PREVIEW_ENABLED || BuildConfig.BETA_STANDARD_SERVER_REVIEW || BuildConfig.BETA_STANDARD_CART_PLAN_ENABLED &&
+internal fun preserveStandardComposerWords(context: android.content.Context): Boolean {
+    if (BuildConfig.BETA_OPEN_TEST_SHOPPER)
+        return (GroceryIntentPreferences.getSelection(context) as? GroceryIntentSelection.Enabled)?.shopperPick == true
+    return BuildConfig.BETA_SHOPPER_PREVIEW_ENABLED || BuildConfig.BETA_STANDARD_SERVER_REVIEW ||
+        BuildConfig.BETA_STANDARD_CART_PLAN_ENABLED &&
         StandardCartReceipt.enabledFor(BuildConfig.BETA_STANDARD_CART_PLAN_ENABLED, GroceryIntentPreferences.getSelection(context))
+}
 
 internal fun submittedSwiggyWords(raw: String, preserve: Boolean): String = if (preserve) raw else raw.trim()
 

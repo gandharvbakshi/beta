@@ -190,6 +190,72 @@ class ShopperPreviewSessionTest {
         assertEquals(GroceryIntentSelection.Unavailable, read("private|shopper-pick-v3|auto", true))
     }
 
+    @Test fun open_testing_requires_a_fresh_provider_specific_pick_grant() {
+        fun read(raw: String?) = GroceryIntentPreferences.resolveSelection(
+            raw, debug = false, v2Enabled = false, contextEnabled = false, interpretedEnabled = true,
+            shopperPreview = true, shopperPick = true, openTesting = true,
+        )
+        assertEquals(GroceryIntentSelection.Disabled, read(null))
+        assertEquals(GroceryIntentSelection.Disabled, read(GroceryIntentPreferences.Mode.OFF.storedValue))
+        assertFalse(read("auto") is GroceryIntentSelection.Enabled)
+        assertFalse(read(GroceryIntentPreferences.encodePublicOpenAiReceipt()) is GroceryIntentSelection.Enabled)
+        for (mode in listOf(GroceryIntentPreferences.Mode.GEMINI, GroceryIntentPreferences.Mode.OPENAI,
+                GroceryIntentPreferences.Mode.DEEPSEEK)) {
+            for (old in listOf(
+                mode.storedValue,
+                GroceryIntentPreferences.encodeInterpretedDevelopmentChoice(mode),
+                GroceryIntentPreferences.encodeShopperChoice(mode),
+                GroceryIntentPreferences.encodeShopperChoice(mode, shopperPick = true),
+            )) assertFalse(old, read(old) is GroceryIntentSelection.Enabled)
+            val grant = read(GroceryIntentPreferences.encodeOpenTestingChoice(mode)) as GroceryIntentSelection.Enabled
+            assertEquals(mode, grant.mode)
+            assertEquals(mode.storedValue, grant.provider.requestValue)
+            assertEquals(GroceryIntentContract.INTERPRETED, grant.contract)
+            assertTrue(grant.shopperPreview && grant.shopperPick)
+            assertEquals(ShopperPreviewSession.PICK_CONSENT, grant.shopperConsentVersion)
+        }
+    }
+
+    @Test fun open_testing_grant_cannot_enable_review_in_another_build_or_contract() {
+        val receipt = GroceryIntentPreferences.encodeOpenTestingChoice(GroceryIntentPreferences.Mode.OPENAI)
+        fun read(debug: Boolean = false, interpreted: Boolean = true, public: Boolean = false,
+                 preview: Boolean = true, pick: Boolean = true, serverOnly: Boolean = false,
+                 openTesting: Boolean = true) = GroceryIntentPreferences.resolveSelection(
+            receipt, debug, v2Enabled = false, contextEnabled = false, interpretedEnabled = interpreted,
+            publicOpenAiEnabled = public, shopperPreview = preview, serverOnly = serverOnly,
+            shopperPick = pick, openTesting = openTesting,
+        )
+        assertFalse(read(debug = true) is GroceryIntentSelection.Enabled)
+        assertFalse(read(interpreted = false) is GroceryIntentSelection.Enabled)
+        assertFalse(read(public = true) is GroceryIntentSelection.Enabled)
+        assertFalse(read(preview = false) is GroceryIntentSelection.Enabled)
+        assertFalse(read(pick = false) is GroceryIntentSelection.Enabled)
+        assertFalse(read(serverOnly = true) is GroceryIntentSelection.Enabled)
+        assertFalse(read(openTesting = false) is GroceryIntentSelection.Enabled)
+    }
+
+    @Test fun enrollment_code_matches_backend_fixture_and_rejects_short_identities() {
+        val identity = ByteArray(32) { it.toByte() }
+        assertEquals("a265e71ef5aa165961daf18f", SwiggyInstallationIdentity.enrollmentCode(identity))
+        assertThrows(IllegalArgumentException::class.java) {
+            SwiggyInstallationIdentity.enrollmentCode(identity.copyOf(31))
+        }
+    }
+
+    @Test fun open_testing_routes_only_the_exact_hosted_shopper_preview_to_review_qa() {
+        val hosted = "https://beta-backend-staging-kvuem5t7mq-el.a.run.app"
+        val review = "https://basket-review-qa---beta-backend-staging-kvuem5t7mq-el.a.run.app"
+        val path = ShopperPreviewSession.PATH
+        assertEquals(review, shopperReviewBaseUrl(hosted, path, openTesting = true))
+        assertEquals(hosted, shopperReviewBaseUrl(hosted, path, openTesting = false))
+        for (other in listOf(StandardServerReview.PATH, "/swiggy/cart", "$path/", "$path?retry=true")) {
+            assertEquals(hosted, shopperReviewBaseUrl(hosted, other, openTesting = true))
+        }
+        for (other in listOf("https://backend.example.invalid", "$hosted.example.invalid", "http://127.0.0.1:8080")) {
+            assertEquals(other, shopperReviewBaseUrl(other, path, openTesting = true))
+        }
+    }
+
     @Test fun listing_sharing_response_cannot_be_rebound_to_text_only_or_another_provider() {
         val session = ShopperPreviewSession()
         fun begin(consent: String) = session.begin("rice", "home", "openai", consent, 3, 1)!!

@@ -7,8 +7,8 @@ service-account JSON supplied on the command line or through the
 * ``inspect``: create an ephemeral edit and print the current tracks, bundles,
   localized listings, app details, and screenshot URLs.
 * ``publish``: verify the AAB version code is unused, upload the bundle,
-  update the en-US/en-GB listings, replace screenshot sets inside the same
-  edit, validate the edit, and commit once.
+  update the en-US/en-GB listings and screenshots unless --bundle-only
+  is specified, validate the edit, and commit once.
 
 No credentials are printed. If a commit fails after the request may already
 have reached Play, the edit is preserved for manual inspection.
@@ -21,9 +21,13 @@ import hashlib
 import json
 import mimetypes
 import os
+import re
 import shutil
 import subprocess
+import tempfile
+import unicodedata
 import zipfile
+from io import BytesIO
 from pathlib import Path
 from typing import Iterator
 
@@ -35,11 +39,14 @@ except Exception:  # pragma: no cover - Pillow is expected but not required.
 from google.oauth2 import service_account
 from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
-from googleapiclient.http import MediaFileUpload
+from googleapiclient.http import MediaFileUpload, MediaIoBaseUpload
 
 
 SCOPE = "https://www.googleapis.com/auth/androidpublisher"
 PACKAGE_NAME = "live.betaapp.android"
+BACKEND_CONFIG_ASSET = "base/assets/beta_backend_config.json"
+BACKEND_CONFIG_MAX_BYTES = 4096
+ALLOWED_BACKEND_BASE_URL = "https://beta-backend-staging-kvuem5t7mq-el.a.run.app"
 TRACK_NAME = "beta"
 LISTING_LOCALES = ("en-US", "en-GB")
 ALLOWED_IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg"}
@@ -53,27 +60,29 @@ SCREENSHOT_DIR_TO_IMAGE_TYPE = {
     "ten_inch": "tenInchScreenshots",
 }
 IMAGE_TYPES = tuple(dict.fromkeys(SCREENSHOT_DIR_TO_IMAGE_TYPE.values())) + ("featureGraphic",)
-RELEASE_NAME = "0.3.4"
-RELEASE_NOTES_BY_LOCALE = {
-    "en-US": (
-        "Limited-preview Enhanced list understanding uses Gemini to turn a typed or "
-        "transcribed shopping request into a structured draft. It is off by "
-        "default and requires your consent before the request is sent through "
-        "Beta's backend to Gemini. Beta runs deterministic structural checks "
-        "and asks you to review "
-        "the draft before any "
-        "items are added. You can turn the feature off in Settings."
-    ),
-    "en-GB": (
-        "Limited-preview Enhanced list understanding uses Gemini to turn a typed or "
-        "transcribed shopping request into a structured draft. It is off by "
-        "default and requires your consent before the request is sent through "
-        "Beta's backend to Gemini. Beta runs deterministic structural checks "
-        "and asks you to review "
-        "the draft before any "
-        "items are added. You can turn the feature off in Settings."
-    ),
-}
+MAX_RELEASE_NAME_LENGTH = 50
+MAX_RELEASE_NOTES_LENGTH = 500
+
+
+def _verified_digest(value: str) -> str:
+    if type(value) is not str or not re.fullmatch(r"[0-9a-fA-F]{64}", value):
+        raise SystemExit("Verified AAB SHA256 must contain exactly 64 hexadecimal characters.")
+    return value.lower()
+
+
+def validate_store_options(
+    bundle_only: bool,
+    listing_dir: str | Path | None,
+    screenshots_dir: str | Path | None,
+    feature_graphic: str | Path | None,
+) -> None:
+    if bundle_only:
+        if any(value is not None for value in (listing_dir, screenshots_dir, feature_graphic)):
+            raise SystemExit(
+                "--bundle-only cannot be combined with --listing-dir, --screenshots-dir or --feature-graphic."
+            )
+    elif not listing_dir or not screenshots_dir:
+        raise SystemExit("--listing-dir and --screenshots-dir are required unless using --bundle-only.")
 
 
 def parse_args() -> argparse.Namespace:
@@ -92,9 +101,13 @@ def parse_args() -> argparse.Namespace:
     publish = subparsers.add_parser(
         "publish",
         parents=[common],
-        help="Upload a release bundle, listing updates, and screenshots.",
+        help="Upload an Open Testing bundle, optionally preserving existing store assets.",
     )
     publish.add_argument("--aab", required=True, help="Path to the Android App Bundle.")
+    publish.add_argument(
+        "--verified-aab-sha256", required=True, type=_verified_digest,
+        help="SHA256 recorded during independent verification of the signed bundle.",
+    )
     publish.add_argument("--draft", action="store_true", help="Keep the bundle release as a draft; Play may review listing changes automatically.")
     publish.add_argument(
         "--version-code",
@@ -102,9 +115,17 @@ def parse_args() -> argparse.Namespace:
         required=True,
         help="Verified bundle version code to check before upload.",
     )
+    publish.add_argument("--release-name", required=True, help="Explicit Play release name (1..50 characters).")
+    publish.add_argument(
+        "--release-notes-file", required=True,
+        help="Reviewed plain UTF-8 release notes file applied to en-US and en-GB (1..500 characters).",
+    )
+    publish.add_argument(
+        "--bundle-only", action="store_true",
+        help="Update only the Open Testing release; preserve all listings, screenshots and graphics.",
+    )
     publish.add_argument(
         "--listing-dir",
-        required=True,
         help="Directory containing en-US.json and en-GB.json listing drafts.",
     )
     publish.add_argument(
@@ -113,14 +134,16 @@ def parse_args() -> argparse.Namespace:
     )
     publish.add_argument(
         "--screenshots-dir",
-        required=True,
         help=(
             "Directory containing screenshot subdirectories such as phone, "
             "tablet_7in, and tablet_10in."
         ),
     )
 
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.command == "publish":
+        validate_store_options(args.bundle_only, args.listing_dir, args.screenshots_dir, args.feature_graphic)
+    return args
 
 
 def build_publisher(credentials_path: Path):
@@ -135,6 +158,57 @@ def require_file(path: Path, description: str) -> Path:
     if not path.is_file():
         raise SystemExit(f"{description} not found: {path}")
     return path
+
+
+def _unique_json_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate JSON key")
+        result[key] = value
+    return result
+
+
+def validate_aab_backend_endpoint(aab_path: Path | BytesIO) -> None:
+    """Validate the runtime-consumed backend config inside this exact AAB."""
+    if isinstance(aab_path, Path):
+        require_file(aab_path, "AAB")
+    try:
+        with zipfile.ZipFile(aab_path) as archive:
+            entries = [entry for entry in archive.infolist() if entry.filename == BACKEND_CONFIG_ASSET]
+            if len(entries) != 1 or entries[0].is_dir():
+                raise SystemExit("AAB must contain exactly one backend config asset.")
+            entry = entries[0]
+            if entry.file_size > BACKEND_CONFIG_MAX_BYTES:
+                raise SystemExit("AAB backend config asset exceeds the allowed size.")
+            with archive.open(entry) as handle:
+                raw = handle.read(BACKEND_CONFIG_MAX_BYTES + 1)
+    except SystemExit:
+        raise
+    except (OSError, RuntimeError, EOFError, zipfile.BadZipFile, KeyError):
+        raise SystemExit("AAB backend config asset could not be read.") from None
+
+    if len(raw) > BACKEND_CONFIG_MAX_BYTES:
+        raise SystemExit("AAB backend config asset exceeds the allowed size.")
+    try:
+        config = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_json_object)
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+        raise SystemExit("AAB backend config asset is not valid UTF-8 JSON.") from None
+    if not isinstance(config, dict) or set(config) != {"version", "backend_base_url"}:
+        raise SystemExit("AAB backend config asset has an unsupported shape.")
+    if type(config["version"]) is not int or config["version"] != 1:
+        raise SystemExit("AAB backend config asset has an unsupported version.")
+    if config["backend_base_url"] != ALLOWED_BACKEND_BASE_URL:
+        raise SystemExit("AAB backend endpoint is not the approved hosted endpoint.")
+
+
+def _pinned_aab(aab_path: Path, verified_aab_sha256: str) -> tuple[bytes, str]:
+    expected = _verified_digest(verified_aab_sha256)
+    data = require_file(aab_path, "AAB").read_bytes()
+    if hashlib.sha256(data).hexdigest() != expected:
+        raise SystemExit("Local AAB SHA256 does not match the independently verified bundle.")
+    validate_aab_backend_endpoint(BytesIO(data))
+    return data, expected
 
 
 def require_dir(path: Path, description: str) -> Path:
@@ -154,6 +228,30 @@ def delete_edit(publisher, edit_id: str) -> None:
 def load_json(path: Path) -> dict:
     with path.open("r", encoding="utf-8") as handle:
         return json.load(handle)
+
+
+def validate_release_details(release_name: str, release_notes: str) -> tuple[str, str]:
+    name = release_name.strip()
+    if not name or len(name) > MAX_RELEASE_NAME_LENGTH or any(
+        unicodedata.category(char) == "Cc" for char in name
+    ):
+        raise SystemExit("Release name must be 1..50 characters without control characters.")
+    if (not release_notes.strip() or release_notes.startswith("\ufeff") or
+            len(release_notes) > MAX_RELEASE_NOTES_LENGTH or any(
+                unicodedata.category(char) == "Cc" and char not in "\r\n\t"
+                for char in release_notes
+            )):
+        raise SystemExit("Release notes must be valid plain text containing 1..500 characters.")
+    return name, release_notes
+
+
+def load_release_details(release_name: str, notes_path: Path) -> tuple[str, str]:
+    require_file(notes_path, "Release notes file")
+    try:
+        notes = notes_path.read_bytes().decode("utf-8", errors="strict")
+    except (OSError, UnicodeDecodeError):
+        raise SystemExit("Release notes file must be readable plain UTF-8 text.") from None
+    return validate_release_details(release_name, notes)
 
 
 def print_json_summary(prefix: str, payload: object) -> None:
@@ -446,16 +544,19 @@ def update_screenshots(publisher, edit_id: str, screenshots_dir: Path) -> None:
         upload_images_for_locale(publisher, edit_id, locale, screenshots_dir)
 
 
-def track_payload_for_version(version_code: int, *, draft: bool = False) -> dict:
+def track_payload_for_version(
+    version_code: int, release_name: str, release_notes: str, *, draft: bool = False
+) -> dict:
+    release_name, release_notes = validate_release_details(release_name, release_notes)
     return {
         "track": TRACK_NAME,
         "releases": [
             {
-                "name": RELEASE_NAME,
+                "name": release_name,
                 "versionCodes": [str(version_code)],
                 "status": "draft" if draft else "completed",
                 "releaseNotes": [
-                    {"language": locale, "text": RELEASE_NOTES_BY_LOCALE[locale]}
+                    {"language": locale, "text": release_notes}
                     for locale in LISTING_LOCALES
                 ],
             }
@@ -480,29 +581,48 @@ def publish_mode(
     publisher,
     aab_path: Path,
     version_code: int,
-    listing_dir: Path,
+    listing_dir: Path | None,
     feature_graphic: Path | None,
-    screenshots_dir: Path,
+    screenshots_dir: Path | None,
+    release_name: str,
+    release_notes: str,
+    verified_aab_sha256: str,
     draft: bool = False,
+    bundle_only: bool = False,
 ) -> None:
-    require_file(aab_path, "AAB")
+    validate_store_options(bundle_only, listing_dir, screenshots_dir, feature_graphic)
+    release_name, release_notes = validate_release_details(release_name, release_notes)
+    aab_bytes, expected_hash = _pinned_aab(aab_path, verified_aab_sha256)
     # Gradle can produce an unsigned bundle when signing properties are absent.
     # Reject it locally before creating an edit or uploading any artifact.
-    with zipfile.ZipFile(aab_path) as archive:
+    with zipfile.ZipFile(BytesIO(aab_bytes)) as archive:
         entries = [entry.upper() for entry in archive.namelist()]
     if not any(name.startswith("META-INF/") and name.endswith(".SF") for name in entries):
         raise SystemExit("AAB is unsigned. Rebuild with the existing upload signing configuration.")
     verifier = shutil.which("jarsigner")
     if verifier is None:
         raise SystemExit("jarsigner is required to verify the signed AAB before upload.")
-    verified = subprocess.run([verifier, "-verify", str(aab_path)], capture_output=True, text=True, timeout=60)
+    # jarsigner needs a path. Close our copy first on Windows; never reopen the
+    # caller's mutable path for either signature verification or the upload.
+    temporary = tempfile.NamedTemporaryFile(suffix=".aab", delete=False)
+    copy_path = Path(temporary.name)
+    try:
+        with temporary:
+            temporary.write(aab_bytes)
+        verified = subprocess.run([verifier, "-verify", str(copy_path)], capture_output=True, text=True, timeout=60)
+        if hashlib.sha256(copy_path.read_bytes()).hexdigest() != expected_hash:
+            raise SystemExit("AAB SHA256 changed during signature verification.")
+    finally:
+        copy_path.unlink(missing_ok=True)
     if verified.returncode != 0 or "jar verified." not in verified.stdout.lower():
         raise SystemExit("AAB signature verification did not pass; no Play edit was created.")
     print("bundle_signature=verified")
-    require_dir(listing_dir, "Listing directory")
-    listing_payloads = load_listing_payloads(listing_dir)
-    if feature_graphic is not None:
-        validate_feature_graphic(feature_graphic)
+    if not bundle_only:
+        assert listing_dir is not None and screenshots_dir is not None
+        require_dir(listing_dir, "Listing directory")
+        listing_payloads = load_listing_payloads(listing_dir)
+        if feature_graphic is not None:
+            validate_feature_graphic(feature_graphic)
     edit_id = create_edit(publisher)
     commit_succeeded = False
     commit_attempted = False
@@ -512,8 +632,8 @@ def publish_mode(
 
     try:
         ensure_version_is_unused(publisher, edit_id, version_code)
-        bundle_media = MediaFileUpload(
-            str(aab_path),
+        bundle_media = MediaIoBaseUpload(
+            BytesIO(aab_bytes),
             mimetype="application/octet-stream",
             resumable=True,
             chunksize=8 * 1024 * 1024,
@@ -534,21 +654,22 @@ def publish_mode(
             raise SystemExit(
                 f"Uploaded bundle version {uploaded_version} does not match expected version {version_code}."
             )
-        expected_hash = hashlib.sha256(aab_path.read_bytes()).hexdigest()
-        if bundle.get("sha256", "").lower() != expected_hash:
-            raise SystemExit("Play's uploaded bundle SHA256 does not match the local signed AAB.")
+        uploaded_hash = bundle.get("sha256")
+        if not isinstance(uploaded_hash, str) or uploaded_hash.lower() != expected_hash:
+            raise SystemExit("Play's uploaded bundle SHA256 does not match the independently verified AAB.")
 
-        update_listings(publisher, edit_id, listing_payloads)
-        if feature_graphic is not None:
-            for locale in LISTING_LOCALES:
-                upload_feature_graphic(publisher, edit_id, locale, feature_graphic)
-        update_screenshots(publisher, edit_id, screenshots_dir)
+        if not bundle_only:
+            update_listings(publisher, edit_id, listing_payloads)
+            if feature_graphic is not None:
+                for locale in LISTING_LOCALES:
+                    upload_feature_graphic(publisher, edit_id, locale, feature_graphic)
+            update_screenshots(publisher, edit_id, screenshots_dir)
 
         track = publisher.edits().tracks().update(
             packageName=PACKAGE_NAME,
             editId=edit_id,
             track=TRACK_NAME,
-            body=track_payload_for_version(version_code, draft=draft),
+            body=track_payload_for_version(version_code, release_name, release_notes, draft=draft),
         ).execute()
         print_json_summary("track", track)
 
@@ -573,6 +694,14 @@ def main() -> None:
     credentials_path = Path(args.credentials).expanduser()
     require_file(credentials_path, "Credentials file")
 
+    aab_path = None
+    if args.command == "publish":
+        release_name, release_notes = load_release_details(
+            args.release_name, Path(args.release_notes_file).expanduser()
+        )
+        aab_path = Path(args.aab).expanduser()
+        _pinned_aab(aab_path, args.verified_aab_sha256)
+
     publisher = build_publisher(credentials_path)
 
     if args.command == "inspect":
@@ -580,14 +709,19 @@ def main() -> None:
         return
 
     if args.command == "publish":
+        assert aab_path is not None
         publish_mode(
             publisher,
-            aab_path=Path(args.aab).expanduser(),
+            aab_path=aab_path,
             version_code=args.version_code,
-            listing_dir=Path(args.listing_dir).expanduser(),
+            listing_dir=Path(args.listing_dir).expanduser() if args.listing_dir else None,
             feature_graphic=Path(args.feature_graphic).expanduser() if args.feature_graphic else None,
-            screenshots_dir=Path(args.screenshots_dir).expanduser(),
+            screenshots_dir=Path(args.screenshots_dir).expanduser() if args.screenshots_dir else None,
+            release_name=release_name,
+            release_notes=release_notes,
+            verified_aab_sha256=args.verified_aab_sha256,
             draft=args.draft,
+            bundle_only=args.bundle_only,
         )
         return
 

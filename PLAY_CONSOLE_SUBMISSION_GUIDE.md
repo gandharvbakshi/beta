@@ -1,6 +1,69 @@
 # Beta Play Console Submission Guide
 
-## Current release submission status — 4 October 2026
+## December 24, 2026 — 0.3.5 Open Testing only
+
+Use the signed version 22 bundle with BETA_OPEN_TEST_SHOPPER and BETA_INTENT_INTERPRETED_ENABLED on,
+BETA_STANDARD_CART_PLAN_ENABLED off. Standard remains the default; only enrolled phones with fresh
+provider-specific permission can request the read-only preview. Only this request uses the basket-review-qa
+tag. Preserve public store assets using --bundle-only; no production rollout or policy attestation.
+Verify the signed digest, remote track and server revision separately. Review submission is not approval.
+
+## December 10, 2026 — optional basket feedback: submission gate
+
+Live Android Publisher readback before this work: Open Testing `beta` completed at **version code 21**, internal draft 3, alpha and production empty. No new release is implied by this entry. Re-read before selecting the next unused version code and again after any eventual submission.
+
+Before promoting a build with basket feedback, use the first-tester cases in `PLAY_STORE_TESTING_PREP.md`. Match the actual distribution and server feature switches to both privacy policies and the Console form. Reconcile optional App interactions, Other user-generated content (free-text instructions), in-app search/purchase history if applicable, identifiers, diagnostics, retention and deletion. Server-side learning data is still collection even when no grocery text is sent to third-party Analytics. Do not describe coarse telemetry or a customer-submitted rating as verified order placement. Do not mark a form submitted or approved until verified from Play.
+
+## Live release preflight — 3 November 2026, 21:15 IST
+
+Play readback: Open Testing `beta` is completed at version 21; internal draft
+version 3; alpha and production empty. Versions 3 and 15–21 are present; local
+21 is unavailable and 22 unreserved, so recheck. The local AAB is 11,330,495
+bytes, SHA-256
+`64FE1341D784101084238A2AFE48FF40857B01116CA9DF89ABDA0AA72724681E`; its
+decoded manifest is `live.betaapp.android`, `0.3.4`/21, target 36. Signed
+`lintRelease`/`bundleRelease` passed in 91 seconds (0 lint errors, 110
+warnings); endpoint asset and retired permission/provider/AD-ID/DEX checks
+passed. Local upload-key match is not a fresh Play certificate check.
+
+Both locale listings match Play; 24 screenshots and two graphics match October
+4 assets. A new candidate needs final-build captures and a new version.
+The live policy remains the October 4 version; recovery/fulfillment wording in
+the local November 3 draft is candidate-only and needs publication/readback
+before upload.
+Context/V2 remain OFF; release intent is OFF/Gemini; DeepSeek/OpenAI are
+development/test only. Public provider expansion needs updated consent,
+listing, privacy and provider disclosures. Do not claim a Data Safety change
+or remove the legacy-policy section. Qualification is held: no new
+whole-basket result or owner background-policy decision. Unit tests: 2,287
+pass/15 skip; scoped emulator: 37 pass/3 skip. 18/18 exposed phone preparations
+are not basket qualification; SIGKILL dirty recovery is narrow only. No
+upload, commit or public changes. See
+`docs/INTENT_SYSTEM_REVIEW_OCT29.md` for details.
+
+## Qualification checkpoint — 28 October 2026
+
+This checkpoint covers the current incremental source only. It has not been
+submitted as part of this checkpoint, and no current Play/Cloud state was
+queried or changed. The 4 October version 21 submission, approval and track
+notes below are historical evidence, not current Play proof.
+
+Before submitting this source, reauthenticate Cloud and verify the hosted
+backend URL/health and current intent behavior. Re-run the genuinely new
+qualification set against the hosted service: at least 95/100 usable whole
+baskets and 19/20 usable long baskets, plus the current catalogue qualification
+at 95% or better. Complete the physical-phone cart-only suite and stop after
+verified cart readback. Build and inspect the final hosted, signed AAB, verify
+its packaged backend endpoint asset and hash, then capture screenshots from
+that exact final build. Finally, read back every Play track, the current Data
+Safety form (including purchase-history and legacy-version coverage), listing,
+and screenshot set before upload; do not rely on the 4 October snapshot.
+
+Checkout is enabled source/product behavior and is authorized; that is not
+permission to test a live checkout or place an order. Current phone testing
+remains cart-only and stops before checkout/payment/order.
+
+## Historical release submission snapshot — 4 October 2026
 
 Version `0.3.4` (`versionCode 21`) was uploaded, validated and committed to
 Open Testing in Publisher edit `07870429999914262666`. Independent API readback
@@ -49,16 +112,16 @@ reviewer access remains a separate requirement; static offline demos do not
 satisfy signed-in app access. Pre-approval phone checks stop before live
 checkout or payment, and this document is not proof of Play review approval.
 
-Submitted release: `0.3.4` / version code `21`, package
+Historical submitted release: `0.3.4` / version code `21`, package
 `live.betaapp.android`, open-testing track `beta`, pending Google checks/review
-and verified tester availability.
+and verified tester availability as reported on 4 October. This is not current
+Play status.
 
-Enabled checkout release candidate: when checkout is approved, Beta should
-present the full cart, saved address, fees, total and payment method before
-any handoff to payment. UPI stays user-approved in the UPI app and Beta never
-receives a PIN, card number or VPA. Cash on delivery may be surfaced when
-Swiggy returns it. Keep the legacy-track transition language until Play
-readback proves no older bundle remains active.
+The enabled checkout product presents the full cart, saved address, fees,
+total and payment method before handoff. UPI stays user-approved in the UPI
+app and Beta never receives a PIN, card number or VPA. Cash on delivery may be
+surfaced when Swiggy returns it. Keep legacy-track disclosures until fresh
+all-track Play readback proves no older bundle remains active.
 
 ## 1. Release proof before upload
 
@@ -84,27 +147,100 @@ Do not upload until all of these pass against the final commit:
   form as part of this documentation change.
 - Verify Enhanced list understanding is off by default and requires
   affirmative in-app consent; with consent off, provider calls must fail
-  closed. Verify only the user-entered instruction is forwarded, with no
-  automatic address, GPS, history or OAuth-token inclusion; verify backend
+  closed. Verify the exact provider/contract payload: the planned public
+  OpenAI interpreted contract sends the unchanged user instruction and only
+  bounded matching-listing details described by its disclosure, with no
+  automatic address, GPS, history or OAuth-token inclusion. Verify backend
   logs contain only coarse provider/token-count/latency metadata, never the
-  instruction, and provider API keys are absent from the APK.
+  instruction, and provider API keys are absent from the APK. Make no
+  unverified retention or deletion claims.
+- Verify the encrypted local shopping draft persists when Enhanced list
+  understanding is off and causes no provider call; selecting **Off — standard
+  matching** in Settings prevents later provider calls. Confirm a draft older
+  than 24 hours is not restored and that expiry does not itself physically
+  delete the encrypted record (which may remain until overwritten or app data
+  is removed).
+- Verify fulfillment-request quotes are saved in encrypted no-backup device
+  storage before cart changes, then shown and read aloud at cart review and
+  final checkout with a required acknowledgment at both confirmations. The
+  acknowledgment must explain that Beta does not schedule delivery, choose
+  another store or guarantee fulfillment. Confirm quotes append/deduplicate,
+  have no automatic expiry and survive process death and failed/cancelled/
+  partial attempts. Only the exact note snapshot reviewed and submitted by
+  this device should clear after its matching attempt is confirmed placed and
+  Done; restart/cross-device recovery or changed notes may retain them. App-data
+  removal/uninstall clears them. Test unreadable recovery: show the warning
+  that the old request may concern timing/shop and Beta cannot arrange it;
+  require checkbox acknowledgment plus explicit Forget action; discard only
+  if still unreadable, verify an encrypted empty tombstone, then return to the
+  list/cart for fresh review. Verify no cart/order mutation or automatic retry,
+  and no general discard for readable quotes. Verify quote text is absent from
+  analytics and logs, and that these local copies are not backend backups. Reassess the
+  shipped data flow against current Data Safety definitions; this checklist
+  does not change or submit a form.
 - Measure the feature's structured-draft quality against a documented test
-  set. A 90% quality target is a measured release criterion, not a promise or
-  guarantee to users. Current curated evidence (old and separate v8 20-case
-  source audits both 19/20 semantic; old review-ready 18/20; corrected replay
-  19/20 review-ready after the pack guard) is not general or live-cart
-  accuracy. Keep default-off and owner-approved
-  allowlisting; do not enable connected audience rollout. Keep all
-  purchase/order testing mocked; no purchases were tested for this change.
+  genuinely NEW unseen set. The current release gate is at least 95/100 usable whole baskets and
+  19/20 usable long baskets, with no known silent quantity or dietary errors.
+  This is a measured criterion, not a promise or guarantee to users. Older v8
+  curated results are historical only and do not establish current
+  qualification; the latest comparison records exposed DEV at 9/20 whole and
+  immutable NEW at 16/100 overall and 0/20 long. DEV is not qualification, and
+  the immutable NEW result fails the gate
+  ([comparison](docs/INTENT_PROVIDER_DEV_COMPARISON_2026-10-22.md)). Keep
+  default-off and owner-approved allowlisting; do not enable connected audience
+  rollout. Keep all purchase/order testing mocked; no purchases were tested for
+  this change.
 
-For any future checkout-enabled build, add one more gate before upload: the
-current Console owner must re-review the Data Safety mapping for **Financial
-info → Purchase history** and the surrounding order-recovery disclosures, and
-the review outcome must be verified in the live Console before anyone says the
-mapping was submitted. Do not rely on this document as proof of submission.
+For the current checkout-enabled source, the Console owner must re-review the
+Data Safety mapping for **Financial info → Purchase history** and the
+surrounding order-recovery disclosures. Verify the outcome by fresh live
+Console readback before submission; this document is not proof that the gate
+has passed.
 
-The app must never enter checkout, place an order or make a payment during
-testing or review.
+The current live test gate remains cart-only: verify the cart, then stop before
+checkout, payment handoff or order placement.
+
+### Conditional public OpenAI candidate — not live
+
+The Nov 7 design and local capability do not change the current OFF/Gemini
+release, live listing, or privacy page. Do not describe OpenAI as available.
+Only after UI integration and all candidate checks pass, build the named opt-in
+with both `BETA_INTENT_INTERPRETED_ENABLED=true` and
+`BETA_INTENT_PUBLIC_OPENAI_ENABLED=true`; verify the default/off build and that
+enabling the public flag without the interpreted contract fails early. Check
+named OpenAI consent and explicit per-request **Standard matching** separately;
+consent cancel/save failure and revocation before dispatch must block sending,
+and late callbacks after revocation must not revive a result. Use the ordinary
+hosted backend for one controlled unchanged basket and prove no cart mutation.
+Verify the actual unredacted user text plus only bounded, truthful listing
+details match the disclosure; do not claim provider retention, deletion,
+training or recall behavior without proof. Independently measure complete
+baskets and catalogue availability against the current unseen-set gates;
+provider reachability is not quality qualification. Re-review listing,
+privacy and Data Safety against the shipped payload. Play review/submission is
+not tester availability; establish each separately.
+
+After a candidate passes, use only a reviewed UTF-8 notes file of at most 500
+characters and an explicit release name of at most 50 characters with the
+publisher. Example syntax (fill with reviewed artifacts; do not run as part of
+this documentation update):
+
+```powershell
+py scripts/publish_play_release.py publish `
+  --credentials "<service-account.json>" `
+  --aab "<signed-candidate.aab>" `
+  --verified-aab-sha256 "<64-hex-SHA256-from-qualification>" `
+  --version-code "<new-version-code>" `
+  --listing-dir "<reviewed-listings>" `
+  --screenshots-dir "<verified-final-build-screenshots>" `
+  --release-name "<reviewed-release-name>" `
+  --release-notes-file "<reviewed-UTF8-notes.txt>"
+```
+
+Even for a draft, use the SHA-256 recorded independently during qualification
+of the exact signed AAB. Do not hash the current output at upload time to set
+the pin. Any rebuild or byte change requires requalification. A matching hash
+does not prove build flags, test results or availability to Play testers.
 
 ## 2. Store listing and assets
 
@@ -303,4 +439,8 @@ still stops before any live payment approval unless the later live gate is
 explicitly authorized. Confirm the Play-delivered manifest has no legacy
 permissions, verify analytics consent, submit one worked and one issue feedback
 response, and monitor Firebase, Cloud Run and Play vitals. Promote beyond open
-testing only after this readback.
+testing only after this readback. Verify optional feedback after a mocked
+confirmed order separately from verified-cart feedback. Check consented
+correction signals contain only the type of edit; consent off sends none.
+Raw tester examples, when specifically submitted, belong in the separate
+feedback store, never Firebase Analytics or Ads.

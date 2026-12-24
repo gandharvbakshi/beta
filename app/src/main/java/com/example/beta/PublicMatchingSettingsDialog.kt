@@ -142,6 +142,10 @@ internal class PublicMatchingSettingsDialog(
         }
         notice?.let(::message)
         noticeText?.let(::messageText)
+        if (BuildConfig.BETA_OPEN_TEST_SHOPPER) {
+            val code = runCatching { SwiggyInstallationIdentity.testerCode(activity) }.getOrNull()
+            if (code != null) messageText(activity.getString(R.string.shopper_test_code, code))
+        }
         radio(android.R.id.text1, R.string.matching_standard, R.string.matching_standard_detail, standard) {
             if (!standard) confirmStandard(currentMode != null, currentMode)
         }
