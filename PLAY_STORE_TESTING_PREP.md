@@ -1,5 +1,12 @@
 # Beta Play and Live Testing Preparation
 
+## 0.3.6 (23) Open Testing
+
+Check first use, a saved approval, a saved refusal, a different prior provider,
+unenrolled and expired access, and returning to the list after an error. No list
+goes to an AI service on dismissal. No provider picker, tester code or internal
+banner in the Open Testing UI. Only Standard can proceed to a separate cart review.
+
 ## 0.3.5 (22) owner-led Open Testing
 
 Verify Standard on upgrade and clean install. For the separate review, check Settings → Help finding items,

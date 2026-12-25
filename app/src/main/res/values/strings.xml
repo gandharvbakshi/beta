@@ -143,6 +143,14 @@
     <string name="commerce_app_launch_failed">Could not open %1$s. Please open it manually and try again.</string>
     <string name="common_not_now">Not now</string>
     <string name="matching_settings_title">Help finding items</string>
+    <string name="shopper_offer">Let Beta help choose your groceries?</string>
+    <string name="shopper_accept">Use AI shopping</string>
+    <string name="shopper_standard">Shop without AI</string>
+    <string name="shopper_on">AI shopping is on</string>
+    <string name="shopper_unavailable">AI shopping isn’t available right now</string>
+    <string name="shopper_check_failed">I couldn’t check AI shopping</string>
+    <string name="shopper_choice_unchanged">Your settings haven’t changed. Check your connection and try again.</string>
+    <string name="shopper_disclosure">Beta suggests items for you to review. This preview won’t change your cart or place an order.\n\nWith your permission, Beta sends your list as text and Swiggy product names, brands, pack sizes and option numbers to %1$s. Leave personal details out of your list. Your voice recording, address, past orders and payment details aren’t sent to %1$s.\n\nChange this anytime in Settings → Help finding items.</string>
     <string name="matching_standard">Standard matching</string>
     <string name="matching_standard_detail">Beta and Swiggy match your list. No AI provider receives it.</string>
     <string name="matching_openai">Standard + OpenAI</string>

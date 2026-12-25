@@ -82,6 +82,55 @@ internal class PublicMatchingSettingsDialog(
         return dialog
     }
 
+    /** Open Testing has one offered service, not a provider picker. Never send on dismiss. */
+    fun showShopper(offer: GroceryIntentPreferences.Mode?, fromSettings: Boolean,
+                    retry: (() -> Unit)? = null, onSaved: () -> Unit): AlertDialog {
+        dialog.show()
+        if (retry != null) {
+            page(R.string.shopper_check_failed)
+            message(R.string.shopper_choice_unchanged)
+            action(R.string.matching_retry, true) { dialog.dismiss(); retry() }
+            action(android.R.string.cancel, false) { dialog.cancel() }
+            return dialog
+        }
+        val current = read() as? GroceryIntentSelection.Enabled
+        val active = current?.shopperPick == true && current.mode == offer
+        fun choose(ai: Boolean) {
+            val stored = if (ai) allow() else useStandard()
+            val choice = read()
+            val verified = if (ai) choice is GroceryIntentSelection.Enabled && choice.shopperPick &&
+                choice.mode == offer else choice == GroceryIntentSelection.Disabled
+            if (!stored || !verified) {
+                page(R.string.matching_could_not_save)
+                action(android.R.string.ok, true) { dialog.dismiss() }
+                return
+            }
+            dialog.dismiss()
+            onSaved()
+        }
+        when {
+            offer == null -> {
+                page(R.string.shopper_unavailable)
+                message(R.string.matching_standard_detail)
+                if (current != null || !fromSettings) action(R.string.shopper_standard, true) { choose(false) }
+                action(android.R.string.cancel, false) { dialog.cancel() }
+            }
+            active -> {
+                page(R.string.shopper_on)
+                messageText(activity.getString(R.string.shopper_disclosure, providerName(offer)))
+                action(android.R.string.ok, true) { dialog.dismiss() }
+                action(R.string.shopper_standard, false) { choose(false) }
+            }
+            else -> {
+                page(R.string.shopper_offer)
+                messageText(activity.getString(R.string.shopper_disclosure, providerName(offer)))
+                action(R.string.shopper_accept, true) { choose(true) }
+                action(R.string.shopper_standard, false) { choose(false) }
+            }
+        }
+        return dialog
+    }
+
     private fun choices(choice: GroceryIntentSelection, choosingAgain: Boolean = false, notice: Int? = null,
                         noticeText: CharSequence? = null) {
         page(R.string.matching_settings_title)
@@ -142,10 +191,6 @@ internal class PublicMatchingSettingsDialog(
         }
         notice?.let(::message)
         noticeText?.let(::messageText)
-        if (BuildConfig.BETA_OPEN_TEST_SHOPPER) {
-            val code = runCatching { SwiggyInstallationIdentity.testerCode(activity) }.getOrNull()
-            if (code != null) messageText(activity.getString(R.string.shopper_test_code, code))
-        }
         radio(android.R.id.text1, R.string.matching_standard, R.string.matching_standard_detail, standard) {
             if (!standard) confirmStandard(currentMode != null, currentMode)
         }
@@ -263,7 +308,8 @@ internal class PublicMatchingSettingsDialog(
         selection.mode == GroceryIntentPreferences.Mode.OPENAI && selection.contract == GroceryIntentContract.INTERPRETED
 
     private fun page(title: Int, headingText: CharSequence = activity.getString(title)) {
-        val expand = title in setOf(R.string.matching_openai_consent, R.string.matching_provider_consent) &&
+        val expand = title in setOf(R.string.matching_openai_consent, R.string.matching_provider_consent,
+            R.string.shopper_offer, R.string.shopper_on) &&
             ui.resources.configuration.fontScale >= 1.5f
         if (expand != expandedConsent) {
             expandedConsent = expand

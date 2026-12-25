@@ -52,6 +52,45 @@ class PublicMatchingSettingsDialogTest {
         .mapNotNull { body().getChildAt(it) as? Button }
         .single { it.text.toString().contains(text, ignoreCase = true) }
 
+    @Test fun shopperNetworkRetryDoesNotWriteOrSubmit() = isolated { activity ->
+        var retries = 0
+        val dialog = PublicMatchingSettingsDialog(activity, { on }, { error("no opt in") },
+            { error("no opt out") }).showShopper(null, false, retry = { retries++ }) { error("no submit") }
+        val button = dialog.action()
+        button.performClick()
+        button.performClick()
+        assertEquals(1, retries)
+        assertFalse(dialog.isShowing)
+    }
+
+    @Test fun shopperOffersOneChoiceAndRemembersOnlyAnExplicitDecision() = isolated { activity ->
+        var choice: GroceryIntentSelection = GroceryIntentSelection.Disabled
+        var saves = 0
+        val mode = GroceryIntentPreferences.Mode.DEEPSEEK
+        val approved = GroceryIntentSelection.Enabled(mode, GroceryIntentContract.INTERPRETED,
+            shopperPreview = true, shopperPick = true)
+        fun open() = PublicMatchingSettingsDialog(activity, { choice },
+            { choice = approved; true }, { choice = GroceryIntentSelection.Disabled; true })
+            .showShopper(mode, false) { saves++ }
+        val first = open()
+        assertEquals(activity.getString(R.string.shopper_offer), first.titleText())
+        assertFalse((0 until first.body().childCount).any { first.body().getChildAt(it) is RadioButton })
+        assertTrue(first.hasMessage(activity.getString(R.string.shopper_disclosure, "DeepSeek")))
+        assertFalse(first.hasMessage(activity.getString(R.string.matching_internal_test_banner)))
+        val stale = first.action()
+        first.cancel()
+        stale.performClick()
+        assertEquals(0, saves)
+        open().action().performClick()
+        assertEquals(approved, choice)
+        assertEquals(1, saves)
+        val settings = open()
+        assertEquals(activity.getString(R.string.shopper_on), settings.titleText())
+        settings.action(false).performClick()
+        assertEquals(GroceryIntentSelection.Disabled, choice)
+        assertEquals(2, saves)
+    }
+
     @Test fun disclosureAndDismissalsNeverGrantOrMoveRadioAndAllowRequiresSave() = isolated { activity ->
         var choice: GroceryIntentSelection = GroceryIntentSelection.Disabled
         var writes = 0

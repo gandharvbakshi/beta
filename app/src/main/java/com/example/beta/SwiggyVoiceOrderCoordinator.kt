@@ -3262,7 +3262,8 @@ class SwiggyVoiceOrderCoordinator internal constructor(
                         if (result.reconnectRequired) "reconnect_required" else "backend_failure"))
                     val ref = java.security.MessageDigest.getInstance("SHA-256").digest(request.requestId.toByteArray())
                         .take(6).joinToString("") { "%02x".format(it) }
-                    fail(id, result.copy(userMessage = "${result.userMessage} Reference: $ref"))
+                    if (result.reconnectRequired) onReconnectRequired()
+                    finish(id, shopperFailureHint(result), previewReference = ref)
                 }
                 else presentShopperPreview(id, address, next, (result as SwiggyMcpResult.Success).value)
             }
@@ -4502,7 +4503,7 @@ class SwiggyVoiceOrderCoordinator internal constructor(
         finish(operationId, failure.userMessage)
     }
 
-    private fun finish(operationId: Long, message: String) {
+    private fun finish(operationId: Long, message: String, previewReference: String? = null) {
         if (!isCurrent(operationId)) return
         clearDraft()
         clearInterpretation()
@@ -4511,11 +4512,17 @@ class SwiggyVoiceOrderCoordinator internal constructor(
         stepDialog.show(
             SwiggyStepScreen(
                 eyebrow = if (completedMutation) "Review needed" else "Nothing added",
-                title = if (completedMutation) "Please check your Swiggy cart" else "Beta stopped safely",
+                title = when {
+                    completedMutation -> "Please check your Swiggy cart"
+                    previewReference != null -> "Your list is still here"
+                    else -> "Beta stopped safely"
+                },
                 message = message,
-                caption = message,
+                caption = if (previewReference != null) "Help code: $previewReference" else message,
                 safetyNote = if (completedMutation) {
                     "Beta has stopped and will not retry this update. Open Swiggy and review the cart before starting another list."
+                } else if (previewReference != null) {
+                    "Your Swiggy cart hasn’t changed."
                 } else {
                     activity.getString(R.string.swiggy_step_no_checkout)
                 },
@@ -4525,7 +4532,7 @@ class SwiggyVoiceOrderCoordinator internal constructor(
                         stepDialog.dismiss()
                     }
                 } else {
-                    SwiggyStepAction("Done") { stepDialog.dismiss() }
+                    SwiggyStepAction(if (previewReference == null) "Done" else "Back to my list") { stepDialog.dismiss() }
                 },
                 secondary = if (completedMutation) {
                     SwiggyStepAction("Close") { stepDialog.dismiss() }

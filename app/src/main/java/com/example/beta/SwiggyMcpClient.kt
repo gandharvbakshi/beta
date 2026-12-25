@@ -218,6 +218,15 @@ internal class JsonParser(private val text: String) {
 
 typealias SwiggyCallback<T> = (SwiggyMcpClient.SwiggyMcpResult<T>) -> Unit
 
+internal fun shopperFailureHint(error: SwiggyMcpClient.SwiggyMcpResult.Failure): String = when {
+    error.reconnectRequired -> "Please reconnect Swiggy, then try your list again."
+    error.httpCode == 422 -> "I couldn’t read the list. Please check the wording and try again."
+    error.httpCode == 429 -> "Please try again later. You can also shop without AI in Settings."
+    error.httpCode == 404 || error.httpCode == 409 ->
+        "AI shopping isn’t available right now. To continue, choose Shop without AI in Settings → Help finding items."
+    else -> "I couldn’t get suggestions. Check your connection and try again."
+}
+
 object SwiggyMcpClient {
     sealed class SwiggyMcpResult<out T> {
         data class Success<T>(val value: T) : SwiggyMcpResult<T>()
@@ -492,6 +501,25 @@ object SwiggyMcpClient {
             callback = callback,
             parser = ::parseCapabilities
         )
+    }
+
+    // No shopping list is sent while deciding whether to offer AI help.
+    internal fun fetchShopperOffer(context: Context, callback: SwiggyCallback<GroceryIntentPreferences.Mode?>) {
+        check(BuildConfig.BETA_OPEN_TEST_SHOPPER)
+        executeJsonRequest(context, "GET", ShopperPreviewSession.PATH, callback = callback,
+            timeoutSeconds = 6, parser = ::parseShopperOffer)
+    }
+
+    internal fun parseShopperOffer(body: String): GroceryIntentPreferences.Mode? {
+        val root = JsonParser(body).parseStrict() as JsonValue.Obj
+        require(root.duplicateKeys.isEmpty())
+        if (root.members == mapOf("provider" to JsonValue.Null)) return null
+        require(root.members.keys == setOf("provider", "consentVersion") &&
+            root.members["consentVersion"] == JsonValue.Str(ShopperPreviewSession.PICK_CONSENT))
+        return GroceryIntentPreferences.Mode.entries.single {
+            it != GroceryIntentPreferences.Mode.OFF && it != GroceryIntentPreferences.Mode.AUTO &&
+                root.members["provider"] == JsonValue.Str(it.storedValue)
+        }
     }
 
     fun fetchStatus(context: Context, callback: SwiggyCallback<Status>) {

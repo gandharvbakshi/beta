@@ -1,0 +1,1 @@
+Beta now offers AI shopping on enrolled phones without asking you to choose a model. You can accept once or shop without AI. Change your choice in Settings under Help finding items. We fixed a problem that stopped previews on a second phone and made error messages clearer. AI previews suggest products without changing your cart or placing an order.

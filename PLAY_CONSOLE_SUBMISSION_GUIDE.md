@@ -1,5 +1,14 @@
 # Beta Play Console Submission Guide
 
+## December 25, 2026 — 0.3.6 (23) Open Testing only
+
+Use the version 22 release flags. GET on the existing isolated preview URL
+checks eligibility without a list. Enrolled users see a single consent offer
+with the service named before sharing, not a model menu. An explicit decline
+is remembered. Keep existing artwork; update the obsolete Gemini-only paragraph
+in both English descriptions. Verify the bundle, track and linked privacy page.
+Do not change production, sign policy attestations or assume Google approval.
+
 ## December 24, 2026 — 0.3.5 Open Testing only
 
 Use the signed version 22 bundle with BETA_OPEN_TEST_SHOPPER and BETA_INTENT_INTERPRETED_ENABLED on,

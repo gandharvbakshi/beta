@@ -4,6 +4,33 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ShopperPreviewSessionTest {
+    @Test fun offer_is_not_an_approval_and_cannot_switch_an_existing_consent() {
+        val offer = SwiggyMcpClient.parseShopperOffer("""{"provider":"deepseek","consentVersion":"shopper-pick-v3"}""")
+        assertEquals(GroceryIntentPreferences.Mode.DEEPSEEK, offer)
+        val approved = GroceryIntentSelection.Enabled(requireNotNull(offer), GroceryIntentContract.INTERPRETED,
+            shopperPreview = true, shopperPick = true)
+        assertTrue(canContinueShopping(approved, offer))
+        assertFalse(canContinueShopping(approved, null))
+        assertFalse(canContinueShopping(approved, GroceryIntentPreferences.Mode.GEMINI))
+        assertFalse(canContinueShopping(GroceryIntentSelection.Disabled, offer))
+        assertFalse(canContinueShopping(GroceryIntentSelection.Unavailable, offer))
+        assertTrue(canContinueShopping(GroceryIntentSelection.Disabled,
+            SwiggyMcpClient.parseShopperOffer("""{"provider":null}""")))
+        for (bad in listOf("""{"provider":"deepseek"}""",
+            """{"provider":"auto","consentVersion":"shopper-pick-v3"}""",
+            """{"provider":"deepseek","consentVersion":"old"}""",
+            """{"provider":"openai","provider":"deepseek","consentVersion":"shopper-pick-v3"}""")) {
+            assertTrue(runCatching { SwiggyMcpClient.parseShopperOffer(bad) }.isFailure)
+        }
+    }
+
+    @Test fun failed_preview_gives_a_useful_next_step() {
+        val failure = SwiggyMcpClient.SwiggyMcpResult.Failure("Technical details", httpCode = 409)
+        assertTrue(shopperFailureHint(failure).contains("Shop without AI"))
+        assertTrue(shopperFailureHint(failure.copy(reconnectRequired = true)).contains("reconnect"))
+        assertFalse(shopperFailureHint(failure.copy(httpCode = 503)).contains("Technical"))
+    }
+
     private fun raw(id: String, extra: String = "", provider: String = "openai", units: Int = 2) = """
         {"version":"shopper-preview-v1","consentVersion":"shopper-text-v2","provider":"$provider","addressId":"home","requestId":"$id","rows":[{"source":"rice","status":"selected","reason":"matched","offer":{"name":"Rice","pack":"500 g","cartUnits":$units,"unitPricePaise":4300,"spinId":"spin-1","skuId":"sku-1"}}]$extra}
     """.trimIndent()

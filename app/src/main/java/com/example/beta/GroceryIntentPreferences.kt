@@ -2,6 +2,14 @@ package com.example.beta
 
 import android.content.Context
 
+/** Never treat consent to one processor as permission to use another one. */
+internal fun canContinueShopping(saved: GroceryIntentSelection, offer: GroceryIntentPreferences.Mode?): Boolean =
+    when (saved) {
+        GroceryIntentSelection.Disabled -> offer == null
+        GroceryIntentSelection.Unavailable -> false
+        is GroceryIntentSelection.Enabled -> saved.shopperPick && saved.mode == offer
+    }
+
 enum class GroceryIntentProvider(val requestValue: String) {
     AUTO("auto"),
     GEMINI("gemini"),
@@ -247,6 +255,11 @@ object GroceryIntentPreferences {
 
     private fun preferences(context: Context) =
         context.applicationContext.getSharedPreferences(PREFERENCES_NAME, Context.MODE_PRIVATE)
+
+    // An explicit decline is different from a first run with no decision yet.
+    internal fun choseStandard(context: Context): Boolean = runCatching {
+        preferences(context).getString(KEY_MODE, null) == Mode.OFF.storedValue
+    }.getOrDefault(false)
 
     internal fun getSelection(context: Context): GroceryIntentSelection =
         authority.selection({ preferences(context).getString(KEY_MODE, null) }) { value ->

@@ -88,6 +88,8 @@ class MainActivity : ComponentActivity() {
     private var pendingVoicePermission: VoicePermissionAttempt? = null
     private var recoveryVoiceEpoch = 0L
     private var composerInstructionEpoch = 0L
+    private var shopperOfferEpoch = 0L
+    private var shopperOfferDialog: AlertDialog? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -316,6 +318,9 @@ class MainActivity : ComponentActivity() {
 
     override fun onPause() {
         composerInstructionEpoch += 1
+        shopperOfferEpoch++
+        shopperOfferDialog?.dismiss()
+        shopperOfferDialog = null
         // A backgrounded command must not restart merely because the app returns.
         pendingSwiggyInstruction = null
         resumeSwiggyOrderAfterStatus = false
@@ -1004,7 +1009,45 @@ class MainActivity : ComponentActivity() {
         if (!connectionSession.canUseConnection) return
         val instruction = pendingSwiggyInstruction?.takeIf { it.isNotBlank() } ?: return
         pendingSwiggyInstruction = null
+        if (BuildConfig.BETA_OPEN_TEST_SHOPPER && !GroceryIntentPreferences.choseStandard(this)) {
+            checkShopperOffer(instruction)
+            return
+        }
         startSwiggyOrderWithOptionalLocation(instruction)
+    }
+
+    private fun checkShopperOffer(instruction: String? = null) {
+        val epoch = ++shopperOfferEpoch
+        val draft = composerInstructionEpoch
+        val settings = instruction == null
+        fun current() = epoch == shopperOfferEpoch && !isDestroyed && !isFinishing &&
+            !isSwiggyMutationInFlight() && !swiggyCheckoutCoordinator.isActive() &&
+            (settings || (draft == composerInstructionEpoch && connectionSession.canUseConnection &&
+                orderCommandInput.text.toString() == instruction))
+        fun proceed() {
+            if (instruction != null && current()) startSwiggyOrderWithOptionalLocation(instruction)
+        }
+        SwiggyMcpClient.fetchShopperOffer(this) { result -> runOnUiThread {
+            if (!current()) return@runOnUiThread
+            val offer = (result as? SwiggyMcpResult.Success)?.value
+            val saved = GroceryIntentPreferences.getSelection(this)
+            if (!settings && result is SwiggyMcpResult.Success && canContinueShopping(saved, offer)) {
+                proceed()
+                return@runOnUiThread
+            }
+            shopperOfferDialog?.dismiss()
+            shopperOfferDialog = PublicMatchingSettingsDialog(
+                this, read = { GroceryIntentPreferences.getSelection(this) },
+                allow = { current() && offer != null && GroceryIntentPreferences.savePreviewChoice(this, offer) },
+                useStandard = { current() && GroceryIntentPreferences.setMode(this, GroceryIntentPreferences.Mode.OFF) },
+            ).showShopper(offer, settings, retry = if (result is SwiggyMcpResult.Failure) {
+                { if (current()) checkShopperOffer(instruction) }
+            } else null, onSaved = ::proceed).also { dialog ->
+                dialog.setOnCancelListener {
+                    if (!settings && current()) orderInputStatus.setText(R.string.order_input_help)
+                }
+            }
+        } }
     }
 
     private fun startSwiggyOrderWithOptionalLocation(instruction: String) {
@@ -1290,7 +1333,11 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun showIntentSettings() {
-        val internalTest = GroceryIntentPreferences.isInterpretedTestAudience() || BuildConfig.BETA_OPEN_TEST_SHOPPER
+        if (BuildConfig.BETA_OPEN_TEST_SHOPPER) {
+            checkShopperOffer()
+            return
+        }
+        val internalTest = GroceryIntentPreferences.isInterpretedTestAudience()
         if (internalTest || GroceryIntentPreferences.eligiblePublicOptionAudience() != null || GroceryIntentPreferences.serverOnly()) {
             PublicMatchingSettingsDialog(
                 this,

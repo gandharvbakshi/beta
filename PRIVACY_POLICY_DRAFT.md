@@ -1,6 +1,6 @@
 # Beta Privacy Policy
 
-**Last updated: November 3, 2026**
+**Last updated: December 25, 2026**
 
 Beta helps you build and review Swiggy Instamart carts by voice or text.
 It helps you find products, review proposed cart changes and add only the
@@ -80,13 +80,14 @@ the nearby area. You always choose and confirm the delivery address.
 
 ## Optional Enhanced list understanding
 
-Optional AI matching is off by default. Earlier releases may offer Gemini.
-Enrolled Open Testing users can choose Gemini, DeepSeek or OpenAI under
-Settings → Help finding items. With permission, the selected provider receives
+On enrolled Open Testing phones, Beta offers AI shopping on first use.
+The current preview uses DeepSeek. Earlier versions may offer Gemini,
+DeepSeek or OpenAI. Only with permission does the named service receive
 the typed or transcribed shopping list and, for the new preview, relevant
 Swiggy listing titles, brands, pack sizes and temporary option numbers.
 Leave personal details out of the list. The preview cannot change the cart or
-order. Standard matching is available without sharing the list with those providers.
+order. Choose Shop without AI under Settings → Help finding items for
+standard shopping without sharing the list with an AI service.
 Beta records a random attempt reference, timings, stages, response status and
 aggregate outcome counts. A separate tester code derived from the installation
 can be shared with the developer for enrollment; it is not sent to the provider.
@@ -190,8 +191,8 @@ bundle is still distributed through any Google Play track.
 - You choose and confirm the address and the proposed cart changes.
 - Voice, location, analytics, feedback and diagnostic-log sharing are optional.
 - You can disconnect Swiggy or turn analytics off in Settings.
-- You can turn Enhanced list understanding off in Settings by selecting
-  **Off — standard matching** and tapping **Continue**. Turning it off does not
+- You can turn AI shopping off in Settings → Help finding items by selecting
+  **Shop without AI** (Standard matching in older builds). Turning it off does not
   delete your saved draft or recall instructions already sent to a provider.
 - Readable local fulfillment-request quotes remain through failed, cancelled
   and partial attempts. Only the exact note snapshot reviewed and submitted by
