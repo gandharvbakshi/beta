@@ -45,7 +45,29 @@ internal class ShopperPreviewSession {
 }
 
 /** A display-only list. No cart command, editing proof, or confirmation capability. */
-internal class ShopperPreviewReceipt private constructor(val rows: List<StandardCartReceipt.Row>) {
+internal class ShopperPreviewReceipt private constructor(
+    val rows: List<StandardCartReceipt.Row>, private val source: ShopperPreviewSession.Request,
+) {
+    /** A shopping opt-in can request a NEW native plan, not reuse a preview as a cart token. */
+    fun cartDraft(request: ShopperPreviewSession.Request, grant: GroceryIntentSelection.Enabled): ShopperCartDraft {
+        require(source === request && grant.shopperCart && grant.revision == request.consentRevision &&
+            grant.revision > 0 && request.provider == grant.provider.requestValue &&
+            request.consentVersion == ShopperPreviewSession.PICK_CONSENT)
+        return ShopperCartDraft(request, rows)
+    }
+
+    inner class ShopperCartDraft internal constructor(
+        val request: ShopperPreviewSession.Request, val lines: List<StandardCartReceipt.Row>,
+    ) {
+        // The public cart endpoint takes desired totals, not increments. Keep items already present.
+        val targets = lines.filter { it.status == "selected" }.map { row ->
+            val offer = requireNotNull(row.offer)
+            val name = offer.name.codePoints().limit(200).toArray()
+            SwiggyMcpClient.RequestedItem(requireNotNull(offer.spin), offer.units, String(name, 0, name.size),
+                requireNotNull(offer.sku))
+        }
+    }
+
     companion object {
         fun decode(raw: String, request: ShopperPreviewSession.Request): ShopperPreviewReceipt {
             require(raw.length <= StandardServerReview.MAX_BYTES)
@@ -57,7 +79,7 @@ internal class ShopperPreviewReceipt private constructor(val rows: List<Standard
                 field("consentVersion") == request.consentVersion &&
                 field("requestId") == request.requestId && field("addressId") == request.address)
             return ShopperPreviewReceipt(StandardCartReceipt.checkedShopperPreviewRows(root.getValue("rows"), request.words,
-                allowPickSuggestions = request.consentVersion == ShopperPreviewSession.PICK_CONSENT))
+                allowPickSuggestions = request.consentVersion == ShopperPreviewSession.PICK_CONSENT), request)
         }
     }
 }

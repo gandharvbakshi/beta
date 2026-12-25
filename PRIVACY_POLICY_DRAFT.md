@@ -81,12 +81,15 @@ the nearby area. You always choose and confirm the delivery address.
 ## Optional Enhanced list understanding
 
 On enrolled Open Testing phones, Beta offers AI shopping on first use.
-The current preview uses DeepSeek. Earlier versions may offer Gemini,
+AI shopping currently uses DeepSeek. Earlier versions may offer Gemini,
 DeepSeek or OpenAI. Only with permission does the named service receive
-the typed or transcribed shopping list and, for the new preview, relevant
+the typed or transcribed shopping list and, for AI suggestions, relevant
 Swiggy listing titles, brands, pack sizes and temporary option numbers.
-Leave personal details out of the list. The preview cannot change the cart or
-order. Choose Shop without AI under Settings → Help finding items for
+Leave personal details out of the list. The AI service cannot change a cart,
+pay or order. From 0.3.7, review the suggested changes together and tap Add
+to update the cart. Ordering requires separate confirmation of the entire cart,
+address, total and payment method. Earlier AI previews cannot update the cart.
+Choose Shop without AI under Settings → Help finding items for
 standard shopping without sharing the list with an AI service.
 Beta records a random attempt reference, timings, stages, response status and
 aggregate outcome counts. A separate tester code derived from the installation

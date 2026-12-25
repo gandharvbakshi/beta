@@ -13,7 +13,7 @@ internal fun changedReviewRows(before:List<SwiggyStepRow>,after:List<SwiggyStepR
         added.map { it.copy(badge=if(it.badge=="To add")"After · selected" else "After · not selected") }
 }
 
-internal fun StandardCartReceipt.itemReviewRows(): List<SwiggyStepRow> = receiptRows(showShopperSuggestions = false)
+internal fun StandardCartReceipt.itemReviewRows(): List<SwiggyStepRow> = receiptRows(showShopperSuggestions = shopperCart)
 
 /** One grouped, inert review of the v4 server decision. No actions or confirmation callbacks. */
 internal fun StandardCartReceipt.shopperPlanGroupedReview(): SwiggyStepScreen {
@@ -36,6 +36,8 @@ private fun StandardCartReceipt.receiptRows(showShopperSuggestions: Boolean): Li
         o.name + " · " + o.pack + " · " + o.units + " × " + showSwiggyRupees(o.price) +
             if (o.units > 1) " = " + showSwiggyRupees(o.units * o.price) else ""
     val change = if (row.status == "selected") plan?.changes?.singleOrNull { it.spinId == o?.spin } else null
+    val retained = if (shopperCart && row.status == "selected" && change == null)
+        plan?.snapshot?.existingItems?.find { it.spinId == o?.spin } else null
     val suggestion = when (if (showShopperSuggestions) row.reason else "flavour_unconfirmed") {
         "closest_size" -> "Closest size" to "This listing comes in a different pack size from the one you asked for."
         "check_product" -> "Check product" to "Swiggy’s listing doesn’t confirm all the product details you asked for."
@@ -43,10 +45,12 @@ private fun StandardCartReceipt.receiptRows(showShopperSuggestions: Boolean): Li
     }
     SwiggyStepRow(title=row.source, detail=offerText + when {
         change != null -> "\nCart: " + change.fromQuantity + " → " + change.toQuantity
+        retained != null -> "\nAlready in cart: ${retained.quantity}. No more will be added."
         row.status == "suggested" -> "\n${suggestion.second} This option won’t be added."
         else -> ""
     }, badge=when {
         change != null -> "To add"
+        retained != null -> "Already in cart"
         showShopperSuggestions && row.status == "suggested" -> "${suggestion.first} · Not selected"
         else -> "Not selected"
     },

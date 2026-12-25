@@ -6,6 +6,19 @@ import org.junit.Test
 
 class TelemetryPolicyTest {
     @Test
+    fun shopperReviewReportsOnlyCountsAndFixedOutcomes() {
+        for (reason in listOf("unchanged", "backend_failure", "cart_mismatch")) {
+            val data = mapOf("reason" to reason)
+            assertEquals(data, TelemetryPolicy.validated("shopper_cart_plan_failed", data, strict = true))
+        }
+        val count = mapOf("item_count" to 4)
+        assertEquals(count, TelemetryPolicy.validated("shopper_cart_review", count, strict = true))
+        assertThrows(IllegalArgumentException::class.java) {
+            TelemetryPolicy.validated("shopper_cart_plan_failed", mapOf("reason" to "sample shopping list"), strict = true)
+        }
+    }
+
+    @Test
     fun acceptsOnlyTypedAllowlistedGrowthParameters() {
         assertEquals(
             mapOf("item_count" to 8, "source" to "voice"),

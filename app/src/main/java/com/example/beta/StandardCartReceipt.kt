@@ -10,6 +10,7 @@ internal class StandardCartReceipt private constructor(
     private val submittedWords: String, private val savedAddress: String, private val requestId: String,
     val rows: List<Row>, val plan: SwiggyMcpClient.CartPlan?, val expiresAt: Long?,
     internal val shopperPlanReviewOnly: Boolean = false,
+    internal val shopperCart: Boolean = false,
 ) {
     internal class ShopperPlanInput(val words: String, val addressId: String, val requestId: String,
                                    val provider: String, val consentVersion: String)
@@ -24,7 +25,8 @@ internal class StandardCartReceipt private constructor(
 
     val requested = Collections.unmodifiableList(rows.filter { it.status == "selected" }.map {
         val o = requireNotNull(it.offer)
-        SwiggyMcpClient.RequestedItem(requireNotNull(o.spin), o.units, o.name, requireNotNull(o.sku), IntentCartQuantityMode.INCREMENT)
+        SwiggyMcpClient.RequestedItem(requireNotNull(o.spin), o.units, o.name, requireNotNull(o.sku),
+            if (shopperCart) IntentCartQuantityMode.TARGET else IntentCartQuantityMode.INCREMENT)
     })
 
     fun fresh(sent: Long, now: Long, epochSeconds: Long): Boolean =
@@ -40,6 +42,37 @@ internal class StandardCartReceipt private constructor(
     companion object {
         const val PATH = "/swiggy/basket/standard-cart-plan"
         internal const val SHOPPER_PLAN_V4 = "shopper-plan-v4"
+
+        /** A recommendation carries no mutation authority. Reconcile it with the public service's
+         * signed v2 cart including every retained item. Only that service authenticates and consumes it. */
+        fun fromShopperCart(draft: ShopperPreviewReceipt.ShopperCartDraft, plan: SwiggyMcpClient.CartPlan?): StandardCartReceipt {
+            val r = draft.request
+            val expiry = if (draft.targets.isEmpty()) {
+                require(plan == null)
+                null
+            } else {
+                requireNotNull(plan)
+                require(isSafeSwiggyCartPlan(plan, draft.targets))
+                val snap = requireNotNull(plan.snapshot)
+                val token = requireNotNull(plan.confirmationToken)
+                require(token.length <= CartReceiptWire.INLINE &&
+                    token.matches(Regex("[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]{43}")))
+                val json = Base64.getUrlDecoder().decode(token.substringBefore('.')).decodeToString(throwOnInvalidSequence = true)
+                requireBoundedBasketJson(json)
+                val claim = (JsonParser(json).parseStrict() as JsonValue.Obj).members
+                require(claim.num("version") == 2L && claim.str("addressId") == r.address &&
+                    SwiggyMcpClient.cartSnapshotItems(claim["proposedItems"]) == snap.proposedItems)
+                val current = claim.getValue("cartAddressId")
+                require(snap.existingItems.isEmpty() || current == JsonValue.Str(r.address) ||
+                    current == JsonValue.Str(claim.opaque("expectedCartAddressId")))
+                for (target in draft.targets) {
+                    require(snap.existingItems.none { if (it.spinId == target.spinId) it.skuId != target.skuId
+                        else it.skuId == target.skuId })
+                }
+                claim.num("expiresAt")
+            }
+            return StandardCartReceipt(r.words, r.address, r.requestId, draft.lines, plan, expiry, shopperCart = true)
+        }
         fun enabledFor(flag: Boolean, selection: GroceryIntentSelection): Boolean =
             flag && selection == GroceryIntentSelection.Disabled
         // Keep the exact typed words (including newlines and Indic joiners), or refuse them

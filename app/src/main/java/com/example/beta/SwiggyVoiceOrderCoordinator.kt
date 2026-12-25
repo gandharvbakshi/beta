@@ -1153,15 +1153,15 @@ internal inline fun dispatchSwiggyPreparation(
 internal sealed class AddressNext {
     // A preview may read the delivery choice for ranking, never notify, clear or refresh it.
     inline fun updateDeliveryChoice(effect: () -> Unit) {
-        if (this !is Plan || shopper == null) effect()
+        if (this !is Plan || shopper == null || shopper.shopperCart) effect()
     }
 
     internal class Plan private constructor(val words: String, private val binding: GroceryIntentSelection,
         val shopper: GroceryIntentSelection.Enabled? = null) : AddressNext() {
         fun isCurrent(selection: GroceryIntentSelection): Boolean = binding == selection
         fun revised(words: String): Plan {
-            check(shopper == null)
-            return Plan(words, binding)
+            check(shopper == null || shopper.shopperCart && words == this.words)
+            return Plan(words, binding, shopper)
         }
 
         companion object {
@@ -3243,7 +3243,7 @@ class SwiggyVoiceOrderCoordinator internal constructor(
         val request = shopperSession.begin(next.words, address.id, grant.provider.requestValue,
             consentVersion, grant.revision, monotonicNow()) ?: return cancel()
         standardPlanAddress = address.id
-        stepDialog.show(SwiggyStepScreen("Your list", "Finding your items", "Nothing will be added.", "", cancel = cancel))
+        stepDialog.show(SwiggyStepScreen("Your list", "Finding your items", "Nothing has been added.", "", cancel = cancel))
         BetaTelemetry.instance?.logEvent("shopper_preview_started")
         SwiggyMcpClient.shopperPreview(activity, request) { result ->
             onUi(id) {
@@ -3265,9 +3265,64 @@ class SwiggyVoiceOrderCoordinator internal constructor(
                     if (result.reconnectRequired) onReconnectRequired()
                     finish(id, shopperFailureHint(result), previewReference = ref)
                 }
-                else presentShopperPreview(id, address, next, (result as SwiggyMcpResult.Success).value)
+                else {
+                    val picks = (result as SwiggyMcpResult.Success).value
+                    if (BuildConfig.BETA_OPEN_TEST_SHOPPER && current.shopperCart)
+                        planShopperCart(id, address, next, picks.cartDraft(request, current))
+                    else presentShopperPreview(id, address, next, picks)
+                }
             }
         }
+    }
+
+    private fun planShopperCart(id: Long, address: SwiggyAddress, next: AddressNext.Plan,
+                                draft: ShopperPreviewReceipt.ShopperCartDraft) {
+        val flight = draft.request.requestId
+        standardPlanSent = draft.request.sentMs
+        standardPlanFlight = flight
+        learningBasket = BasketLearning.uuid()
+        val cancel = { cancelAndDismiss(id, "Your list is saved. Nothing was added.") }
+        fun receive(plan: SwiggyMcpClient.CartPlan?, error: SwiggyMcpResult.Failure?) {
+            if (standardPlanFlight != flight || !standardPlanCurrent(id, next)) return
+            standardPlanFlight = null
+            val now = monotonicNow()
+            if (standardPlanAddress != address.id || selectedAddressId != address.id || selectedAddressNeedsRevalidation ||
+                !isRememberedSwiggyAddressFresh(selectedAddressAtElapsedRealtime, now, ADDRESS_CONFIRMATION_TTL_MS) ||
+                !SwiggyServerBasketBinding.withinTtl(standardPlanSent, 90, now)) return cancel()
+            if (error != null) {
+                BetaTelemetry.instance?.logEvent("shopper_cart_plan_failed", mapOf("reason" to
+                    if (error.cartPlanUnchanged) "unchanged" else "backend_failure"))
+                if (error.cartPlanUnchanged && !error.reconnectRequired) {
+                    stepDialog.show(SwiggyStepScreen("Cart unchanged", "No new items were added",
+                        "Swiggy proposed no changes. Check what is already in your cart before you order.",
+                        "Nothing has been ordered.", primary = SwiggyStepAction("Check my current cart") {
+                            if (standardPlanCurrent(id, next)) {
+                                completeAndDismiss(id, "Your cart was not changed.")
+                                onCheckoutRequested(address.id)
+                            }
+                        }, secondary = SwiggyStepAction("Done", cancel), cancel = cancel))
+                } else fail(id, error)
+                return
+            }
+            val receipt = runCatching { StandardCartReceipt.fromShopperCart(draft, plan) }.getOrNull()
+            if (receipt == null || plan != null && !receipt.fresh(standardPlanSent, now, System.currentTimeMillis()/1000)) {
+                BetaTelemetry.instance?.logEvent("shopper_cart_plan_failed", mapOf("reason" to "cart_mismatch"))
+                finish(id, "I couldn’t verify these items in your current cart. Check your list again. Nothing was added.")
+                return
+            }
+            BetaTelemetry.instance?.logEvent("shopper_cart_review", mapOf("item_count" to draft.targets.size))
+            BasketLearning.send(activity, BasketEvent.review(learningBasket, flight, null))
+            presentStandardReceipt(id, address, next, flight, receipt)
+        }
+        if (draft.targets.isEmpty()) return receive(null, null)
+        stepDialog.show(SwiggyStepScreen("Your list", "Checking your Swiggy cart",
+            "I’ll show you the changes before adding anything.", "", cancel = cancel))
+        planCartRequest(address.id, draft.targets) { result -> onUi(id) {
+            when (result) {
+                is SwiggyMcpResult.Success -> receive(result.value, null)
+                is SwiggyMcpResult.Failure -> receive(null, result)
+            }
+        } }
     }
 
     private fun presentShopperPreview(id: Long, address: SwiggyAddress, next: AddressNext.Plan,
@@ -3355,7 +3410,11 @@ class SwiggyVoiceOrderCoordinator internal constructor(
                 SwiggyStepRow(title="Your list",detail=next.words,action=SwiggyStepAction("Edit your list",edit)),
                 selectedRows.takeIf { it.isNotEmpty() }?.let { selected ->
                     SwiggyStepRow(title="Estimated price of items to add",detail=showSwiggyRupees(selected
-                        .sumOf { it.offer!!.units * it.offer.price }) +
+                        .sumOf { row ->
+                            val o = row.offer!!
+                            val before = if (receipt.shopperCart) plan?.snapshot?.existingItems?.find { it.spinId == o.spin }?.quantity ?: 0 else 0
+                            (o.units - before).coerceAtLeast(0) * o.price
+                        }) +
                         " at the listed prices. This is not a checkout total or price guarantee.")
                 }) + itemRows + if(receipt.editProof!=null) listOf(instructionRow) else emptyList()
             if (plan == null || !plan.cartMutationEnabled) {
@@ -3368,7 +3427,7 @@ class SwiggyVoiceOrderCoordinator internal constructor(
             standardPlanReviewId = flight
             val request = SwiggyCartReviewRequest.fromStandardPlan(receipt)
             // One grouped confirmation for the selected packs, prices and any omitted rows.
-            intentReviewGate.prepare(listOf("Review all pack amounts and any unselected items."))
+            intentReviewGate.prepare(if (receipt.shopperCart) emptyList() else listOf("Review all pack amounts and any unselected items."))
             showFinalCartReview(id,address,request,plan,rows,onChangeAddress={
                 if (validReview()) {
                     val fresh = ++operationGeneration
@@ -4014,13 +4073,16 @@ class SwiggyVoiceOrderCoordinator internal constructor(
         val proposals = request.quantityProposals
         reviewedRequest = request
         val addressConfirmation = swiggySpokenAddressConfirmation(address)
+        val shopping = (request.origin as? SwiggyCartReviewOrigin.StandardPlan)?.receipt?.takeIf { it.shopperCart }
+        val omitted = shopping?.rows?.count { it.status != "selected" } ?: 0
         stepDialog.show(SwiggyStepScreen(
             eyebrow = "Step 4 of 4 · Review",
-            title = "Please check these cart changes",
+            title = if (shopping != null) "Check your groceries" else "Please check these cart changes",
             message = "$addressConfirmation ${addressLocationNotice(address)} " + activity.getString(
                 if (swiggyCartStartsEmpty(plan)) R.string.swiggy_step_review_empty else R.string.swiggy_step_review_existing,
             ),
-            caption = if (proposals.isEmpty()) "Review everything together. Nothing has been added yet." else
+            caption = if (omitted > 0) "$omitted not selected. Only items marked To add will change." else
+                if (proposals.isEmpty()) "Review everything together. Nothing has been added yet." else
                 "${proposals.size} requests use a pack amount Beta suggested — please check those. Nothing has been added yet.",
             rows = rows,
             safetyNote = "${activity.getString(R.string.swiggy_keep_closed_warning)} Check the suggested brands and packs together. Use Change only if needed. ${activity.getString(R.string.swiggy_step_no_checkout)}",
@@ -4050,7 +4112,8 @@ class SwiggyVoiceOrderCoordinator internal constructor(
             ),
             jumpToQuantityAcknowledgement = proposals.isNotEmpty() && request.requestedItems.size > 5,
             primary = groceryIntentCartReviewAction(
-                ordinaryLabel = if (swiggyCartStartsEmpty(plan)) "Add ${plan.changes.size} lines to cart"
+                ordinaryLabel = if (shopping != null) "Add ${if (omitted > 0) "only " else ""}${plan.changes.size} ${if (plan.changes.size == 1) "item" else "items"} to cart"
+                    else if (swiggyCartStartsEmpty(plan)) "Add ${plan.changes.size} lines to cart"
                 else "Apply ${plan.changes.size} cart changes",
                 gate = intentReviewGate,
                 isCurrent = { isCurrent(operationId) && !mutationInFlight },
@@ -4411,6 +4474,12 @@ class SwiggyVoiceOrderCoordinator internal constructor(
         if (!beforeApply()) {
             clearPendingCartReview()
             finish(operationId, "Beta could not safely save the change of state on this phone. Nothing was added. Please try your list again.")
+            return
+        }
+        // The host hook can run text watchers synchronously. Never send a cancelled operation.
+        if (!isCurrent(operationId) || !hostResumed || activity.isFinishing || activity.isDestroyed) {
+            clearPendingCartReview()
+            if (isCurrent(operationId)) cancelAndDismiss(operationId, "Cancelled. Nothing was added.")
             return
         }
         BetaTelemetry.instance?.logEvent("cart_apply_started", mapOf("item_count" to selected.size))

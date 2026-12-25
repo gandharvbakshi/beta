@@ -1,5 +1,13 @@
 # Beta Play Console Submission Guide
 
+## December 25, 2026 — 0.3.7 (24) Open Testing only
+
+Use version 23 flags plus enabled checkout. AI matching stays read-only;
+the existing cart and checkout service alone executes user-confirmed actions.
+New consent is specific to the shopping flow. No new permissions or analytics
+fields containing shopping data. Verify both listings, hosted privacy policy,
+the bundle digest and the beta track. Publication and approval are distinct.
+
 ## December 25, 2026 — 0.3.6 (23) Open Testing only
 
 Use the version 22 release flags. GET on the existing isolated preview URL

@@ -7,7 +7,7 @@ internal fun canContinueShopping(saved: GroceryIntentSelection, offer: GroceryIn
     when (saved) {
         GroceryIntentSelection.Disabled -> offer == null
         GroceryIntentSelection.Unavailable -> false
-        is GroceryIntentSelection.Enabled -> saved.shopperPick && saved.mode == offer
+        is GroceryIntentSelection.Enabled -> saved.shopperCart && saved.mode == offer
     }
 
 enum class GroceryIntentProvider(val requestValue: String) {
@@ -42,11 +42,14 @@ internal sealed interface GroceryIntentSelection {
         val revision: Long = 0L,
         val shopperPreview: Boolean = false,
         val shopperPick: Boolean = false,
+        // Local authority to request a native cart plan, never to apply it.
+        val shopperCart: Boolean = false,
     ) : GroceryIntentSelection {
         init {
             require(mode != GroceryIntentPreferences.Mode.OFF)
             require(contract != GroceryIntentContract.INTERPRETED || mode != GroceryIntentPreferences.Mode.AUTO)
             require(!shopperPick || shopperPreview)
+            require(!shopperCart || shopperPick)
         }
         val shopperConsentVersion: String? get() = if (shopperPreview) shopperConsentForBuild(shopperPick) else null
         val provider: GroceryIntentProvider
@@ -166,7 +169,7 @@ object GroceryIntentPreferences {
                 it != Mode.OFF && it != Mode.AUTO && encodeOpenTestingChoice(it) == storedValue
             } ?: return GroceryIntentSelection.Unavailable
             return GroceryIntentSelection.Enabled(mode, GroceryIntentContract.INTERPRETED,
-                shopperPreview = true, shopperPick = true)
+                shopperPreview = true, shopperPick = true, shopperCart = true)
         }
 
         if (shopperPreview) {
@@ -229,7 +232,7 @@ object GroceryIntentPreferences {
         "private|${shopperConsentForBuild(shopperPick)}|${mode.storedValue}"
 
     internal fun encodeOpenTestingChoice(mode: Mode): String =
-        "open-test|${ShopperPreviewSession.PICK_CONSENT}|${mode.storedValue}"
+        "open-test|cart-review-v1|${ShopperPreviewSession.PICK_CONSENT}|${mode.storedValue}"
 
     internal fun savePreviewChoice(context: Context, mode: Mode): Boolean {
         if (mode == Mode.OFF || mode == Mode.AUTO) return false

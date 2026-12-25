@@ -1601,7 +1601,7 @@ object SwiggyMcpClient {
         return basis
     }
 
-    private fun cartSnapshotItems(value: JsonValue?): List<CartPlanItem> {
+    internal fun cartSnapshotItems(value: JsonValue?): List<CartPlanItem> {
         val array = value as? JsonValue.Arr ?: error("Incomplete cart snapshot")
         val rows = array.items.map { item ->
             val row = item as? JsonValue.Obj ?: error("Invalid cart snapshot item")

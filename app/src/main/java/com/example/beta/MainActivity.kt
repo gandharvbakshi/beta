@@ -144,7 +144,9 @@ class MainActivity : ComponentActivity() {
             if (currentText != lastComposerText) {
                 lastComposerText = currentText
                 if (preserveStandardComposerWords(this)) pendingLocationSwiggyInstruction = null
-                if (::swiggyOrderCoordinator.isInitialized) swiggyOrderCoordinator.onStandardDraftChanged(currentText)
+                // The confirmed Add clears its own composer synchronously. That is not a shopper edit.
+                if (::swiggyOrderCoordinator.isInitialized && !(draftPersistenceBlocked && currentText.isEmpty()))
+                    swiggyOrderCoordinator.onStandardDraftChanged(currentText)
                 if (retainedSwiggyOrderStatus) {
                     retainedSwiggyOrderStatus = false
                     orderInputStatus.setText(R.string.order_input_help)

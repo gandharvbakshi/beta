@@ -8,7 +8,8 @@ class ShopperPreviewSessionTest {
         val offer = SwiggyMcpClient.parseShopperOffer("""{"provider":"deepseek","consentVersion":"shopper-pick-v3"}""")
         assertEquals(GroceryIntentPreferences.Mode.DEEPSEEK, offer)
         val approved = GroceryIntentSelection.Enabled(requireNotNull(offer), GroceryIntentContract.INTERPRETED,
-            shopperPreview = true, shopperPick = true)
+            shopperPreview = true, shopperPick = true, shopperCart = true)
+        assertFalse(canContinueShopping(approved.copy(shopperCart = false), offer))
         assertTrue(canContinueShopping(approved, offer))
         assertFalse(canContinueShopping(approved, null))
         assertFalse(canContinueShopping(approved, GroceryIntentPreferences.Mode.GEMINI))
@@ -229,6 +230,7 @@ class ShopperPreviewSessionTest {
         for (mode in listOf(GroceryIntentPreferences.Mode.GEMINI, GroceryIntentPreferences.Mode.OPENAI,
                 GroceryIntentPreferences.Mode.DEEPSEEK)) {
             for (old in listOf(
+                "open-test|shopper-pick-v3|${mode.storedValue}",
                 mode.storedValue,
                 GroceryIntentPreferences.encodeInterpretedDevelopmentChoice(mode),
                 GroceryIntentPreferences.encodeShopperChoice(mode),
@@ -239,6 +241,7 @@ class ShopperPreviewSessionTest {
             assertEquals(mode.storedValue, grant.provider.requestValue)
             assertEquals(GroceryIntentContract.INTERPRETED, grant.contract)
             assertTrue(grant.shopperPreview && grant.shopperPick)
+            assertTrue(grant.shopperCart)
             assertEquals(ShopperPreviewSession.PICK_CONSENT, grant.shopperConsentVersion)
         }
     }

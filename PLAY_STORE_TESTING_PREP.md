@@ -1,5 +1,14 @@
 # Beta Play and Live Testing Preparation
 
+## 0.3.7 (24) Open Testing
+
+Test a fresh opt-in and upgrade from the old display-only choice. Confirm a
+decline stays off. Use a synthetic existing cart with an unchanged item, a
+partial quantity and an unmatched request. No write before Add. Verify the
+signed proposed cart, exact SKU and target counts, expiry, stale callbacks,
+no duplicate write and the full separate order screen. Use simulated checkout
+only. On an enrolled device, verify the cart readback before claiming live success.
+
 ## 0.3.6 (23) Open Testing
 
 Check first use, a saved approval, a saved refusal, a different prior provider,

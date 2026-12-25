@@ -57,7 +57,16 @@ tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
     outputs.doNotCacheIf("Offline replay tests consume local files and update reports") { hasOfflineReplay.get() }
 }
 
+// These two UI fixtures launch an activity which deliberately exists only in debug.
+tasks.withType<org.jetbrains.kotlin.gradle.tasks.KotlinCompile>().configureEach {
+    if (name == "compileReleaseAndroidTestKotlin") {
+        exclude("**/GroceryIntentScopedRecoveryViewTest.kt", "**/PublicMatchingSettingsDialogTest.kt")
+    }
+}
+
 android {
+    // Exercise the real release-only shopper switches with synthetic HTTP on a disposable emulator.
+    if (providers.gradleProperty("testOpenShopperRelease").orNull == "true") testBuildType = "release"
     namespace = "com.example.beta"
     compileSdk = 36
 
@@ -94,8 +103,9 @@ android {
     val releaseBackendUrl = configValue("BETA_BACKEND_RELEASE_URL", hostedBackendDefault)
     val openShopper = configValue("BETA_OPEN_TEST_SHOPPER", "false").equals("true", true)
     if (openShopper) require(releaseBackendUrl == hostedBackendDefault && intentInterpretedEnabled &&
-        !publicOpenAiEnabled && configValue("BETA_STANDARD_CART_PLAN_ENABLED", "false").equals("false", true)) {
-        "Open Testing requires standard shopping plus the independent review-only contract."
+        !publicOpenAiEnabled && configValue("BETA_STANDARD_CART_PLAN_ENABLED", "false").equals("false", true) &&
+        configValue("BETA_SWIGGY_CHECKOUT_ENABLED", "true").equals("true", true)) {
+        "Open Testing requires native cart planning and checkout with independent AI suggestions."
     }
 
     androidComponents.onVariants { variant ->
@@ -138,8 +148,8 @@ android {
         applicationId = "live.betaapp.android"
         minSdk = 33
         targetSdk = 36
-        versionCode = configIntValue("BETA_VERSION_CODE", 21)
-        versionName = configValue("BETA_VERSION_NAME", "0.3.4")
+        versionCode = configIntValue("BETA_VERSION_CODE", 24)
+        versionName = configValue("BETA_VERSION_NAME", "0.3.7")
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
