@@ -306,7 +306,7 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         BasketLearning.retry(applicationContext)
         BetaTelemetry.instance?.onAppResume()
-        refreshSwiggyConnectionStatus(resumePendingOrder = false)
+        if (!swiggyOrderCoordinator.hasShopperDraft()) refreshSwiggyConnectionStatus(resumePendingOrder = false)
         val checkoutActive = swiggyCheckoutCoordinator.onResume()
         if (!swiggyOrderCoordinator.onHostResumed(checkoutActive)) maybeShowFeedbackPrompt()
     }
@@ -1163,8 +1163,10 @@ class MainActivity : ComponentActivity() {
         swiggyLocationPrompt = null
         if (::swiggyOrderCoordinator.isInitialized) {
             if (reason == "activity_destroyed" && isChangingConfigurations) swiggyOrderCoordinator.detachForConfigurationChange()
-            else swiggyOrderCoordinator.cancel()
-            swiggyOrderCoordinator.requireRememberedAddressRevalidation()
+            else {
+                swiggyOrderCoordinator.cancel()
+                swiggyOrderCoordinator.requireRememberedAddressRevalidation()
+            }
         }
         Log.i("BetaAgent", "SWIGGY_MCP_PENDING_WORK_CANCELLED reason=$reason")
     }

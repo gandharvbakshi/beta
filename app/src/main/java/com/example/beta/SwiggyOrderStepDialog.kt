@@ -239,8 +239,15 @@ internal class SwiggyOrderStepDialog(private val activity: Activity) {
                 WindowManager.LayoutParams.MATCH_PARENT,
             )
         }
-        scroll.post { scroll.scrollTo(0, 0) }
+        restoreReviewPosition(0)
         if (!retryableActions) title.announceForAccessibility("${screen.eyebrow}. ${screen.title}")
+    }
+
+    fun reviewPosition() = scroll.scrollY
+
+    fun restoreReviewPosition(y: Int) {
+        val epoch = activeEpoch
+        scroll.post { if (activeEpoch == epoch && dialog.isShowing) scroll.scrollTo(0, y) }
     }
 
     fun dismiss() {
@@ -715,7 +722,6 @@ internal class SwiggyOrderStepDialog(private val activity: Activity) {
         row.changeField?.let { field->container.addView(field.create(activity,{epoch==activeEpoch && dialog.isShowing}){pending->
             pendingChangeEpoch=if(pending)epoch else 0L;updatePrimaryEnabled(epoch)
         }) }
-        row.reportField?.let { field->container.addView(field.create(activity){epoch==activeEpoch && dialog.isShowing}) }
         val group=mutableListOf<Button>()
         fun addRowAction(action: SwiggyStepAction, primary: Boolean) {
             container.addView(Button(activity).apply {
@@ -748,6 +754,7 @@ internal class SwiggyOrderStepDialog(private val activity: Activity) {
         }
         row.action?.let { addRowAction(it, true) }
         row.secondaryAction?.let { addRowAction(it, false) }
+        row.reportField?.let { field->container.addView(field.create(activity){epoch==activeEpoch && dialog.isShowing}) }
         return container
     }
 

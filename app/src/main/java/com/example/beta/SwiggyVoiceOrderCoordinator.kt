@@ -1329,7 +1329,20 @@ class SwiggyVoiceOrderCoordinator internal constructor(
     internal class RecoveryDraftHolder : androidx.lifecycle.ViewModel() {
         var checkpoint: RecoveryCheckpoint? = null
         var scoped: ScopedRecoveryCheckpoint? = null
+        var shopper: ReviewedShopperDraft? = null
     }
+    // A display draft only. Never retain a signed plan, approval, Activity, or pending call.
+    internal class ReviewedShopperDraft(
+        val address: SwiggyAddress, val addressAt: Long, val next: AddressNext.Plan,
+        val basket: String, var draft: ShopperPreviewReceipt.ShopperCartDraft,
+    ) {
+        var scroll = 0
+        var editing: Int? = null
+        var text = ""
+        var changedFrom: String? = null
+        var edited = false
+    }
+    private var shopperReview: ReviewedShopperDraft? = null
     internal data class ScopedRecoveryCheckpoint(
         val record: GroceryIntentRecoveryRecord, val quote: GroceryIntentReviewV2Quote,
         val text: String, val provider: GroceryIntentProvider, val quotes: List<GroceryIntentReviewV2Quote>,
@@ -1351,6 +1364,7 @@ class SwiggyVoiceOrderCoordinator internal constructor(
     }
 
     private fun clearDraft() {
+        shopperReview = null
         shopperSession.invalidate()
         standardPlanNext = null
         standardPlanFlight = null
@@ -2139,6 +2153,7 @@ class SwiggyVoiceOrderCoordinator internal constructor(
     fun cancel(): Boolean = cancelInternal(preservePausedRecovery = false)
 
     private fun clearPausedRecovery() {
+        retainedRecovery.shopper = null
         pausedRecovery = null
         retainedRecovery.checkpoint = null
         retainedRecovery.scoped = null
@@ -2203,6 +2218,7 @@ class SwiggyVoiceOrderCoordinator internal constructor(
     }
 
     private fun forgetAddressForSelection() {
+        retainedRecovery.shopper = null
         selectedAddressId = null
         selectedAddressAtElapsedRealtime = 0L
         selectedAddressNeedsRevalidation = false
@@ -2211,6 +2227,7 @@ class SwiggyVoiceOrderCoordinator internal constructor(
 
     /** Keep the local choice through auth/network recovery, never treat it as fresh consent. */
     fun requireRememberedAddressRevalidation() {
+        retainedRecovery.shopper = null
         if (!mutationInFlight && (countedShelfFlow != null || standardServerFlow != null || standardPlanNext != null)) cancel()
         if (selectedAddressId != null) selectedAddressNeedsRevalidation = true
     }
@@ -2218,6 +2235,10 @@ class SwiggyVoiceOrderCoordinator internal constructor(
     fun isMutationInFlight(): Boolean = mutationInFlight
 
     fun isActive(): Boolean = running || mutationInFlight
+
+    // The basket re-plan checks the authenticated cart itself. A parallel
+    // home-screen status probe must not race it and dismiss a valid review.
+    fun hasShopperDraft(): Boolean = shopperReview != null || retainedRecovery.shopper != null
 
     /** Detects Beta leaving the foreground, not which other app the user opened. */
     fun onHostPaused() {
@@ -2230,6 +2251,11 @@ class SwiggyVoiceOrderCoordinator internal constructor(
             interruptedDuringRequest = true
         } else if (running) {
             preparationInterrupted = true
+            shopperReview?.let { state ->
+                if (state.editing == null && standardPlanReceipt != null && standardPlanFlight == null)
+                    state.scroll = stepDialog.reviewPosition()
+                retainedRecovery.shopper = state
+            }
             scopedRecovery?.let { session ->
                 session.checkpoint()
                 scopedProvider?.takeIf { session.hasChanges || session.kind == GroceryIntentEditKind.WHOLE_MESSAGE }?.let { provider ->
@@ -2256,8 +2282,28 @@ class SwiggyVoiceOrderCoordinator internal constructor(
         }
         if (running) return true
         if (pendingCartStore.isPending()) {
+            retainedRecovery.shopper = null
             checkPendingCartOnReturn()
             return true
+        }
+        retainedRecovery.shopper?.let { saved ->
+            retainedRecovery.shopper = null
+            if (standardBindingMatches(saved.next) && !selectedAddressNeedsRevalidation &&
+                (selectedAddressId == null || selectedAddressId == saved.address.id) &&
+                isRememberedSwiggyAddressFresh(saved.addressAt, monotonicNow(), ADDRESS_CONFIRMATION_TTL_MS)) {
+                preparationInterrupted = false
+                selectedAddressId = saved.address.id
+                selectedAddressAtElapsedRealtime = saved.addressAt
+                standardPlanNext = saved.next
+                standardPlanAddress = saved.address.id
+                running = true
+                shopperReview = saved
+                learningBasket = saved.basket
+                val id = ++operationGeneration
+                if (saved.editing != null) showShopperEditor(id, saved)
+                else refreshShopperReview(id, saved)
+                return true
+            }
         }
         val retainedScoped = retainedRecovery.scoped
         val savedScoped = recoveryStore.loadRecovery()
@@ -3184,6 +3230,7 @@ class SwiggyVoiceOrderCoordinator internal constructor(
 
     /** Changing the composer invalidates the submitted revision even when its replacement is later undone. */
     internal fun onStandardDraftChanged(words: String) {
+        if (retainedRecovery.shopper?.next?.words?.let { it != words } == true) retainedRecovery.shopper = null
         if (!mutationInFlight && (standardServerFlow?.let { it.words != words } == true ||
                 standardPlanNext?.let { it.words != words } == true)) {
             cancelAndDismiss(operationGeneration, "Your list changed. Review it again when you're ready.")
@@ -3233,15 +3280,20 @@ class SwiggyVoiceOrderCoordinator internal constructor(
         } }
     }
 
-    private fun fetchShopperPreview(id: Long, address: SwiggyAddress, next: AddressNext.Plan, grant: GroceryIntentSelection.Enabled) {
+    private fun fetchShopperPreview(id: Long, address: SwiggyAddress, next: AddressNext.Plan, grant: GroceryIntentSelection.Enabled,
+                                    edit: ReviewedShopperDraft? = null) {
         if (!standardPlanCurrent(id, next) || !grant.shopperPreview) return
+        val words = edit?.text?.trim() ?: next.words
+        val index = edit?.editing
         val cancel = {
             BetaTelemetry.instance?.logEvent("shopper_preview_cancelled")
             cancelAndDismiss(id, "Your list is saved. Nothing was added.")
         }
         val consentVersion = grant.shopperConsentVersion ?: return cancel()
-        val request = shopperSession.begin(next.words, address.id, grant.provider.requestValue,
-            consentVersion, grant.revision, monotonicNow()) ?: return cancel()
+        val request = shopperSession.begin(words, address.id, grant.provider.requestValue,
+            consentVersion, grant.revision, monotonicNow(), index?.let { edit.draft.editContext(it) })
+            ?: return if (edit != null) showShopperEditor(id, edit, "Please describe one replacement.") else cancel()
+        if (edit != null) BasketLearning.send(activity, BasketEvent.requested(learningBasket, request.requestId))
         standardPlanAddress = address.id
         stepDialog.show(SwiggyStepScreen("Your list", "Finding your items", "Nothing has been added.", "", cancel = cancel))
         BetaTelemetry.instance?.logEvent("shopper_preview_started")
@@ -3250,7 +3302,7 @@ class SwiggyVoiceOrderCoordinator internal constructor(
                 val now = monotonicNow()
                 if (!standardPlanCurrent(id, next)) return@onUi
                 val current = readIntentSelection() as? GroceryIntentSelection.Enabled
-                if (current?.shopperPreview != true || !shopperSession.take(request, next.words, standardPlanAddress.orEmpty(),
+                if (current?.shopperPreview != true || !shopperSession.take(request, words, standardPlanAddress.orEmpty(),
                         current.provider.requestValue, current.shopperConsentVersion, current.revision, now) ||
                     !isRememberedSwiggyAddressFresh(request.sentMs, now, ADDRESS_CONFIRMATION_TTL_MS)) {
                     BetaTelemetry.instance?.logEvent("shopper_preview_expired")
@@ -3262,25 +3314,93 @@ class SwiggyVoiceOrderCoordinator internal constructor(
                         if (result.reconnectRequired) "reconnect_required" else "backend_failure"))
                     val ref = java.security.MessageDigest.getInstance("SHA-256").digest(request.requestId.toByteArray())
                         .take(6).joinToString("") { "%02x".format(it) }
+                    if (edit != null && !result.reconnectRequired)
+                        return@onUi showShopperEditor(id, edit, shopperFailureHint(result) + " Help code: " + ref)
                     if (result.reconnectRequired) onReconnectRequired()
                     finish(id, shopperFailureHint(result), previewReference = ref)
                 }
                 else {
                     val picks = (result as SwiggyMcpResult.Success).value
-                    if (BuildConfig.BETA_OPEN_TEST_SHOPPER && current.shopperCart)
-                        planShopperCart(id, address, next, picks.cartDraft(request, current))
-                    else presentShopperPreview(id, address, next, picks)
+                    if (edit != null && index != null) {
+                        if (edit !== shopperReview || edit.editing != index || !current.shopperCart) return@onUi cancel()
+                        val updated = runCatching { edit.draft.revise(index, picks.cartDraft(request, current)) }.getOrNull()
+                        if (updated == null) return@onUi showShopperEditor(id, edit,
+                            "I couldn’t confirm one different item. Try a brand, size or different description. Your other items are saved.")
+                        reviseShopperRow(id, edit, updated)
+                    } else if (BuildConfig.BETA_OPEN_TEST_SHOPPER && current.shopperCart) {
+                        learningBasket = BasketLearning.uuid()
+                        val draft = picks.cartDraft(request, current)
+                        shopperReview = ReviewedShopperDraft(address, selectedAddressAtElapsedRealtime, next, learningBasket, draft)
+                        refreshShopperReview(id, requireNotNull(shopperReview))
+                    } else presentShopperPreview(id, address, next, picks)
                 }
             }
         }
     }
 
+    private fun showShopperEditor(id: Long, state: ReviewedShopperDraft, hint: String? = null) {
+        val index = state.editing ?: return
+        val row = state.draft.lines[index]
+        val grant = state.next.shopper ?: return
+        fun current() = shopperReview === state && state.editing == index && standardPlanCurrent(id, state.next)
+        if (!current()) return
+        standardPlanReceipt = null
+        standardPlanReviewId = null
+        val keep = {
+            if (current()) {
+                state.editing = null
+                state.text = ""
+                refreshShopperReview(id, state)
+            }
+        }
+        val name = row.offer?.let { it.name + " · " + it.pack + " × " + it.units } ?: row.source
+        val speak: ((String?) -> Unit) -> Unit = { fill ->
+            onScopedVoiceRequested { spoken ->
+                // Android may have paused us for the microphone permission.
+                // Deliver to this exact row, never to a different or closed editor.
+                if (state.editing == index && (shopperReview === state || retainedRecovery.shopper === state)) {
+                    if (!spoken.isNullOrBlank()) state.text = spoken.take(320)
+                    if (current()) fill(spoken)
+                    else if (hostResumed && shopperReview === state) showShopperEditor(operationGeneration, state,
+                        if (spoken.isNullOrBlank()) "I didn’t hear a replacement. Type it or try again." else null)
+                }
+            }
+        }
+        val field = BasketChangeField(speak, name, state.text, { if (current()) state.text = it }) { text ->
+            if (current()) {
+                state.text = text
+                fetchShopperPreview(id, state.address, state.next, grant, state)
+            }
+        }
+        stepDialog.show(SwiggyStepScreen("Your basket", "Change item",
+            hint ?: "Only this item will change. Tell me what you want instead, including the quantity.",
+            "", rows = listOf(SwiggyStepRow("Replacing", name, changeField = field)),
+            secondary = SwiggyStepAction("Keep my original choice", keep), cancel = keep))
+    }
+
+    private fun reviseShopperRow(id: Long, state: ReviewedShopperDraft, revised: ShopperPreviewReceipt.ShopperCartDraft) {
+        state.changedFrom = state.draft.request.requestId
+        state.draft = revised
+        state.edited = true
+        state.editing = null
+        state.text = ""
+        refreshShopperReview(id, state)
+    }
+
+    private fun refreshShopperReview(id: Long, state: ReviewedShopperDraft) {
+        if (shopperReview !== state || !standardPlanCurrent(id, state.next)) return
+        state.draft = state.draft.forNewPlan(monotonicNow())
+        planShopperCart(id, state.address, state.next, state.draft)
+    }
+
     private fun planShopperCart(id: Long, address: SwiggyAddress, next: AddressNext.Plan,
                                 draft: ShopperPreviewReceipt.ShopperCartDraft) {
         val flight = draft.request.requestId
+        val state = shopperReview ?: return
+        standardPlanReceipt = null
+        standardPlanReviewId = null
         standardPlanSent = draft.request.sentMs
         standardPlanFlight = flight
-        learningBasket = BasketLearning.uuid()
         val cancel = { cancelAndDismiss(id, "Your list is saved. Nothing was added.") }
         fun receive(plan: SwiggyMcpClient.CartPlan?, error: SwiggyMcpResult.Failure?) {
             if (standardPlanFlight != flight || !standardPlanCurrent(id, next)) return
@@ -3301,7 +3421,14 @@ class SwiggyVoiceOrderCoordinator internal constructor(
                                 onCheckoutRequested(address.id)
                             }
                         }, secondary = SwiggyStepAction("Done", cancel), cancel = cancel))
-                } else fail(id, error)
+                } else if (error.reconnectRequired) fail(id, error)
+                else {
+                    stepDialog.show(SwiggyStepScreen("Your basket", "I couldn’t check the cart",
+                        "Your choices are saved. Nothing has been added.", "",
+                        rows = draft.lines.map { SwiggyStepRow(it.source, it.offer?.name) },
+                        primary = SwiggyStepAction("Check again") { refreshShopperReview(id, state) },
+                        secondary = SwiggyStepAction("Back to my list", cancel), cancel = cancel))
+                }
                 return
             }
             val receipt = runCatching { StandardCartReceipt.fromShopperCart(draft, plan) }.getOrNull()
@@ -3311,12 +3438,15 @@ class SwiggyVoiceOrderCoordinator internal constructor(
                 return
             }
             BetaTelemetry.instance?.logEvent("shopper_cart_review", mapOf("item_count" to draft.targets.size))
-            BasketLearning.send(activity, BasketEvent.review(learningBasket, flight, null))
+            BasketLearning.send(activity, BasketEvent.review(learningBasket, flight, state.changedFrom))
+            state.changedFrom = null
             presentStandardReceipt(id, address, next, flight, receipt)
+            stepDialog.restoreReviewPosition(state.scroll)
         }
         if (draft.targets.isEmpty()) return receive(null, null)
         stepDialog.show(SwiggyStepScreen("Your list", "Checking your Swiggy cart",
-            "I’ll show you the changes before adding anything.", "", cancel = cancel))
+            "I’ll show you the changes before adding anything.", "",
+            rows = draft.lines.map { SwiggyStepRow(it.source, it.offer?.name) }, cancel = cancel))
         planCartRequest(address.id, draft.targets) { result -> onUi(id) {
             when (result) {
                 is SwiggyMcpResult.Success -> receive(result.value, null)
@@ -3397,8 +3527,23 @@ class SwiggyVoiceOrderCoordinator internal constructor(
                 changeField=BasketChangeField(onScopedVoiceRequested) { instruction ->
                     if(validReview()) reviseStandardReceipt(id,address,next,flight,receipt,instruction)
                 })
+            val state = shopperReview?.takeIf { receipt.shopperCart && it.draft.request.requestId == flight }
             val itemRows=receipt.itemReviewRows().mapIndexed { i,row ->
-                if(receipt.rows[i].offer==null) row else row.copy(reportField=BasketReportField(receipt.rows[i].offer!!.name){reason->
+                val editable = if (state == null) row else row.copy(
+                    action = SwiggyStepAction("Change item") {
+                        if (validReview()) {
+                            state.scroll = stepDialog.reviewPosition()
+                            state.editing = i
+                            showShopperEditor(id, state)
+                        }
+                    },
+                    secondaryAction = if (receipt.rows.size < 2) null else SwiggyStepAction("Remove from list") {
+                        if (validReview()) {
+                            state.scroll = stepDialog.reviewPosition()
+                            reviseShopperRow(id, state, state.draft.revise(i, null))
+                        }
+                    })
+                if(receipt.rows[i].offer==null) editable else editable.copy(reportField=BasketReportField(receipt.rows[i].offer!!.name){reason->
                         if(validReview()) BasketLearning.send(activity,BasketEvent.wrong(learningBasket,flight,i,reason),true){ok->
                             onUi(id){ announce(if(ok)"Thank you. Your report was sent. Your cart is unchanged."
                                 else "The report was not delivered yet. Your cart is unchanged.") }
@@ -3407,7 +3552,8 @@ class SwiggyVoiceOrderCoordinator internal constructor(
             }
             val selectedRows = receipt.rows.filter { it.status == "selected" }
             val rows = listOfNotNull(SwiggyStepRow(title="Delivery address",detail=address.label),
-                SwiggyStepRow(title="Your list",detail=next.words,action=SwiggyStepAction("Edit your list",edit)),
+                SwiggyStepRow(title=if (state?.edited == true) "Your original list" else "Your list",detail=next.words,
+                    action=SwiggyStepAction(if (state?.edited == true) "Edit original list" else "Edit your list",edit)),
                 selectedRows.takeIf { it.isNotEmpty() }?.let { selected ->
                     SwiggyStepRow(title="Estimated price of items to add",detail=showSwiggyRupees(selected
                         .sumOf { row ->
@@ -3437,7 +3583,10 @@ class SwiggyVoiceOrderCoordinator internal constructor(
                 }
             },onApply={ token ->
                 if (currentStandardReceipt(id,address.id,token) !== receipt) {
-                    cancelAndDismiss(id,"This cart review expired or changed. Please review the list again. Nothing was added.")
+                    if (state != null && validReview() && !receipt.fresh(standardPlanSent, monotonicNow(), System.currentTimeMillis()/1000)) {
+                        announce("Checking the cart again. Please review and tap Add again. Nothing was added.")
+                        refreshShopperReview(id, state)
+                    } else cancelAndDismiss(id,"This cart review expired or changed. Please review the list again. Nothing was added.")
                 } else {
                     learningApply=token to learningBasket
                     applyBoundPlan(id,token,address,request.requestedItems,

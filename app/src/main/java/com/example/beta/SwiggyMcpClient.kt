@@ -221,7 +221,7 @@ typealias SwiggyCallback<T> = (SwiggyMcpClient.SwiggyMcpResult<T>) -> Unit
 internal fun shopperFailureHint(error: SwiggyMcpClient.SwiggyMcpResult.Failure): String = when {
     error.reconnectRequired -> "Please reconnect Swiggy, then try your list again."
     error.httpCode == 422 -> "I couldn’t read the list. Please check the wording and try again."
-    error.httpCode == 429 -> "Please try again later. You can also shop without AI in Settings."
+    error.httpCode == 429 -> "Shopping is temporarily busy. Your list is saved. Please wait a few minutes, then try again."
     error.httpCode == 404 || error.httpCode == 409 ->
         "AI shopping isn’t available right now. To continue, choose Shop without AI in Settings → Help finding items."
     else -> "I couldn’t get suggestions. Check your connection and try again."
@@ -507,7 +507,8 @@ object SwiggyMcpClient {
     internal fun fetchShopperOffer(context: Context, callback: SwiggyCallback<GroceryIntentPreferences.Mode?>) {
         check(BuildConfig.BETA_OPEN_TEST_SHOPPER)
         executeJsonRequest(context, "GET", ShopperPreviewSession.PATH, callback = callback,
-            timeoutSeconds = 6, parser = ::parseShopperOffer)
+            // The opted-in shopper runs separately and may be cold on first use.
+            timeoutSeconds = 25, parser = ::parseShopperOffer)
     }
 
     internal fun parseShopperOffer(body: String): GroceryIntentPreferences.Mode? {
@@ -793,6 +794,7 @@ object SwiggyMcpClient {
         val body = JSONObject().put("instruction",request.words).put("addressId",request.address)
             .put("requestId",request.requestId).put("provider",request.provider)
             .put("consentVersion",request.consentVersion)
+        request.replacing?.let { body.put("replacing", it).put("priorUnits", request.priorUnits) }
         executeJsonRequest(context, "POST", ShopperPreviewSession.PATH, body.toString(), callback,
             parser = { ShopperPreviewReceipt.decode(it, request) }, timeoutSeconds = 75)
     }

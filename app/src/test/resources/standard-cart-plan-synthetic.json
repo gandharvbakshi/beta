@@ -1,0 +1,89 @@
+{
+  "version": "standard-cart-plan-v1",
+  "requestId": "38c9dac1-9a1f-472c-9999-1be742783f98",
+  "addressId": "home",
+  "rows": [
+    {
+      "source": "Guavas",
+      "status": "selected",
+      "reason": "matched",
+      "offer": {
+        "name": "Pink Guavas",
+        "pack": "500 g bag",
+        "cartUnits": 1,
+        "unitPricePaise": 4300,
+        "spinId": "s1",
+        "skuId": "k1"
+      }
+    },
+    {
+      "source": "two boxes of facial tissues",
+      "status": "not_matched",
+      "reason": "insufficient_evidence",
+      "offer": null
+    },
+    {
+      "source": "one bottle of dishwashing liquid",
+      "status": "selected",
+      "reason": "matched",
+      "offer": {
+        "name": "Lemon Dishwashing Liquid",
+        "pack": "500 ml bottle",
+        "cartUnits": 1,
+        "unitPricePaise": 4300,
+        "spinId": "s3",
+        "skuId": "k3"
+      }
+    }
+  ],
+  "plan": {
+    "existingItems": [
+      {
+        "spinId": "s1",
+        "skuId": "k1",
+        "quantity": 2
+      },
+      {
+        "spinId": "untouched",
+        "skuId": "other",
+        "quantity": 1
+      }
+    ],
+    "proposedItems": [
+      {
+        "spinId": "s1",
+        "quantity": 3,
+        "skuId": "k1"
+      },
+      {
+        "spinId": "s3",
+        "quantity": 1,
+        "skuId": "k3"
+      },
+      {
+        "spinId": "untouched",
+        "skuId": "other",
+        "quantity": 1
+      }
+    ],
+    "changes": [
+      {
+        "spinId": "s1",
+        "displayName": "Pink Guavas",
+        "fromQuantity": 2,
+        "toQuantity": 3
+      },
+      {
+        "spinId": "s3",
+        "displayName": "Lemon Dishwashing Liquid",
+        "fromQuantity": 0,
+        "toQuantity": 1
+      }
+    ],
+    "standardSelectionDigest": "1582bd12173f5d9abd53d48c3ecdd32ae9b003b8fbaf4513859564943143db07",
+    "confirmationToken": "eyJhZGRyZXNzSWQiOiJob21lIiwiY2FydEFkZHJlc3NJZCI6ImhvbWUiLCJjdXJyZW50RmluZ2VycHJpbnQiOiJlMDg4MzA5OTU5NTcyYmFmM2MwN2Q1OTk0MWIzZDQyYjM0NDhhZjNjNWI0YWYxZGYyMzQ3NTA3OTI2NGM1MjYxIiwiZXhwZWN0ZWRDYXJ0QWRkcmVzc0lkIjoiaG9tZSIsImV4cGlyZXNBdCI6MTgwMDAwMDMwMCwiaW5zdGFsbGF0aW9uSWQiOiIyOGI0ZWEzMjMzNTVjZTA1ZjkxNTdmYzM5NDlhZTEwNWE5ZWQxNmU2ZTFhODMzZjA4Y2Y4ZTNkMWMzNWZkYTIyIiwibm9uY2UiOiJkVzVwZEMxbWFYaDBkWEpsTFc1dmJtTmwiLCJwcm9wb3NlZEl0ZW1zIjpbeyJxdWFudGl0eSI6Mywic2t1SWQiOiJrMSIsInNwaW5JZCI6InMxIn0seyJxdWFudGl0eSI6MSwic2t1SWQiOiJrMyIsInNwaW5JZCI6InMzIn0seyJxdWFudGl0eSI6MSwic2t1SWQiOiJvdGhlciIsInNwaW5JZCI6InVudG91Y2hlZCJ9XSwic3RhbmRhcmRTZWxlY3Rpb25EaWdlc3QiOiIxNTgyYmQxMjE3M2Y1ZDlhYmQ1M2Q0OGMzZWNkZDMyYWU5YjAwM2I4ZmJhZjQ1MTM4NTk1NjQ5NDMxNDNkYjA3IiwidmVyc2lvbiI6Mn0.TkM1KO-CVPhaHpTGUUsjuky2X1J_M0N19CqlVRu_Jl0",
+    "reviewBasis": "cart-basis-v1:e44016ae8959c1c80c106af926bf5b6b516ecd8e551596271407b2257b8b3b59",
+    "expiresAt": 1800000300,
+    "cartMutationEnabled": true
+  }
+}

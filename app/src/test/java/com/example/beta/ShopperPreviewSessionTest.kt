@@ -30,6 +30,7 @@ class ShopperPreviewSessionTest {
         assertTrue(shopperFailureHint(failure).contains("Shop without AI"))
         assertTrue(shopperFailureHint(failure.copy(reconnectRequired = true)).contains("reconnect"))
         assertFalse(shopperFailureHint(failure.copy(httpCode = 503)).contains("Technical"))
+        assertTrue(shopperFailureHint(failure.copy(httpCode = 429)).contains("wait"))
     }
 
     private fun raw(id: String, extra: String = "", provider: String = "openai", units: Int = 2) = """
@@ -71,6 +72,107 @@ class ShopperPreviewSessionTest {
         assertTrue(take(fresh, "office", 90_099))
         assertFalse(take(fresh, "office", 90_099))
     }
+
+    @Test fun replacing_or_removing_a_line_preserves_the_exact_siblings() {
+        val request = pickRequest("rice, tea, curd")
+        val rice = selected("rice", "500 g", 3, 4300, "rice")
+        val tea = selected("tea", "250 g", 2, 3250, "tea")
+        val curd = selected("curd", "1 kg", 1, 9700, "curd")
+        val original = ShopperPreviewReceipt.ShopperCartDraft(request, listOf(rice, tea, curd))
+        val oats = selected("oats", "750 g", 4, 6200, "oats")
+        val revised = original.revise(1, ShopperPreviewReceipt.ShopperCartDraft(pickRequest("oats"), listOf(oats)))
+
+        assertEquals(listOf(rice, oats, curd), revised.lines)
+        assertSame(rice, revised.editContext(0))
+        assertEquals(oats.offer!!.name, revised.forNewPlan(200).editContext(1).source)
+        assertEquals(oats.offer!!.name, revised.revise(0, null).editContext(0).source)
+        assertEquals(listOf(rice, tea, curd), original.lines)
+        assertSame(request, revised.request)
+        assertEquals(listOf("500 g", "750 g", "1 kg"), revised.lines.map { it.offer!!.pack })
+        assertEquals(listOf(4300L, 6200L, 9700L), revised.lines.map { it.offer!!.price })
+        assertEquals(listOf(
+            SwiggyMcpClient.RequestedItem("spin-rice", 3, "rice", "sku-rice"),
+            SwiggyMcpClient.RequestedItem("spin-oats", 4, "oats", "sku-oats"),
+            SwiggyMcpClient.RequestedItem("spin-curd", 1, "curd", "sku-curd"),
+        ), revised.targets)
+
+        val removed = revised.revise(1, null)
+        assertEquals(listOf(rice, curd), removed.lines)
+        assertEquals(listOf(revised.targets.first(), revised.targets.last()), removed.targets)
+        assertEquals(listOf(rice, oats, curd), revised.lines)
+    }
+
+    @Test fun revision_rejects_duplicate_products_and_unresolved_or_multiple_replacements() {
+        val original = ShopperPreviewReceipt.ShopperCartDraft(pickRequest("rice, tea"), listOf(
+            selected("rice", "500 g", 3, 4300, "rice"), selected("tea", "250 g", 2, 3250, "tea"),
+        ))
+        val replacementRequest = pickRequest("oats")
+        val oats = selected("oats", "750 g", 4, 6200, "oats")
+        fun draft(vararg rows: StandardCartReceipt.Row) =
+            ShopperPreviewReceipt.ShopperCartDraft(replacementRequest, rows.toList())
+        for (invalid in listOf(
+            draft(selected("oats", "750 g", 4, 6200, "oats", spin = "spin-rice")),
+            draft(selected("oats", "750 g", 4, 6200, "oats", sku = "sku-rice")),
+            draft(StandardCartReceipt.Row("oats", "suggested", "check_product",
+                StandardCartReceipt.Offer("oats", "750 g", 4, 6200, null, null))),
+            draft(StandardCartReceipt.Row("oats", "not_matched", "no_verified_match", null)),
+            draft(oats, selected("curd", "1 kg", 1, 9700, "curd")),
+        )) assertThrows(IllegalArgumentException::class.java) { original.revise(1, invalid) }
+        assertThrows(IllegalArgumentException::class.java) { original.revise(-1, draft(oats)) }
+        assertThrows(IllegalArgumentException::class.java) { original.revise(2, null) }
+        assertEquals(listOf("sku-rice", "sku-tea"), original.targets.map { it.skuId })
+    }
+
+    @Test fun replacements_and_cart_drafts_cannot_cross_address_or_grant_boundaries() {
+        val request = pickRequest("rice")
+        val preview = ShopperPreviewReceipt.decode(raw(request.requestId)
+            .replace(ShopperPreviewSession.CONSENT, ShopperPreviewSession.PICK_CONSENT), request)
+        val grant = GroceryIntentSelection.Enabled(GroceryIntentPreferences.Mode.OPENAI,
+            GroceryIntentContract.INTERPRETED, revision = 3, shopperPreview = true, shopperPick = true, shopperCart = true)
+        val original = preview.cartDraft(request, grant)
+        val oats = selected("oats", "750 g", 4, 6200, "oats")
+        for (mismatched in listOf(
+            pickRequest("oats", address = "office"),
+            pickRequest("oats", provider = "gemini"),
+            pickRequest("oats", revision = 4),
+            pickRequest("oats", consent = ShopperPreviewSession.CONSENT),
+        )) assertThrows(IllegalArgumentException::class.java) {
+            original.revise(0, ShopperPreviewReceipt.ShopperCartDraft(mismatched, listOf(oats)))
+        }
+        assertThrows(IllegalArgumentException::class.java) { preview.cartDraft(pickRequest("rice", address = "office"), grant) }
+        assertThrows(IllegalArgumentException::class.java) { preview.cartDraft(request, grant.copy(revision = 4)) }
+        assertThrows(IllegalArgumentException::class.java) { preview.cartDraft(request, grant.copy(shopperCart = false)) }
+    }
+
+    @Test fun resumed_review_requests_a_fresh_plan_flight_without_reusing_preview_or_previous_plan() {
+        val session = ShopperPreviewSession()
+        val request = session.begin("rice", "home", "openai", ShopperPreviewSession.PICK_CONSENT, 3, 100)!!
+        val original = ShopperPreviewReceipt.ShopperCartDraft(request, listOf(selected("rice", "500 g", 3, 4300, "rice")))
+        val firstFlight = original.forNewPlan(200)
+        session.invalidate()
+        val resumedFlight = firstFlight.forNewPlan(300)
+        assertEquals(3, setOf(request.requestId, firstFlight.request.requestId, resumedFlight.request.requestId).size)
+        assertEquals(200L, firstFlight.request.sentMs)
+        val resumed = resumedFlight.request
+        assertEquals(300L, resumed.sentMs)
+        assertEquals(request.words, resumed.words)
+        assertEquals(request.address, resumed.address)
+        assertEquals(request.provider, resumed.provider)
+        assertEquals(request.consentVersion, resumed.consentVersion)
+        assertEquals(request.consentRevision, resumed.consentRevision)
+        assertEquals(original.lines, resumedFlight.lines)
+        assertEquals(original.targets, resumedFlight.targets)
+        assertFalse(session.take(request, request.words, request.address, request.provider, request.consentVersion, 3, 300))
+        assertFalse(session.take(resumed, resumed.words, resumed.address, resumed.provider, resumed.consentVersion, 3, 300))
+    }
+
+    private fun pickRequest(words: String, address: String = "home", provider: String = "openai", revision: Long = 3,
+                            consent: String = ShopperPreviewSession.PICK_CONSENT): ShopperPreviewSession.Request =
+        requireNotNull(ShopperPreviewSession().begin(words, address, provider, consent, revision, 100))
+
+    private fun selected(name: String, pack: String, units: Int, price: Long, identity: String,
+                         spin: String = "spin-$identity", sku: String = "sku-$identity") =
+        StandardCartReceipt.Row(name, "selected", "matched", StandardCartReceipt.Offer(name, pack, units, price, spin, sku))
 
     @Test fun session_rules_and_retry() {
         val s = ShopperPreviewSession()

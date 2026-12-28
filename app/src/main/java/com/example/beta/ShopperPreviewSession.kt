@@ -10,18 +10,21 @@ internal class ShopperPreviewSession {
         val words: String, val address: String, val requestId: String,
         val provider: String, val consentRevision: Long, val sentMs: Long,
         val consentVersion: String = CONSENT,
+        val replacing: String? = null, val priorUnits: Int? = null,
     )
 
     private var pending: Request? = null
 
-    fun begin(words: String, address: String, provider: String, consentVersion: String, consentRevision: Long, nowMs: Long): Request? {
+    fun begin(words: String, address: String, provider: String, consentVersion: String, consentRevision: Long, nowMs: Long,
+              original: StandardCartReceipt.Row? = null): Request? {
         pending = null
         if ((consentVersion != CONSENT && consentVersion != PICK_CONSENT) ||
             consentRevision <= 0L || nowMs < 0L || !permitted(provider)) return null
         if (!StandardCartReceipt.reviewableWords(words)) return null
         val id = UUID.randomUUID().toString()
         if (!StandardServerReview.validRequest(words, address, id)) return null
-        val request = Request(words, address, id, provider, consentRevision, nowMs, consentVersion)
+        val request = Request(words, address, id, provider, consentRevision, nowMs, consentVersion,
+            original?.source, original?.offer?.units)
         pending = request
         return request
     }
@@ -56,9 +59,47 @@ internal class ShopperPreviewReceipt private constructor(
         return ShopperCartDraft(request, rows)
     }
 
-    inner class ShopperCartDraft internal constructor(
+    class ShopperCartDraft internal constructor(
         val request: ShopperPreviewSession.Request, val lines: List<StandardCartReceipt.Row>,
+        private val revised: Set<StandardCartReceipt.Row> = emptySet(),
     ) {
+        // A second relative change may refer to a line now called "the plain one".
+        // Carry only that line's current listing, never the other rows or cart.
+        fun editContext(index: Int): StandardCartReceipt.Row {
+            val row = lines[index]
+            val offer = row.offer ?: return row
+            return if (row in revised && StandardCartReceipt.reviewableWords(offer.name))
+                StandardCartReceipt.Row(offer.name, row.status, row.reason, offer) else row
+        }
+        init {
+            require(lines.size in 1..25)
+            val offers = lines.filter { it.status == "selected" }.map { requireNotNull(it.offer) }
+            require(offers.map { it.spin }.distinct().size == offers.size &&
+                    offers.map { it.sku }.distinct().size == offers.size)
+            require(offers.sumOf { it.units } <= 100 && offers.sumOf { it.price * it.units } <= 100_000_000L)
+        }
+
+        // This is a display snapshot, never an authorization. A revision changes
+        // one indexed line only; the server still signs a new whole-cart plan.
+        fun revise(index: Int, replacement: ShopperCartDraft?): ShopperCartDraft {
+            require(index in lines.indices)
+            val updated = lines.toMutableList()
+            if (replacement == null) updated.removeAt(index) else {
+                val r = replacement.request
+                require(r.address == request.address && r.provider == request.provider &&
+                        r.consentVersion == request.consentVersion && r.consentRevision == request.consentRevision)
+                val changed = replacement.lines.single()
+                require(changed.status == "selected" && changed.offer != null)
+                updated[index] = changed
+            }
+            val current = revised - lines[index]
+            return ShopperCartDraft(request, updated.toList(), if (replacement == null) current else current + updated[index])
+        }
+
+        fun forNewPlan(now: Long): ShopperCartDraft = ShopperCartDraft(
+            ShopperPreviewSession.Request(request.words, request.address, UUID.randomUUID().toString(),
+                request.provider, request.consentRevision, now, request.consentVersion), lines, revised)
+
         // The public cart endpoint takes desired totals, not increments. Keep items already present.
         val targets = lines.filter { it.status == "selected" }.map { row ->
             val offer = requireNotNull(row.offer)
