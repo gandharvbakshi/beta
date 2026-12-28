@@ -147,11 +147,15 @@ class ShopperPreviewSessionTest {
             return ShopperPreviewReceipt.decode(body, request).rows.map { it.source }
         }
         val expected = listOf("rice", "tea")
-        for (tail in listOf(" ", "   ", "\t", "\r\n")) {
+        for (tail in listOf(" ", "   ", "\t", "\r\n", "\u00a0")) {
             val words = "Order rice, tea to home" + tail
             assertEquals(listOf("Order rice", "tea to home"),
                 decode(words, pick, first = "Order rice", second = "tea to home"))
             assertTrue(runCatching { decode(words, pick, first = "Order rice", second = "tea") }.isFailure)
+        }
+        for ((wire, suffix) in listOf("\\tto home" to "\tto home", " to\\tmy home" to " to\tmy home",
+                "\\r\\nto home" to "\r\nto home")) {
+            assertEquals(listOf("rice", "tea$suffix"), decode("rice, tea$suffix", pick, second = "tea$wire"))
         }
         for (gap in listOf(" और ", ", और ", "; ", "; and ", ",\n", "\r\naur ", "\nand ")) {
             val words = expected.joinToString(gap)
