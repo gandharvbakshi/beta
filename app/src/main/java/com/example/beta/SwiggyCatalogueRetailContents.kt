@@ -251,14 +251,18 @@ internal fun RecommendationCandidate.provesPhysicalContents(units: Int, size: Gr
     }
     return titles.all { title ->
         val subject = maker?.let { nounAfterSellerMaker(title, it) } ?: title
-        // A Standard food role supports one matching scalar sale, never extra cart units.
-        val singleWeight = units == 1 && size.dimension == GroceryPackDimension.WEIGHT &&
-            subject.lowercase(Locale.ROOT) in standardWeighedFoodNames && matchesRequestedName(subject) &&
+        // A recognised qualified food inside the exact source AND seller name
+        // can classify a single measured sale. Never discard the prefix to
+        // compare identities or to justify multiplying retail units.
+        val qualified = subject.substringAfter(' ', "").lowercase(Locale.ROOT)
+        val singleSale = units == 1 && matchesRequestedName(subject) && !hasNonContentsMetricRole() &&
+            (size.dimension == GroceryPackDimension.WEIGHT && subject.lowercase(Locale.ROOT) in standardWeighedFoodNames ||
+                qualified.substringBefore(' ') in foodModifiers && namesPackedContents(qualified, size.dimension)) &&
             catalogueQuantityFields().orEmpty().any { (field, value) ->
                 field != "subTitle" && groceryPackMeasurePattern.matches(value.trim()) &&
                     groceryPackMeasures(value) == setOf(size)
             }
-        singleWeight || namesPackedContents(subject, size.dimension) &&
+        singleSale || namesPackedContents(subject, size.dimension) &&
             (matchesRequestedName(subject) || matchesRequestedName(title))
     }
 }

@@ -219,12 +219,28 @@ private fun ProduceLiteral.ownsCropEdition(source: String, title: String): Boole
 internal fun SwiggyMcpClient.RecommendationCandidate.provesBareProduce(request: ProduceLiteral,
     audit: AuditedIntentProvenance? = null, edition: SellingFormContrast? = null, measuredSource: String? = null,
     pinnedSource: String? = null, ordinarySource: String? = null, sourceItem: ParsedItem? = null): Boolean {
-    if (!merchandiseEvidenceRequested || catalogueIngredientsInvalid || catalogueQuantityInvalid || catalogueBrandUncertain) return false
+    if (catalogueIngredientsInvalid || catalogueQuantityInvalid || catalogueBrandUncertain) return false
     val evidence = catalogueIngredients ?: return false
     val titles = evidence.titlesFor(spinId, skuId)?.takeIf { it.isNotEmpty() } ?: return false
     val raw = evidence.fieldsFor(spinId, skuId) ?: return false
     val sizes = catalogueQuantityFields()
     if (catalogueQuantity != null && (sizes == null || !evidence.agreesOnSharedFields(spinId, skuId, sizes))) return false
+    // An explicitly named, source-audited product already has a whole-title
+    // check covering the seller, variant AND secondary fields. A category
+    // request still needs independent evidence of the kind of produce.
+    if (audit != null && edition == null && sourceItem?.intentQuantityProvenance?.produceCategory == null &&
+        request.qualifiers.isNotEmpty() && sourceItem?.avoidPhrases?.isEmpty() == true &&
+        produceTokens(audit.merchandise.merchantNoun, produceNouns) == request.qualifiers + request.noun &&
+        produceContextAgrees(if (request.noun in vegetableNouns) IntentProduceCategory.VEGETABLES else IntentProduceCategory.FRUITS,
+            request.noun, request.qualifiers, title = false) && swiggyOwnsMerchandise(audit, this)) return true
+    // Older responses may include a bound seller title without the request
+    // flag. Only a verbatim, unqualified title can stand alone for identity.
+    // No amount or other property is inferred from that title.
+    if (!merchandiseEvidenceRequested) return sourceItem != null && sourceItem.avoidPhrases.isEmpty() &&
+        edition == null && audit == null && catalogueBrand == null && request.qualifiers.isEmpty() &&
+        variant == null && subtitle == null && sizes.isNullOrEmpty() &&
+        label.equals(sourceItem.query, true) && titles.all { it == label } && raw.all { it == label } &&
+        request.sellerFieldAgrees(label, true)
     // An original, source-bound "fresh, not frozen/dried" choice can already be discharged
     // by a complete current-SKU title or a separate, exact "Fresh" sale edition. Retain
     // the crop, every additional qualifier and the ordinary ambiguous-legume restriction.

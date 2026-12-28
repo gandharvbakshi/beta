@@ -746,6 +746,19 @@ class SwiggyProductIdentityTest {
     }
 
     @Test
+    fun ingredient_restrictions_and_conflicting_variant_evidence_still_block_milk() {
+        assertBlocked("milk", "Unsalted Milk", avoidPhrases = listOf("salt"))
+        assertBlocked("milk", "Unsweetened Milk", avoidPhrases = listOf("sugar"))
+        assertBlocked("almonds", "Sea Salt Almonds", avoidPhrases = listOf("salted"))
+        assertBlocked("milk", "Vanilla Milk", avoidPhrases = listOf("flavoured"))
+        assertBlocked("milk", "Added Sugar Milk", avoidPhrases = listOf("sweetened"))
+        assertFalse(isSwiggyCandidateAllowed(
+            item("milk", avoidPhrases = listOf("salted")),
+            candidate("Unsalted Milk").copy(variant = "Salted"),
+        ))
+    }
+
+    @Test
     fun strict_piece_pack_phrase_requires_the_measured_contents_type_and_exact_count() {
         val contents = listOf(
             "lozenge" to "lozenges",

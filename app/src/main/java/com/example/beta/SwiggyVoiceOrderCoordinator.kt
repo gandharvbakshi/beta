@@ -1061,7 +1061,23 @@ private fun catalogueContentHold(item: ParsedItem, candidate: RecommendationCand
             listOf(primaryIdentity) + fields.drop(1), candidate)) return SwiggyContentHold.IDENTITY_FINAL_MATCH
     if (item.avoidPhrases.isEmpty()) return bareProduceHold(item, candidate)
     val checked = validatedIngredientPredicates(item)?.map { it.literalExclusion() } ?: return SwiggyContentHold.RESTRICTION
-    val pending = item.avoidPhrases.filterNot { it == excludedForm || it in checked || it == contrast?.excludedPhrase }.map { phrase ->
+    val pending = item.avoidPhrases.filterNot { phrase ->
+        if (phrase == excludedForm || phrase in checked || phrase == contrast?.excludedPhrase ||
+            candidate.excludesFreeEdition(phrase)) return@filterNot true
+        // A preference for an edition is not an ingredient restriction. Only
+        // accept the explicit opposite printed on this SKU, never mere silence.
+        val opposite = "un$phrase"
+        if (phrase in item.sourceLiteralExclusions || !literalProcessingLabel.matches(opposite) ||
+            candidate.catalogueIngredientsInvalid || candidate.catalogueBrandUncertain) return@filterNot false
+        val facts = candidate.catalogueIngredients ?: return@filterNot false
+        val titles = facts.titlesFor(candidate.spinId, candidate.skuId).orEmpty()
+        val positive = "$opposite ${item.query}"
+        titles.isNotEmpty() && titles.all { it.equals(positive, true) } && primaryIdentity.equals(positive, true) &&
+            candidate.catalogueBrand == null && (facts.fieldsFor(candidate.spinId, candidate.skuId).orEmpty() +
+                fields + candidate.catalogueQuantityFields().orEmpty().map { it.second }).all {
+                it.equals(positive, true) || groceryPackMeasurePattern.matches(it)
+            }
+    }.map { phrase ->
         literalSellerExclusion(phrase) ?: return SwiggyContentHold.RESTRICTION
     }
     // A title not mentioning the ingredient is not a claim of its absence.

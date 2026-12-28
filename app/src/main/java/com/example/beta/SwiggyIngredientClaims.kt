@@ -110,6 +110,21 @@ private val dietaryAbsenceForm = Regex("(?<![\\p{L}\\p{M}\\p{N}_])(lactose|glute
     RegexOption.IGNORE_CASE)
 private fun normalizedDietaryForm(field: String) = dietaryAbsenceForm.replace(field) { it.groupValues[1] + " free" }
 
+// Rejecting an edition ("not X-free") is not an absence claim. Only a positive
+// statement in the selected variation can establish this contrast, never silence.
+internal fun SwiggyMcpClient.RecommendationCandidate.excludesFreeEdition(phrase: String): Boolean {
+    val term = dietaryAbsenceForm.matchEntire(phrase)?.groupValues?.get(1) ?: return false
+    val detail = subtitle ?: return false
+    if (catalogueIngredientsInvalid || catalogueBrandUncertain ||
+        !Regex("contains (?:naturally occurring )?$term" + "s?", RegexOption.IGNORE_CASE).matches(detail)) return false
+    val evidence = catalogueIngredients ?: return false
+    val raw = evidence.fieldsFor(spinId, skuId) ?: return false
+    if (evidence.fieldsFor(spinId, skuId, "subTitle" to detail)?.size != raw.size - 1) return false
+    return (raw + swiggyRawCatalogueFields(this) + catalogueQuantityFields().orEmpty().map { it.second })
+        .none { swiggyHasExplicitIngredientAbsence(normalizedDietaryForm(it), term) ||
+            dietaryAbsenceForm.containsMatchIn(it) }
+}
+
 internal fun swiggyDietaryFormsAgree(item: com.example.beta.automation.ParsedItem,
     candidate: SwiggyMcpClient.RecommendationCandidate, primary: String): Boolean {
     val predicates = linkedSetOf<IngredientPredicate>()
